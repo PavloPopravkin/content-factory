@@ -19,7 +19,8 @@
 
 Не входит, потому что в модели нет такого поля: digest файла фактов (T1.4), обложка и alt, comments и thread, repeat.
 Когда поле появится, оно добавляется в `execution_payload` вместе с повышением `HASH_VERSION`.
-Пересчёт в guard (T1.5) вызывает те же `execution_payload` и `payload_hash` с данными, которые прислал Postiz.
+Пересчёт в guard (T1.5, `admission.observed_payload`) берёт `Store.payload` слота, подставляет в запись канала то, что
+прислал Postiz, и считает тот же `payload_hash`. Подробности в `docs/policy-api.md`.
 
 ## Актор и канал
 
