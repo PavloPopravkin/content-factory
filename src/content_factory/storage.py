@@ -325,7 +325,8 @@ class Store:
         return [self.get_slot(tenant, r[0]) for r in self.db.execute(
             "SELECT id FROM slot WHERE tenant_slug=? ORDER BY at,id", (tenant,)).fetchall()]
 
-    def content_hash(self, slot: Slot, *, media: list[Asset] | None = None) -> str:
+    def payload(self, slot: Slot, *, media: list[Asset] | None = None) -> dict[str, Any]:
+        """The canonical payload the approval hash is taken over; admit diffs the guard's view against it."""
         if media is None:
             media = self.media(slot)
             for asset in media:
@@ -337,7 +338,10 @@ class Store:
             if row is None:
                 raise ValueError(f"channel {channel_id} is not registered for tenant {slot.tenant_slug}")
             channels.append(json.loads(row[0]))
-        return payload_hash(execution_payload(slot, channels, media))
+        return execution_payload(slot, channels, media)
+
+    def content_hash(self, slot: Slot, *, media: list[Asset] | None = None) -> str:
+        return payload_hash(self.payload(slot, media=media))
 
     def check_approval(self, slot: Slot) -> Slot:
         if slot.approved_version is not None:
