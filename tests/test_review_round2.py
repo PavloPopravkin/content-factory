@@ -1,7 +1,6 @@
 from datetime import timedelta
 from email import policy
 from email.parser import BytesParser
-import json
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +16,7 @@ from content_factory.cli import app
 from content_factory.models import Asset, Result, State
 from content_factory.scheduler import tick
 from content_factory.storage import Store
+from postiz_fake import FakePostiz
 
 TG = 'https://api.telegram.org/botfake-token'
 GRAPH = 'https://graph.facebook.com/v25.0'
@@ -130,31 +130,35 @@ def test_rate_rejection_is_deferred_then_retried(respx_mock, store, tenant, slot
     if provider == 'telegram':
         path = TG + '/sendMessage'
         success = {'ok': True, 'result': {'message_id': 1}}
-    elif provider == 'postiz':
-        path = POSTIZ + '/posts'
-        success = [{'postId': 'p1', 'integration': channel.external_id}]
-        store.add_asset(photo)
-        slot.media_ids = [photo.id]
-        respx_mock.post(POSTIZ + '/upload-from-url').respond(200, json={'id': 'u1', 'path': 'https://postiz.test/u.jpg'})
-    else:
+    elif provider == 'meta':
         channel.type, channel.external_id = 'fb_page', 'page'
         path = GRAPH + '/page/feed'
         success = {'id': 'p1'}
     store.add_slot(slot)
-    route = respx_mock.post(path).respond(status, json=body, headers=headers)
+    if provider == 'postiz':
+        store.add_asset(photo)
+        slot.media_ids = [photo.id]
+        fake = FakePostiz(respx_mock, {channel.external_id: 'telegram'}, now)
+        fake.fail('POST', '/posts', response=httpx.Response(status, json=body, headers=headers))
+        route = None
+        attempts = lambda: fake.post_types().count('draft')  # creations that reached Postiz, rejected or not
+    else:
+        route = respx_mock.post(path).respond(status, json=body, headers=headers)
+        attempts = lambda: route.call_count
     report = tick(store, tenant, clock=lambda: now, client=client)
     delivery = store.deliveries(tenant.slug)[0]
     assert report.deferred == 1 and delivery.state.value == 'deferred'
     assert delivery.next_attempt_at >= now + timedelta(seconds=45)
     with Store(store.path) as reopened:
         tick(reopened, tenant, clock=lambda: now + timedelta(seconds=44), client=client)
-    assert route.call_count == 1
-    route.respond(200, json=success)
+    assert attempts() == 1
+    if route is not None:
+        route.respond(200, json=success)
     tick(store, tenant, clock=lambda: now + timedelta(seconds=121), client=client)
     final = store.deliveries(tenant.slug)[0]
     assert final.id == delivery.id and final.attempts == 2
     assert final.state in (State.PUBLISHED, State.ACCEPTED)
-    assert route.call_count == 2
+    assert attempts() == 2
 
 
 def test_postiz_org_bucket_survives_ticks_and_key_aliases(respx_mock, store, tenant, slot, now, client, monkeypatch):
@@ -166,18 +170,15 @@ def test_postiz_org_bucket_survives_ticks_and_key_aliases(respx_mock, store, ten
     store.register(tenant)
     slot.channel_ids.append(second.id)
     store.add_slot(slot)
-    def response(request):
-        integration = json.loads(request.content)['posts'][0]['integration']['id']
-        return httpx.Response(200, json=[{'postId': integration, 'integration': integration}])
-    route = respx_mock.post(POSTIZ + '/posts').mock(side_effect=response)
-    respx_mock.get(POSTIZ + '/posts').respond(200, json={'posts': [{'id': channel.external_id, 'state': 'QUEUE'}]})
+    fake = FakePostiz(respx_mock, {channel.external_id: 'telegram', 'integration2': 'telegram'}, now)
+    drafts = lambda: fake.post_types().count('draft')
     first = tick(store, tenant, clock=lambda: now, client=client)
     assert first.accepted == 1 and first.deferred == 1
     with Store(store.path) as reopened:
         tick(reopened, tenant, clock=lambda: now + timedelta(seconds=119), client=client)
-        assert route.call_count == 1
+        assert drafts() == 1
         tick(reopened, tenant, clock=lambda: now + timedelta(seconds=120), client=client)
-    assert route.call_count == 2
+    assert drafts() == 2
 
 
 @pytest.mark.parametrize('change', ['caption', 'media', 'channels', 'channel_target'])
@@ -306,11 +307,12 @@ def test_postiz_retry_after_cools_down_whole_org(respx_mock, store, tenant, slot
     store.register(tenant)
     slot.channel_ids.append(second.id)
     store.add_slot(slot)
-    route = respx_mock.post(POSTIZ + '/posts').respond(429, headers={'Retry-After': '3600'}, json={})
+    fake = FakePostiz(respx_mock, {channel.external_id: 'telegram'}, now)
+    fake.fail('POST', '/posts', response=httpx.Response(429, headers={'Retry-After': '3600'}, json={}), times=None)
     report = tick(store, tenant, clock=lambda: now, client=client)
-    assert report.deferred == 2 and route.call_count == 1
+    assert report.deferred == 2 and len(fake.requests('POST', '/posts')) == 1
     tick(store, tenant, clock=lambda: now + timedelta(minutes=5), client=client)
-    assert route.call_count == 1
+    assert len(fake.requests('POST', '/posts')) == 1
     assert all(d.state == State.DEFERRED for d in store.deliveries(tenant.slug))
 
 

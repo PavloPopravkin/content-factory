@@ -8,6 +8,7 @@ from content_factory.models import Kind, Result, State
 from content_factory.publishers.dry import DryPublisher
 from content_factory.scheduler import publisher_for, tick
 from content_factory.storage import LockedError, Store
+from postiz_fake import FakePostiz
 
 TG = "https://api.telegram.org/botfake-token"
 
@@ -174,11 +175,12 @@ def test_accepted_reconciles_without_post(respx_mock, store, tenant, slot, now, 
     monkeypatch.setenv(channel.secret_ref, "fake-key")
     monkeypatch.setenv("CF_POSTIZ_URL", "https://postiz.test")
     store.add_slot(slot)
-    create = respx_mock.post("https://postiz.test/api/public/v1/posts").respond(200, json=[{"postId": "p1", "integration": channel.external_id}])
+    fake = FakePostiz(respx_mock, {channel.external_id: "telegram"}, now)
     assert tick(store, tenant, clock=lambda: now, client=client).accepted == 1
-    respx_mock.get("https://postiz.test/api/public/v1/posts").respond(200, json={"posts": [{"id": "p1", "state": "PUBLISHED", "releaseId": "social1"}]})
+    fake.run_workflow(store.deliveries(tenant.slug)[0].external_ids["post_id"])
     report = tick(store, tenant, clock=lambda: now, client=client)
-    assert report.reconciled == 1 and create.call_count == 1
+    # Reconcile only reads: the draft was created once and promoted once.
+    assert report.reconciled == 1 and fake.post_types() == ["draft", "update"] and len(fake.requests("PUT", ".*")) == 1
     assert store.deliveries(tenant.slug)[0].state == State.PUBLISHED
 
 

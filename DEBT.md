@@ -48,3 +48,13 @@ Fixed in round 2: findings 1-4, 10, 12, 13, 14. Still open, P2:
   Postiz JWT) arrives with the bot and guard; commerce approvals must not rely on `cli` after that.
 - Remote (URL) media bytes are never verified against `sha256`; only the address is pinned by the hash. Fixed
   properly by immutable derivatives with a verified digest (plan Derivative / T3.x).
+
+## Открыто после T1.9, адаптер Postiz (2026-11-05)
+Протокол и таблица исходов: `docs/postiz.md`. Закрыто: DRAFT, затем promote через `PUT status` (дата не меняется), связь журналится до promote, `ERROR` без доказанного отказа guard это `unknown`, `gmb` в `PROVIDERS` и в `Channel.type`, принадлежность интеграции организации (сервер отдаёт 400 на чужой id, адаптер сверяет провайдера по `providerIdentifier`).
+- Всё про Postiz смоделировано по чтению кода `postiz-cf` (v2.25.3), а не живым вызовом: семантика `type=update`, неизменность `publishDate` при `PUT status`, окно `GET /posts`, очистка HTML. Первый тест фазы F2 на отдельном инстансе обязан это подтвердить; фейк `tests/postiz_fake.py` доказывает логику адаптера, а не Postiz.
+- `guard_denied` не подключён: нужен читающий метод `Store` по таблице `attempt` (есть `denied`, нет `sent`/`unknown`/`done` для шага `send`) и установка в `scheduler.publisher_for`. Пока `ERROR` всегда `unknown`, это безопасно, но шумно. Закрывает T1.5.
+- `lookup_draft` и `upsert_draft` пока никто не вызывает, зеркало заранее не создаётся: нужны `Slot.postiz_post_ids` (миграция) и шаг в конвейере слота (F2/F4). До этого `publish` создаёт черновик в момент слота.
+- `Store.retry_delivery` обнуляет `external_ids`. Если 429 приходит после создания черновика (на update или PUT), слот откладывается, а повтор создаёт второй черновик; первый остаётся сиротой в Postiz. Он инертен (DRAFT, guard не знает его id), но виден в календаре. Лечится durable-связью слот-канал-пост из строки выше.
+- Публичный `GET /posts` не отдаёт медиа (`image` не в select), поэтому адаптер не видит нормализацию Postiz (PNG в JPEG, `posts.service.ts:522-583`). `DraftRef.fingerprint` покрывает текст, settings, дату и интеграцию; байты медиа остаются за guard (7.5 п.4). Хеш v2 пока не использует `fingerprint` (вместе с долгом T1.3 выше).
+- Ответ `QUEUE` после promote не имеет дедлайна: `changePostStatus` глотает ошибки `startWorkflow` (`posts.service.ts:1403`), пост может стоять в `QUEUE` без workflow. Повторяет пункт 6 "phase-1 cross-model review", закрывается сверкой L4 со сроком.
+- Адаптер без `gate` не пишет в Postiz, а `DryPublisher`, `TelegramPublisher`, `MetaPublisher` по-прежнему допускают пустой гейт. Выровнять отдельным шагом, когда гейт на базе `shabbat.py` станет общим.

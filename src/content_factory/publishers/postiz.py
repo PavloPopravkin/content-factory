@@ -1,7 +1,30 @@
-from contextlib import ExitStack
+"""Postiz adapter: draft-upsert -> durable mapping -> promote -> reconcile (PLAN F1 T1.9, changelog H07, C02).
+
+Postiz holds the factory's posts as DRAFT. A DRAFT never starts a workflow (posts.service.ts:964-966), so
+everything before promote is inert: nothing public can happen and the Postiz guard has nothing to deny.
+
+  1. draft-upsert  POST /posts type=draft (new) or type=update (existing id). `update` never touches the state
+                   and never starts a workflow; the controller validates it like a real publication, which is
+                   the provider-validity check a DRAFT-create skips (public.integrations.controller.ts:209-220).
+  2. mapping       the Postiz post id is journaled (`note`) the moment Postiz returns it, and again with the
+                   fingerprint of what Postiz itself reports holding. The mapping is durable BEFORE promote, so
+                   the guard that runs when the workflow starts already knows the post (PLAN 7.5 item 3).
+  3. promote       PUT /posts/:id/status schedule. This is the ONLY call that can start a workflow, and the one
+                   chosen path: it leaves publishDate and content untouched, whereas type=now overwrites the
+                   date with the current time (posts.service.ts:1190-1192), which would change the approved
+                   hash (it contains when_utc to the minute). Journaled as stage "promoting" before the call.
+  4. reconcile     read-only. Postiz ERROR without an explicit guard deny is `unknown`, never `failed`: the
+                   workflow marks "sent but unconfirmed" as ERROR too (post.workflow.v1.1.2.ts:312-327).
+
+POST /posts is only ever sent with type draft or update. type now/schedule would create a post and start its
+workflow in one call, before any mapping can exist.
+"""
 from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from typing import Any
 
@@ -9,10 +32,57 @@ import httpx
 
 from ..config import Channel
 from ..models import Asset, Delivery, Kind, Part, Result, Slot, State
-from .base import HttpPublisher, PublishRejected, UnknownResult, UnsupportedOperation, media_file, remote_url, validate_context
+from .base import (HttpPublisher, PolicyBlocked, PublishRejected, UnknownResult, UnsupportedOperation,
+                   media_file, remote_url, validate_context)
 
 PROVIDERS = {"fb_page": "facebook", "ig": "instagram", "tg_channel": "telegram",
-             "yt": "youtube", "tiktok": "tiktok", "linkedin": "linkedin"}
+             "yt": "youtube", "tiktok": "tiktok", "linkedin": "linkedin", "gmb": "gmb"}
+
+# The only POST /posts types the adapter may send: neither can start a workflow.
+STATE_NEUTRAL_TYPES = ("draft", "update")
+# Journal stages in delivery.external_ids["stage"]. Until "promoting" is written no promote was requested.
+STAGE_DRAFT, STAGE_VERIFIED, STAGE_PROMOTING, STAGE_PROMOTED = "draft", "verified", "promoting", "promoted"
+NOT_PROMOTED = (STAGE_DRAFT, STAGE_VERIFIED)
+LIVE_STATES = ("QUEUE", "PENDING", "PROCESSING")
+
+
+@dataclass(frozen=True)
+class DraftRef:
+    """A Postiz DRAFT mirroring one slot x channel. `fingerprint` digests what Postiz reports holding
+    (post-sanitize text, settings, date, integration), the final payload the guard recomputes against."""
+    post_id: str
+    publish_date: str
+    fingerprint: str
+
+    def ids(self, stage: str) -> dict[str, str]:
+        return {"post_id": self.post_id, "publish_date": self.publish_date,
+                "fingerprint": self.fingerprint, "stage": stage}
+
+
+def minute(value: datetime) -> str:
+    """Canonical publish date: UTC, minute precision (the approval hash carries when_utc to the minute)."""
+    return value.astimezone(timezone.utc).replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:00.000Z")
+
+
+def _postiz_minute(value: Any) -> str:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        raise UnknownResult("Postiz returned an unparseable publishDate") from None
+    return minute(parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc))
+
+
+def fingerprint(post: dict[str, Any]) -> str:
+    settings = post.get("settings")
+    if isinstance(settings, str):
+        try:
+            settings = json.loads(settings)
+        except ValueError:
+            pass
+    canonical = {"integration": (post.get("integration") or {}).get("id"), "date": _postiz_minute(post.get("publishDate")),
+                 "content": post.get("content"), "settings": settings}
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
 
 
 class PostizPublisher(HttpPublisher):
@@ -28,22 +98,63 @@ class PostizPublisher(HttpPublisher):
         if self.api_limit < 1:
             raise ValueError("CF_POSTIZ_API_LIMIT must be a positive integer")
         self.reserve_post: Callable[[], None] = lambda: None
+        # No gate means no shabbat/approval check before each request: the write entry points refuse to run.
+        self.gated = kwargs.get("gate") is not None
+        # Durable lookup of a draft mirrored earlier (Slot.postiz_post_ids, PLAN 4). None means "create inline".
+        self.lookup_draft: Callable[[Slot, Channel], DraftRef | None] = lambda slot, channel: None
+        # True only if the factory's journal PROVES the guard denied the SEND step of this post and no send
+        # began (Attempt state denied, none sent/unknown/done; wired by T1.5). Default is fail-closed.
+        self.guard_denied: Callable[[str], bool] = lambda post_id: False
 
     def _call(self, method: str, path: str, **kwargs: Any) -> Any:
         return self.request(method, self.base + path, headers=self.headers, **kwargs)
 
-    def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
-        validate_context(delivery, slot, channel, media)
-        if channel.type == "fb_page" and slot.kind == Kind.REEL:
-            raise PublishRejected("Postiz cannot guarantee FB Reel semantics; use meta publisher")
+    def _require_gate(self) -> None:
+        if not self.gated:
+            raise PolicyBlocked("Postiz writes need a policy gate; none configured (fail closed)")
+
+    # -- provider rules ----------------------------------------------------------------------------------
+
+    def _settings(self, slot: Slot, channel: Channel) -> dict[str, Any]:
         settings = {"__type": PROVIDERS[channel.type], **channel.settings}
         if channel.type in ("ig", "fb_page"):
             settings["post_type"] = "story" if slot.kind == Kind.STORY else "post"
+        return settings
+
+    def _check_provider(self, slot: Slot, channel: Channel, media: list[Asset]) -> dict[str, Any]:
+        if channel.type == "fb_page" and slot.kind == Kind.REEL:
+            raise PublishRejected("Postiz cannot guarantee FB Reel semantics; use meta publisher")
+        settings = self._settings(slot, channel)
         if channel.type == "yt" and not all(settings.get(k) for k in ("title", "type")):
             raise PublishRejected("Postiz YouTube requires channel.settings.title and type")
         if channel.type == "tiktok" and settings.get("content_posting_method") != "DIRECT_POST":
             raise PublishRejected("Postiz TikTok requires settings.content_posting_method=DIRECT_POST")
-        images = []
+        if channel.type == "gmb":
+            # gmb.provider.ts:59-74 and 439-447: plain posts only, at most one image, no video.
+            if slot.kind != Kind.POST:
+                raise PublishRejected("Google Business Profile supports only plain posts")
+            if len(media) > 1 or any(a.kind == "video" for a in media):
+                raise PublishRejected("Google Business Profile posts take at most one image and no video")
+            if settings.get("topicType") == "EVENT" and not settings.get("eventTitle"):
+                raise PublishRejected("Google Business Profile event posts require settings.eventTitle")
+        return settings
+
+    # -- protocol ----------------------------------------------------------------------------------------
+
+    def _body(self, kind: str, date: str, channel: Channel, caption: str, images: list[dict],
+              settings: dict[str, Any], post_id: str | None = None) -> dict[str, Any]:
+        if kind not in STATE_NEUTRAL_TYPES:
+            raise ValueError(f"POST /posts type {kind!r} would start a workflow before the mapping is durable")
+        if (kind == "update") != (post_id is not None):
+            raise ValueError("type=update needs the id of an existing draft, and only update carries one")
+        value: dict[str, Any] = {"content": caption, "image": images}
+        if post_id:
+            value["id"] = post_id
+        return {"type": kind, "date": date, "shortLink": False, "tags": [],
+                "posts": [{"integration": {"id": channel.external_id}, "value": [value], "settings": settings}]}
+
+    def _upload(self, media: list[Asset], note: Callable[[dict], None]) -> list[dict]:
+        images: list[dict] = []
         for asset in media:
             if asset.source.startswith(("http://", "https://")):
                 uploaded = self._call("POST", "/upload-from-url", json={"url": remote_url(asset), "adjust": False})
@@ -53,42 +164,143 @@ class PostizPublisher(HttpPublisher):
             if not isinstance(uploaded, dict) or not uploaded.get("id") or not uploaded.get("path"):
                 raise UnknownResult("Postiz upload response missing id/path")
             images.append({"id": uploaded["id"], "path": uploaded["path"]})
-            self.save(delivery, ids={"uploads": images.copy()})
-        payload = {"type": "now", "date": datetime.now(timezone.utc).isoformat(), "shortLink": False, "tags": [],
-                   "posts": [{"integration": {"id": channel.external_id},
-                              "value": [{"content": slot.caption, "image": images}], "settings": settings}]}
-        self.reserve_post()
-        created = self._call("POST", "/posts", json=payload)
+            note({"uploads": images.copy()})
+        return images
+
+    def _write(self, body: dict[str, Any], channel: Channel, expect_id: str | None = None) -> str:
+        created = self._call("POST", "/posts", json=body)
         if (not isinstance(created, list) or len(created) != 1
                 or not isinstance(created[0], dict) or not created[0].get("postId")
-                or created[0].get("integration") != channel.external_id):
+                or created[0].get("integration") != channel.external_id
+                or (expect_id is not None and created[0]["postId"] != expect_id)):
             raise UnknownResult("Postiz create response missing postId or integration mismatch")
-        return self.save(delivery, ids={"post_id": created[0]["postId"]}, state=State.ACCEPTED)
+        return created[0]["postId"]
+
+    def _find(self, post_id: str, around: datetime) -> dict[str, Any] | None:
+        payload = self._call("GET", "/posts", params={"startDate": (around - timedelta(days=1)).isoformat(),
+                                                      "endDate": (around + timedelta(days=1)).isoformat()})
+        if not isinstance(payload, dict) or not isinstance(payload.get("posts"), list):
+            raise UnknownResult("Postiz list response missing posts")
+        return next((p for p in payload["posts"] if isinstance(p, dict) and p.get("id") == post_id), None)
+
+    def _read_draft(self, post_id: str, around: str, channel: Channel, date: str) -> dict[str, Any]:
+        """Postiz's own view of the draft; refuses anything that is not our untouched DRAFT."""
+        post = self._find(post_id, datetime.fromisoformat(around.replace("Z", "+00:00")))
+        if post is None:
+            raise PublishRejected("Postiz draft not found; nothing was promoted")
+        state = str(post.get("state", "")).upper()
+        if state != "DRAFT":
+            raise PublishRejected(f"Postiz post is {state or 'stateless'}, not DRAFT; refusing to touch it")
+        integration = post.get("integration") or {}
+        if integration.get("id") != channel.external_id:
+            raise PublishRejected("Postiz draft belongs to another integration")
+        if str(integration.get("providerIdentifier", "")).split("-")[0] != PROVIDERS[channel.type]:
+            raise PublishRejected(f"Postiz integration is {integration.get('providerIdentifier')!r}, "
+                                  f"channel type {channel.type!r} expects {PROVIDERS[channel.type]!r}")
+        if _postiz_minute(post.get("publishDate")) != date:
+            raise PublishRejected("Postiz draft publishDate differs from the slot time")
+        return post
+
+    def upsert_draft(self, slot: Slot, channel: Channel, media: list[Asset], *, note: Callable[[dict], None],
+                     existing: DraftRef | None = None) -> DraftRef:
+        """Create or re-sync the DRAFT mirror. `note` journals ids durably and MUST raise if it cannot: it is
+        called right after Postiz returns the post id and again with the fingerprint, both before any promote."""
+        self._require_gate()
+        settings = self._check_provider(slot, channel, media)
+        date = minute(slot.at)
+        if existing is not None:
+            # type=update would overwrite a published or queued post in place: only a DRAFT is touched.
+            self._read_draft(existing.post_id, existing.publish_date, channel, existing.publish_date)
+        images = self._upload(media, note)
+        if existing is None:
+            post_id = self._write(self._body("draft", date, channel, slot.caption, images, settings), channel)
+            note({"post_id": post_id, "publish_date": date, "stage": STAGE_DRAFT})
+        else:
+            post_id = existing.post_id
+        # State-neutral update: the controller validates it as a real publication (provider rules, length).
+        self._write(self._body("update", date, channel, slot.caption, images, settings, post_id), channel, post_id)
+        post = self._read_draft(post_id, date, channel, date)
+        ref = DraftRef(post_id, date, fingerprint(post))
+        note(ref.ids(STAGE_VERIFIED))
+        return ref
+
+    def _promote(self, ref: DraftRef) -> None:
+        """PUT status=schedule: the only call that starts a workflow. publishDate and content stay as drafted.
+        Private on purpose: only publish() may call it, after journaling stage=promoting."""
+        self._require_gate()
+        body = self._call("PUT", f"/posts/{ref.post_id}/status", json={"status": "schedule"})
+        if not isinstance(body, dict) or body.get("id") != ref.post_id or str(body.get("state")).upper() != "QUEUE":
+            raise UnknownResult("Postiz status response does not confirm QUEUE")
+
+    def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
+        validate_context(delivery, slot, channel, media)
+        if delivery.external_ids.get("stage") in (STAGE_PROMOTING, STAGE_PROMOTED):
+            raise PublishRejected("a promote was already requested for this delivery; never resend it")
+        self._require_gate()
+        self._check_provider(slot, channel, media)
+        self.reserve_post()
+        date = minute(slot.at)
+
+        def note(ids: dict) -> None:
+            self.save(delivery, ids=ids)
+
+        try:
+            ref = self.lookup_draft(slot, channel)
+            if ref is None:
+                ref = self.upsert_draft(slot, channel, media, note=note)
+            else:
+                # A draft mirrored earlier: it must still be exactly what was recorded, at the slot's date.
+                post = self._read_draft(ref.post_id, ref.publish_date, channel, date)
+                if fingerprint(post) != ref.fingerprint:
+                    raise PublishRejected("Postiz draft changed after it was recorded")
+                note(ref.ids(STAGE_VERIFIED))
+            note({"stage": STAGE_PROMOTING})
+            self._promote(ref)
+        except (PublishRejected, PolicyBlocked) as exc:
+            # A definitive refusal at or before promote is a proven non-effect: uploads and a DRAFT are inert,
+            # a gate refusal sends nothing, a 4xx on the PUT changes nothing. Raising would let the scheduler
+            # read the journaled ids as "maybe public" and call the delivery unknown.
+            return Result(state=State.FAILED, error=f"not published, Postiz draft left unpromoted: {exc}")
+        return self.save(delivery, ids={"stage": STAGE_PROMOTED}, state=State.ACCEPTED)
 
     def reconcile(self, delivery: Delivery) -> Result:
         post_id = delivery.external_ids.get("post_id")
         if not post_id:
             return Result(state=State.UNKNOWN, external_ids=delivery.external_ids,
                           error="Postiz response lost before postId; manual verification required")
-        created = delivery.created_at or datetime.now(timezone.utc)
-        payload = self._call("GET", "/posts", params={"startDate": (created - timedelta(days=1)).isoformat(),
-                                                      "endDate": (created + timedelta(days=1)).isoformat()})
-        if not isinstance(payload, dict) or not isinstance(payload.get("posts"), list):
-            raise UnknownResult("Postiz list response missing posts")
-        post = next((p for p in payload["posts"] if p.get("id") == post_id), None)
+        # Drafts carry the slot date; deliveries made before the draft protocol were created with date = now.
+        anchor = delivery.external_ids.get("publish_date")
+        center = (datetime.fromisoformat(anchor.replace("Z", "+00:00")) if anchor
+                  else delivery.created_at or datetime.now(timezone.utc))
+        post = self._find(post_id, center)
         if post is None:
             return Result(state=State.UNKNOWN, error="Postiz post not found; verify manually")
         state = str(post.get("state", "")).upper()
+        # Written before the PUT, so a stage still in NOT_PROMOTED proves no promote was ever requested.
+        never_promoted = delivery.external_ids.get("stage") in NOT_PROMOTED
+        release = post.get("releaseId")
         if state == "PUBLISHED":
-            release = post.get("releaseId")
             if not release:
                 return Result(state=State.UNKNOWN, error="Postiz PUBLISHED without releaseId")
             part = self.part(delivery, "post", release, post.get("releaseURL"))
             return Result(state=State.PUBLISHED, external_ids={"release_id": release}, parts=[part])
         if state == "ERROR":
-            return Result(state=State.FAILED, error="Postiz reports publication ERROR")
-        if state in ("QUEUE", "PENDING", "PROCESSING"):
+            if release:
+                # The post went live and a later step failed (post.activity.ts:305-324): partial, keep the id.
+                part = self.part(delivery, "post", release, post.get("releaseURL"))
+                return Result(state=State.UNKNOWN, external_ids={"release_id": release}, parts=[part],
+                              error="Postiz ERROR after the post went live; verify manually, never retry")
+            if self.guard_denied(post_id):
+                return Result(state=State.FAILED, error="Postiz guard denied the send; nothing was published")
+            return Result(state=State.UNKNOWN,
+                          error="Postiz ERROR without an explicit guard deny may hide a sent post; verify manually")
+        if state in LIVE_STATES:
+            if never_promoted:
+                return Result(state=State.UNKNOWN, error=f"Postiz post is {state} but the factory never requested "
+                                                         "promote; it was queued by another route")
             return Result(state=State.ACCEPTED)
+        if state == "DRAFT" and never_promoted:
+            return Result(state=State.FAILED, error="promote was never requested and the post is still a DRAFT")
         return Result(state=State.UNKNOWN, error=f"unrecognized Postiz state {state!r}")
 
     def delete(self, part: Part) -> None:
