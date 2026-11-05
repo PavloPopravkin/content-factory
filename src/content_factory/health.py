@@ -27,7 +27,8 @@ Rules that shape the file:
   (`ticks` when `db` is down) is `skipped` and keeps its old state; the root cause already has its alert.
 * One incident, one message. A failing check queues a "down" message once (`dedupe_key` carries the moment the incident
   began), a "recovered" message when it passes again. A message that Telegram refused or lost is queued again as a NEW
-  message (a notification is not a publication, a duplicate is harmless), at most `alert_retries` times.
+  message (a notification is not a publication, a duplicate is harmless), at most `alert_retries` times; the retry of
+  an `unknown` one says it may be a duplicate. A run whose messages did not arrive exits 1 (`HealthReport.undelivered`).
 * Nothing here reads a secret into a message or a log. The shared secret and the bot token never leave their holders.
 """
 from __future__ import annotations
@@ -55,12 +56,16 @@ from .bot.outbox import FlushReport, Outbox
 from .bot.telegram_io import TelegramIO
 from .config import ShabbatLocation, Tenant
 from .models import SECRET_REF
-from .storage import LockedError, Store, utc_text
+from .storage import LockedError, Store, lock_is_held, migration_files, utc_text
 
 log = logging.getLogger(__name__)
 
 TICK_SERVICE = "tick"  # same value as scheduler.BEAT_SERVICE; not imported to keep the watchdog off the publish stack
-REQUIRED_TABLES = ("tenant", "delivery", "attempt", "guard_event", "service_beat", "schema_migrations")
+# The probe answers before `decide()` runs (no GuardEvent per minute), so the tables `decide()` and the tick need are
+# checked here instead; a half-migrated or damaged database must not look healthy because the probe is cheap.
+REQUIRED_TABLES = ("tenant", "channel", "slot", "slot_channel", "slot_asset", "asset", "delivery", "attempt", "attempt_op",
+                   "postiz_post", "postiz_post_media", "policy_nonce", "guard_event", "approval", "approver",
+                   "publisher_bucket", "service_beat", "schema_migrations")
 DIGEST_LIMIT = 500          # denials read per digest; the rest wait for the next one
 DENIAL_WINDOW = timedelta(hours=24)
 FUTURE_SKEW = timedelta(seconds=60)  # the policy API refuses calls that are further off than this, too
@@ -75,6 +80,9 @@ CONSEQUENCE = {
     "guard_api": "Пока он не отвечает, guard Postiz отклоняет все посты.",
     "postiz": "Публикация через Postiz не пройдёт.",
 }
+
+
+RESENT = "Повтор, прошлое сообщение о сбое могло не дойти. "
 
 
 class Status(StrEnum):
@@ -104,14 +112,21 @@ class HealthReport:
         return [c for c in self.checks if c.status is Status.FAIL]
 
     @property
+    def undelivered(self) -> int:
+        """Messages that this run's flush could not deliver (refused, or sent with an unknown outcome)."""
+        return 0 if self.delivery is None else self.delivery.failed + self.delivery.unknown
+
+    @property
     def ok(self) -> bool:
-        return not self.failing and self.alert_error is None
+        return not self.failing and self.alert_error is None and not self.undelivered
 
     def lines(self) -> list[str]:
         out = [f"{c.status.value:7} {c.name:9} {c.detail}".rstrip() for c in self.checks]
         out += [f"fact    {key} = {value}" for key, value in sorted(self.facts.items())]
         if self.alert_error:
             out.append(f"ALERT PATH BROKEN {self.alert_error}")
+        if self.undelivered:
+            out.append(f"ALERT NOT DELIVERED failed={self.delivery.failed} unknown={self.delivery.unknown}")
         return out
 
 
@@ -205,12 +220,17 @@ def check_db(db: sqlite3.Connection | None, error: str | None) -> CheckResult:
     missing = [t for t in REQUIRED_TABLES if t not in tables]
     if missing:
         return CheckResult("db", Status.FAIL, f"tables missing, run `cf db migrate`: {', '.join(missing)}")
-    version = db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]
-    return CheckResult("db", Status.OK, f"schema version {version}")
+    applied = {r[0] for r in db.execute("SELECT version FROM schema_migrations")}
+    unapplied = [name for version, name, _, _ in migration_files() if version not in applied]
+    if unapplied:
+        return CheckResult("db", Status.FAIL, f"migrations not applied, run `cf db migrate`: {', '.join(unapplied)}")
+    return CheckResult("db", Status.OK, f"schema version {max(applied, default=0)}")
 
 
 def check_ticks(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: datetime, *, max_lag: timedelta,
-                stuck_after: timedelta) -> CheckResult:
+                stuck_after: timedelta, lock_held: Callable[[], bool | None] = lambda: None) -> CheckResult:
+    """`lock_held` answers "does a live process hold the factory lock?" (`storage.lock_is_held`; None = cannot tell).
+    A tick that began more than `max_lag` ago and never ended is either long or dead; the lock tells which."""
     if db is None:
         return CheckResult("ticks", Status.SKIPPED, "factory database unreadable, see db")
     problems = []
@@ -226,6 +246,9 @@ def check_ticks(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
         if last - now > FUTURE_SKEW:
             # A beat from the future would hide a dead tick until the clocks meet again.
             problems.append(f"{tenant.slug}: heartbeat is {int((last - now).total_seconds())} s in the future (clock skew)")
+        elif finished is None and now - started > max_lag and lock_held() is False:
+            problems.append(f"{tenant.slug}: tick began {int((now - started).total_seconds())} s ago and no process holds "
+                            f"the factory lock: it died mid-tick")
         elif finished is None and now - started > stuck_after:
             problems.append(f"{tenant.slug}: tick running or dead for {int((now - started).total_seconds())} s "
                             f"(limit {int(stuck_after.total_seconds())} s)")
@@ -271,9 +294,11 @@ def check_guard_api(client: httpx.Client, url: str, secret: str, now: datetime, 
     return CheckResult("guard_api", Status.OK, "signed probe denied as expected")
 
 
-def check_postiz(client: httpx.Client, url: str, now: datetime, locations: Sequence[ShabbatLocation],
+def check_postiz(client: httpx.Client, url: str, clock: Callable[[], datetime], locations: Sequence[ShabbatLocation],
                  timeout: float) -> CheckResult:
-    verdict = shabbat.check(now, locations)  # never raises; an error is a deny
+    # The window is asked with the time of THIS call, not the time the run began: the checks before it (a policy API
+    # probe may wait out its timeout) can cross the start of the window. Never raises; an error is a deny.
+    verdict = shabbat.check(clock(), locations)
     if not verdict.allowed:
         return CheckResult("postiz", Status.SKIPPED, "Shabbat window" if not verdict.is_error else f"Shabbat check failed ({verdict.code.value})")
     try:
@@ -297,7 +322,8 @@ def read_facts(db: sqlite3.Connection, now: datetime) -> dict[str, int]:
 
 def evaluate(config: HealthConfig, *, client: httpx.Client, clock: Callable[[], datetime] | None = None) -> HealthReport:
     """Run the checks. Reads and probes only: no state is written and no message is queued."""
-    now = (clock or _utcnow)()
+    clock = clock or _utcnow
+    now = clock()
     opened, error = None, None
     try:
         opened = _open_read_only(config.factory_db)
@@ -314,13 +340,14 @@ def evaluate(config: HealthConfig, *, client: httpx.Client, clock: Callable[[], 
         results = [guarded("db", lambda: check_db(opened, error))]
         # Unreadable or half-migrated: the checks that read it say "see db" instead of failing a second time.
         db = opened if results[0].status is Status.OK else None
-        results.append(guarded("ticks", lambda: check_ticks(db, config.tenants, now, max_lag=config.max_tick_lag,
-                                                            stuck_after=config.stuck_tick)))
+        results.append(guarded("ticks", lambda: check_ticks(
+            db, config.tenants, now, max_lag=config.max_tick_lag, stuck_after=config.stuck_tick,
+            lock_held=lambda: lock_is_held(config.factory_db))))
         if config.uses_postiz:
             results.append(guarded("guard_api", lambda: check_guard_api(
                 client, config.policy_url or "", config.policy_secret or "", now, config.probe_timeout_s)))
             results.append(guarded("postiz", lambda: check_postiz(
-                client, config.postiz_url or "", now, config.locations, config.probe_timeout_s)))
+                client, config.postiz_url or "", clock, config.locations, config.probe_timeout_s)))
         facts = {}
         if db is not None:
             try:
@@ -381,12 +408,13 @@ class _Alerts:
             self.report.queued.append(key)
         return queued
 
-    def lost(self, key: str) -> bool:
-        """The last alert of an incident was refused or lost, and it has been quiet long enough to try again."""
+    def lost(self, key: str) -> str | None:
+        """The last alert of an incident was refused (`failed`, no effect) or lost (`unknown`, it may have arrived), and
+        it has been quiet long enough to try again. Returns that state, else None."""
         row = self.state.db.execute("SELECT state,updated_at FROM bot_outbox WHERE bot_id=? AND dedupe_key=?",
                                     (self.config.alert_bot_id, key)).fetchone()
-        return (row is not None and row["state"] in ("failed", "unknown")
-                and self.now - parse_stamp(row["updated_at"]) >= self.config.alert_retry_gap)
+        return (row["state"] if row is not None and row["state"] in ("failed", "unknown")
+                and self.now - parse_stamp(row["updated_at"]) >= self.config.alert_retry_gap else None)
 
     def check(self, result: CheckResult) -> None:
         key = f"check:{result.name}"
@@ -404,9 +432,10 @@ class _Alerts:
         if not alerts and fails >= FAIL_AFTER[result.name]:
             alerts.append(f"health:{result.name}:{since}:down")
             self.send(_down_text(result, since), alerts[-1])
-        elif alerts and len(alerts) <= self.config.alert_retries and self.lost(alerts[-1]):
+        elif alerts and len(alerts) <= self.config.alert_retries and (lost := self.lost(alerts[-1])):
             alerts.append(f"health:{result.name}:{since}:down:r{len(alerts)}")
-            self.send(_down_text(result, since), alerts[-1])
+            # An `unknown` predecessor may have arrived: the new message says so instead of passing as the first one.
+            self.send((RESENT if lost == "unknown" else "") + _down_text(result, since), alerts[-1])
         self.state.put(key, {"status": "fail", "fails": fails, "since": since, "alerts": alerts, "detail": result.detail}, self.now)
 
     def guard_digest(self, main: sqlite3.Connection) -> None:
@@ -463,7 +492,7 @@ def record_and_alert(config: HealthConfig, report: HealthReport, *, io: Telegram
                             alerts.guard_digest(main)
                         finally:
                             main.close()
-                    except (sqlite3.Error, OSError) as exc:  # the digest is news, not the alert path: still flush
+                    except Exception as exc:  # the digest is news, not the alert path: whatever breaks it, still flush
                         log.warning("guard digest skipped: %s", type(exc).__name__)
                 report.delivery = outbox.flush()
     except LockedError:

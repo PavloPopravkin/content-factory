@@ -52,7 +52,8 @@ cf health status        # последнее сохранённое состоя
 | `detail` | Что делать |
 |---|---|
 | `cannot open the factory database (FileNotFoundError)` | Проверить `CF_DB` у watchdog и у фабрики: один и тот же путь. Если файл потерян, восстановление из бэкапа по runbook T0.2 с карантином отправок до сверки неоднозначных попыток. |
-| `tables missing, run cf db migrate` | `cf db migrate` под пользователем фабрики. |
+| `tables missing, run cf db migrate` | `cf db migrate` под пользователем фабрики. Если выкатывали код, а миграцию нет, `migrations not applied` в том же поле. До миграции policy API отвечает guard 503. |
+| `migrations not applied, run cf db migrate` | Код новее базы. `cf db migrate` под пользователем фабрики. |
 | `check crashed (DatabaseError)` | Файл повреждён. Не править. Восстановление из бэкапа по runbook T0.2. |
 
 Watchdog открывает базу только на чтение. Его пользователю нужен доступ к файлу базы и к её каталогу (для `-shm` и `-wal`).
@@ -62,6 +63,7 @@ Watchdog открывает базу только на чтение. Его по
 |---|---|
 | `no tick recorded` | Тик для тенанта ещё ни разу не работал после миграции 011, или не настроен cron/timer. |
 | `no tick for N s` | Cron или systemd timer с `cf tick --tenant T` остановился. Проверить расписание и журнал последнего запуска. Ручной запуск только вне шабата: `cf tick --tenant T`. `another tick or migration holds the database lock` значит, что тик уже идёт. |
+| `tick began N s ago and no process holds the factory lock: it died mid-tick` | Процесс тика убит на середине (OOM, `kill -9`, остановка сервиса). Замок снят, значит тик не идёт. Проверить, почему процесс умер, затем следующий тик сам перепишет отметку. Незавершённый `submitting` станет `unknown` на следующем тике: сверить руками, как в разделе 5. |
 | `tick running or dead for N s` | Тик завис в HTTP (на вызов таймаут 30 с, вызовов в тике несколько) или процесс убит. Найти процесс. Мягко остановить (`SIGTERM`). Не `kill -9` на живую отправку без нужды: незавершённый `submitting` на следующем тике станет `unknown`, и его придётся сверять руками. |
 | `last tick failed (X)` | Тик упал с исключением класса X. Причина в журнале запуска. Частые: нет секрета публикатора (`missing publisher credential env var`), нет `CF_POSTIZ_URL`. |
 | `heartbeat is N s in the future (clock skew)` | Часы хоста сдвинуты. Синхронизировать время. |

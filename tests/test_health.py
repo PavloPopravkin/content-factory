@@ -20,7 +20,7 @@ from typer.testing import CliRunner
 
 from content_factory import health, scheduler, shabbat
 from content_factory.api.policy import PROBE_ORG, create_app, sign_request, sign_response
-from content_factory.bot.telegram_io import FakeTelegramIO, Uncertain
+from content_factory.bot.telegram_io import FakeTelegramIO, Rejected, Uncertain
 from content_factory.cli import app as cli_app
 from content_factory.config import load_tenant
 from content_factory.health import HealthConfig, Status
@@ -232,7 +232,34 @@ def test_a_tick_that_crashed_is_reported_with_its_class_name_only(world, monkeyp
 
 def test_a_tick_that_hangs_is_reported_only_after_its_own_limit(world):
     world.store.beat_start(world.tenant.slug, "tick", WED)   # started, never ended: running, or the process died
-    world.at(WED + 9 * MIN)
+    with world.store.lock():                                 # a live process holds the tick lock: it is only slow
+        world.at(WED + 9 * MIN)
+        assert statuses(world.run())["ticks"] == "ok"
+        world.at(WED + 11 * MIN)
+        assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+
+
+def test_a_tick_whose_process_died_is_caught_by_the_two_minute_rule(world):
+    """A kill mid-tick leaves `finished_at` empty. The kernel drops the lock with the process, so the watchdog does not
+    wait out the ten minutes that a slow-but-alive tick is allowed."""
+    with world.store.lock():
+        pass                                                 # the lock file exists, and nobody holds it
+    world.store.beat_start(world.tenant.slug, "tick", WED)
+    world.at(WED + timedelta(seconds=120))
+    assert statuses(world.run())["ticks"] == "ok" and world.io.calls == []
+    world.at(WED + timedelta(seconds=121))
+    report = world.run()
+    assert "died mid-tick" in by_name(report)["ticks"].detail
+    [message] = world.io.sent
+    assert 'Проверка "tick планировщика" не проходит' in message["text"]
+
+
+def test_a_tick_beat_without_a_lock_file_falls_back_to_the_slow_limit(world):
+    """If the watchdog cannot tell whether the lock is held (no lock file, no permission), it does not guess dead."""
+    world.store.beat_start(world.tenant.slug, "tick", WED)
+    lock = world.store.path.with_suffix(world.store.path.suffix + ".lock")
+    lock.unlink()
+    world.at(WED + 5 * MIN)
     assert statuses(world.run())["ticks"] == "ok"
     world.at(WED + 11 * MIN)
     assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
@@ -331,6 +358,25 @@ def test_an_unmigrated_factory_database_names_the_fix(world):
     world.beat()
     world.store.db.execute("DROP TABLE guard_event")
     assert "run `cf db migrate`: guard_event" in by_name(world.run())["db"].detail
+
+
+def test_a_table_the_admit_path_reads_is_checked_because_the_probe_answers_before_it(world):
+    """The probe is a 403 before `decide()`; a real admit on this database would be a 503. The db check must see it."""
+    world.beat()
+    world.store.db.execute("DROP TABLE postiz_post")
+    assert world.admit().status_code == 503
+    report = world.run()
+    assert statuses(report)["guard_api"] == "ok"             # the probe alone cannot see it ...
+    assert "run `cf db migrate`: postiz_post" in by_name(report)["db"].detail and not report.ok   # ... the db check does
+    assert any('"база фабрики"' in t for t in world.texts())
+
+
+def test_a_migration_the_code_ships_but_the_database_lacks_is_a_failure(world):
+    world.beat()
+    world.store.db.execute("DELETE FROM schema_migrations WHERE version=11")
+    world.store.db.commit()
+    detail = by_name(world.run())["db"].detail
+    assert "migrations not applied, run `cf db migrate`: 011_health.sql" in detail
 
 
 # --- one incident, one message ----------------------------------------------------------------------------------
@@ -499,7 +545,64 @@ def test_a_retry_that_gets_through_ends_the_retrying(world):
     assert len(world.io.sent) == 1 and [r["state"] for r in world.outbox()] == ["unknown", "sent"]
 
 
+def test_a_refused_alert_is_queued_again_without_a_warning_and_a_lost_one_with_it(world):
+    cfg = replace(world.cfg, alert_retry_gap=2 * MIN)
+    world.io.failures = [Rejected("chat not found"), Uncertain("reset")]
+    world.policy_down = True
+    for minute in range(0, 8):
+        world.at(WED + minute * MIN)
+        world.beat()
+        world.run(cfg)
+    rows = world.outbox()
+    assert [r["state"] for r in rows] == ["failed", "unknown", "sent"]
+    assert not rows[0]["text"].startswith(health.RESENT)
+    assert not rows[1]["text"].startswith(health.RESENT)     # the predecessor was refused: nothing could have arrived
+    assert rows[2]["text"].startswith(health.RESENT)         # the predecessor was `unknown`: this may be a duplicate
+
+
 # --- the alert path itself --------------------------------------------------------------------------------------
+
+def test_an_undelivered_message_makes_the_run_not_ok_even_when_every_check_passes(world):
+    world.beat()
+    world.policy_down = True
+    world.io.failures = [Uncertain("reset"), Uncertain("reset")]
+    assert not world.run().ok                                        # the factory is down, and so is the alert
+    world.policy_down = False
+    world.at(WED + MIN)
+    world.beat()
+    report = world.run()                                             # everything passes; the recovery message is lost
+    assert all(c.status is Status.OK for c in report.checks)
+    assert report.delivery.unknown == 1 and not report.ok
+    assert "ALERT NOT DELIVERED failed=0 unknown=1" in report.lines()
+    world.at(WED + 2 * MIN)
+    world.beat()
+    assert world.run().ok                                            # nothing new went wrong: the next run is clean
+
+
+def test_a_crashing_guard_digest_does_not_silence_the_alerts(world, monkeypatch):
+    world.beat()
+    assert world.run().ok
+
+    def broken(self, main):
+        raise ValueError("a row the digest cannot read")
+    monkeypatch.setattr(health._Alerts, "guard_digest", broken)
+    world.policy_down = True
+    world.at(WED + MIN)
+    report = world.run()
+    assert report.alert_error is None and len(world.io.sent) == 1    # the down alert still left
+
+
+def test_the_postiz_probe_asks_the_clock_again_right_before_it_goes_out(world):
+    """The policy probe runs first and can take its whole timeout: the run may cross the start of the window."""
+    w = world.window()
+    world.at(w.start - MIN)
+
+    def cross_the_start(request, response):
+        world.at(w.start + MIN)
+        return response
+    world.mutate = cross_the_start
+    report = world.run()
+    assert by_name(report)["postiz"].status is Status.SKIPPED and world.postiz_calls == 0
 
 def test_a_broken_alert_path_is_reported_in_the_exit_state_not_swallowed(world, tmp_path):
     (tmp_path / "afile").write_text("x")
