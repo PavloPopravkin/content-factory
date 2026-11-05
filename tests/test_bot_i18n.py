@@ -2,11 +2,14 @@
 import ast
 from pathlib import Path
 import re
+import typing
 
 import pytest
 import yaml
 
 from content_factory.bot import i18n
+from content_factory.config import Channel
+from content_factory.models import Kind
 from content_factory.bot.i18n import (
     DEFAULT_LANGUAGE, I18nError, LANGUAGES, check_parity, normalize_language, parse_catalog, plural_category, t,
     validate_catalogs,
@@ -92,9 +95,10 @@ NO_PARAMS = (
     "card.rejected", "card.stale", "card.already_used", "card.expired", "card.not_approver",
     "card.preview_unavailable", "reason.shabbat", "reason.send_deadline", "reason.daily_cap", "reason.min_gap",
     "reason.outside_hours", "reason.check_failed", "reason.channel_capability", "reason.unknown", "error.generic",
-    "error.try_later", "error.unknown_command", "error.rate_limited", "channel.fb", "channel.ig", "channel.gbp",
-    "channel.tg", "channel.yt", "channel.tiktok", "channel_short.fb", "channel_short.ig", "channel_short.gbp",
-    "channel_short.tg", "channel_short.yt", "channel_short.tiktok",
+    "error.try_later", "error.unknown_command", "error.rate_limited", "channel.fb_page", "channel.ig",
+    "channel.gmb", "channel.tg_channel", "channel.yt", "channel.tiktok", "channel.linkedin", "channel_short.fb_page",
+    "channel_short.ig", "channel_short.gmb", "channel_short.tg_channel", "channel_short.yt", "channel_short.tiktok",
+    "channel_short.linkedin",
 )
 
 
@@ -158,6 +162,28 @@ def test_every_language_uses_its_own_script():
     # Ukrainian letters never leak into Russian and Russian-only letters never into Ukrainian.
     assert not any(re.search(r"[іїєґ]", text) for _, text in all_strings("ru"))
     assert not any(re.search(r"[ыэёъ]", text) for _, text in all_strings("uk"))
+
+
+def test_names_cover_every_channel_type_and_kind_the_config_can_produce():
+    """Callers key on `channel.type` / `slot.kind` / channel capabilities; a missing name would raise at send time."""
+    channel_types = set(typing.get_args(Channel.model_fields["type"].annotation))
+    capabilities = set(typing.get_args(typing.get_args(Channel.model_fields["capabilities"].annotation)[0]))
+    assert channel_types and capabilities
+    for language in LANGUAGES:
+        flat = raw_flat(language)
+        for channel_type in channel_types:
+            assert f"channel.{channel_type}" in flat, (language, channel_type)
+            assert f"channel_short.{channel_type}" in flat, (language, channel_type)
+        for kind in {k.value for k in Kind} | capabilities:
+            assert f"kind.{kind}" in flat, (language, kind)
+
+
+def test_generic_error_promises_nothing_about_publication_and_does_not_invite_a_blind_retry():
+    """error.generic is shown when the outcome of an action may be unknown: MANIFEST "unknown, not blind retry"."""
+    for language in LANGUAGES:
+        text = t(language, "error.generic")
+        assert "/plan" in text, language  # look first, then repeat
+        assert not re.search(r"(?i)nothing|ничего|нічого|did not|not published", text), (language, text)
 
 
 def test_command_words_are_printed_in_the_hint():
@@ -276,6 +302,21 @@ def test_parse_catalog_rejects_malformed_files():
     for language, text in bad:
         with pytest.raises(I18nError):
             parse_catalog(language, text)
+
+
+def test_duplicate_keys_are_rejected_instead_of_silently_keeping_the_last():
+    for text in ("a: first\na: second", "a:\n  b: x\n  b: y", "a: {b: x}\na: {c: y}"):
+        with pytest.raises(I18nError, match="duplicate key"):
+            parse_catalog("en", text)
+    with pytest.raises(I18nError):
+        parse_catalog("en", "? [1, 2]\n: x")  # unhashable key must be an I18nError too, not a TypeError
+
+
+def test_plural_forms_of_one_entry_must_use_the_same_parameters():
+    with pytest.raises(I18nError, match="different parameters"):
+        parse_catalog("uk", "a: {one: '{n} f {minutes}', few: '{n} fs', many: '{n} fs {minutes}'}")
+    assert parse_catalog("uk", "a: {one: 'one file {m}', few: '{n} f {m}', many: '{n} fs {m}'}")  # `n` may be omitted
+    assert parse_catalog("en", "a: {one: 'a file', other: '{n} files'}")
 
 
 def test_check_parity_reports_every_kind_of_drift():

@@ -104,24 +104,26 @@ reason:
   channel_capability: "канал не поддерживает этот формат"
   unknown: "правила публикаций этого не разрешают"
 error:
-  generic: "Что-то пошло не так. Ничего не опубликовано, попробуй ещё раз."
+  generic: "Что-то пошло не так. Результат не подтверждён. Посмотри /plan, прежде чем повторять."
   try_later: "Сейчас не получается, попробуй позже."
   unknown_command: "Не понимаю команду. Посмотри /start."
   rate_limited: "Слишком много сообщений подряд, подожди минуту."
 channel:
-  fb: "Facebook"
+  fb_page: "Facebook"
   ig: "Instagram"
-  gbp: "Google"
-  tg: "Telegram"
+  gmb: "Google"
+  tg_channel: "Telegram"
   yt: "YouTube"
   tiktok: "TikTok"
+  linkedin: "LinkedIn"
 channel_short:
-  fb: "FB"
+  fb_page: "FB"
   ig: "IG"
-  gbp: "Google"
-  tg: "Telegram"
+  gmb: "Google"
+  tg_channel: "Telegram"
   yt: "YouTube"
   tiktok: "TikTok"
+  linkedin: "LinkedIn"
 shabbat:
   after_ack:
     one: "Шабат закончился. Принято {n} файл, пришедший во время шабата."

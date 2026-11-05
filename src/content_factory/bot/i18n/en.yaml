@@ -102,24 +102,26 @@ reason:
   channel_capability: "the channel does not support this format"
   unknown: "publishing rules do not allow it"
 error:
-  generic: "Something went wrong. Nothing was published. Try again."
+  generic: "Something went wrong. The result is not confirmed. Check /plan before repeating."
   try_later: "This is not possible right now. Try again later."
   unknown_command: "I do not recognize that command. Check /start."
   rate_limited: "Too many messages in a row. Wait a minute."
 channel:
-  fb: "Facebook"
+  fb_page: "Facebook"
   ig: "Instagram"
-  gbp: "Google"
-  tg: "Telegram"
+  gmb: "Google"
+  tg_channel: "Telegram"
   yt: "YouTube"
   tiktok: "TikTok"
+  linkedin: "LinkedIn"
 channel_short:
-  fb: "FB"
+  fb_page: "FB"
   ig: "IG"
-  gbp: "Google"
-  tg: "Telegram"
+  gmb: "Google"
+  tg_channel: "Telegram"
   yt: "YouTube"
   tiktok: "TikTok"
+  linkedin: "LinkedIn"
 shabbat:
   after_ack:
     one: "Shabbat has ended. Accepted {n} file that arrived during Shabbat."

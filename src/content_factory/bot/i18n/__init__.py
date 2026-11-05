@@ -4,7 +4,7 @@ Use `t(language, "card.approved", when=..., channels=...)`. Strings are plain te
 Unknown key or missing parameter raises I18nError: a wrong message must fail in tests or at boot, not reach a person.
 Call `validate_catalogs()` once at bot startup (fail-fast, PLAN 4 п.6 spirit: broken config stops the start).
 """
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from functools import lru_cache
 from importlib import resources
 from string import Formatter
@@ -25,6 +25,20 @@ Entry = str | dict[str, str]
 
 class I18nError(Exception):
     pass
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """safe_load keeps the last of two equal keys; in a message catalog that silently drops a text."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if isinstance(key, Hashable):  # an unhashable key is rejected by the parent class
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
+                seen.add(key)
+        return super().construct_mapping(node, deep)
 
 
 def normalize_language(code: str | None) -> str:
@@ -84,6 +98,12 @@ def _flatten(node: Mapping, prefix: str, out: dict[str, Entry], language: str) -
             for form, text in value.items():
                 if not isinstance(text, str) or not text or text != text.strip() or "\n" in text:
                     raise I18nError(f"{language}: {key}.{form} must be a non-empty single line without edge spaces")
+            # `n` may be left out of a form ("a file"); any other parameter must be in every form, or the
+            # message loses data for some counts only.
+            by_form = {form: _template_fields(text, f"{language}: {key}.{form}") - {"n"} for form, text in value.items()}
+            if len(set(by_form.values())) != 1:
+                shown = {form: sorted(names) for form, names in by_form.items()}
+                raise I18nError(f"{language}: {key} plural forms use different parameters: {shown}")
             out[key] = dict(value)
         elif isinstance(value, dict) and value:
             _flatten(value, f"{key}.", out, language)
@@ -96,7 +116,7 @@ def parse_catalog(language: str, text: str) -> dict[str, Entry]:
     if language not in REQUIRED_PLURALS:
         raise I18nError(f"unsupported language {language!r}")
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - SafeLoader subclass
     except yaml.YAMLError as exc:
         raise I18nError(f"{language}: invalid YAML: {exc}") from None
     if not isinstance(data, dict) or not data:
