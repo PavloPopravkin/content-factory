@@ -20,3 +20,22 @@ Fixed in round 2: findings 1-4, 10, 12, 13, 14. Still open, P2:
 - 8: `history()`/`slots()` unbounded and N+1.
 - 9: reconcile rewrites state each tick, original error text lost, stuck deliveries need alerting.
 - 11: tenant isolation is enforced at the database layer only; add service-layer checks with the admin/bot phases.
+
+## Открыто после T1.2, платформенная схема (2026-11-05)
+- `shabbat_locations` обязательны, но `planner.admit` и `send_gate` пока читают только `schedule.blackout`. Окно по
+  локациям считает `shabbat.py` (T1.1); подключить его и убрать дубль координат в `blackout.sunset_shabbat`, иначе
+  у тенанта два источника места шабата.
+- `approval_mode` выводится из блока `approval`, класс для `required_for` пока только `Kind` (post, reel, story).
+  Классы `donation` и `offer` требуют расширить `Slot.kind` (пересборка CHECK в `slot`), отдельным шагом.
+- `member` без `postiz_user_id`: сопоставление пользователя Postiz из JWT добавит T5.1 через ALTER.
+- `active_publisher`: значение в YAML только seed, расхождение YAML и базы молча игнорируется и не видно в `cf status`.
+  Передача канала от legacy к фабрике слоты не дренирует: публикации legacy не попадают в `history()`, лимиты их не
+  видят, а слоты, накопленные за теневой режим, могут уйти сразу после cutover. Закрывает T8.1 (generation/lease, drain).
+- `schedule.per_channel_caps`: при планировании (L0) слот считается для всех его каналов, даже если доставлены не все (консервативно). При отправке (L1) счёт идёт по `Store.channel_attempts`, по времени доставки самого канала.
+- `postiz_api_key_ref` и канал связаны конфигом (канал Postiz обязан брать ключ организации тенанта), но принадлежность `integration` этой организации публикатор не проверяет: сверка с API Postiz при подключении канала, T1.9.
+- Журнал `attempt` защищён триггерами (идентичность неизменна, состояния идут вперёд, удаление запрещено), но резервацию и переход `sent -> denied` по доказательству отсутствия эффекта ещё никто не выполняет: T1.5.
+- `attempt` и `ingress_update`: пока схема и модели. Протокол резервации (T1.5), `sent` до HTTP и перевод в `denied`
+  только при доказанном отсутствии эффекта, как и приём апдейтов до ACK (T2.7), реализуют потребители.
+- `bot_binding` и `ingress_update` вне правила "tenant_slug NOT NULL в каждой таблице" (список в `tests/test_storage.py`).
+  Изоляцию там держат `bot_binding_tenant` и составной FK `ingress_update`; проверить на ревью T1.8.
+

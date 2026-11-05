@@ -41,8 +41,13 @@ def blackout_violations(at: datetime, tenant: Tenant) -> list[str]:
     return []
 
 
-def admit(slot: Slot, tenant: Tenant, existing: list[Slot]) -> list[str]:
-    """Return [] on admission, otherwise stable human-readable policy violations."""
+def admit(slot: Slot, tenant: Tenant, existing: list[Slot], *,
+          channel_attempts: list[tuple[str, str, datetime]] | None = None) -> list[str]:
+    """Return [] on admission, otherwise stable human-readable policy violations.
+
+    channel_attempts, when given, is (slot_id, channel_id, attempted_at) per real delivery (Store.channel_attempts).
+    Sending passes it so a channel's daily cap counts that channel's own attempt time; planning leaves it None and
+    counts every other slot against each channel it targets."""
     if slot.tenant_slug != tenant.slug:
         return ["tenant mismatch"]
     violations = []
@@ -67,7 +72,15 @@ def admit(slot: Slot, tenant: Tenant, existing: list[Slot]) -> list[str]:
     if not (start <= minute < end if start < end else minute >= start or minute < end):
         violations.append("outside working hours")
     violations.extend(blackout_violations(slot.at, tenant))
+    if channel_attempts is None:
+        used = [(channel, s.at) for s in others for channel in s.channel_ids]
+    else:
+        used = [(channel, at) for slot_id, channel, at in channel_attempts if slot_id != slot.id]
     for channel_id in slot.channel_ids:
+        cap = tenant.schedule.per_channel_caps.get(channel_id)
+        if cap is not None and sum(channel == channel_id and at.astimezone(ZoneInfo(tenant.timezone)).date()
+                                   == local.date() for channel, at in used) >= cap:
+            violations.append(f"daily cap: channel {channel_id}")
         try:
             channel = tenant.channel(channel_id)
             capability = "carousel" if slot.kind == Kind.POST and len(slot.media_ids) > 1 else slot.kind.value

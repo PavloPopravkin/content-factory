@@ -2,7 +2,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Model(BaseModel):
@@ -22,6 +22,62 @@ class State(StrEnum):
     FAILED = "failed"
     UNKNOWN = "unknown"
     DEFERRED = "deferred"
+
+
+class TenantKind(StrEnum):
+    MINISTRY = "ministry"
+    CHARITY = "charity"
+    COMMERCE = "commerce"
+
+
+class ApprovalMode(StrEnum):
+    NONE = "none"
+    REQUIRED = "required"
+    REQUIRED_FOR = "required_for"
+
+
+class Role(StrEnum):
+    CONTRIBUTOR = "contributor"
+    APPROVER = "approver"
+    ADMIN = "admin"
+    VIEWER = "viewer"
+
+
+class BotMode(StrEnum):
+    STEWARD = "steward"
+    WEBHOOK = "webhook"
+
+
+class ActivePublisher(StrEnum):
+    """Exactly one of these owns a channel at any time; the factory sends only when it is FACTORY."""
+    FACTORY = "factory"
+    LEGACY_YOURHELP = "legacy_yourhelp"
+    LEGACY_AUTOPOST = "legacy_autopost"
+
+
+class IngressKind(StrEnum):
+    MEDIA = "media"
+    TEXT = "text"
+    VOICE = "voice"
+    CALLBACK = "callback"
+
+
+class AttemptStep(StrEnum):
+    SEND = "send"
+    COMMENT = "comment"
+    FINALIZE = "finalize"
+
+
+class AttemptState(StrEnum):
+    RESERVED = "reserved"
+    SENT = "sent"
+    UNKNOWN = "unknown"
+    DENIED = "denied"
+    DONE = "done"
+
+
+# Secrets are referenced by environment/vault name; the database and YAML never hold the value.
+SECRET_REF = r"^[A-Z_][A-Z0-9_]*$"
 
 
 def new_id() -> str:
@@ -93,3 +149,67 @@ class Result(Model):
     external_ids: dict[str, Any] = Field(default_factory=dict)
     parts: list[Part] = Field(default_factory=list)
     error: str | None = None
+
+
+class Member(Model):
+    id: str = Field(default_factory=new_id)
+    tenant_slug: str
+    tg_user_id: int = Field(gt=0)
+    role: Role
+    display_name: str = Field(min_length=1)
+    language: str = Field(pattern=r"^[a-z]{2,3}$")
+
+    @field_validator("display_name")
+    @classmethod
+    def not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("display_name must not be blank")
+        return value
+
+
+class BotBinding(Model):
+    """A bot is a platform resource; tenancy is the set of tenants it serves (table bot_binding_tenant)."""
+    bot_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    token_ref: str = Field(pattern=SECRET_REF)
+    mode: BotMode
+    tenant_slugs: list[str] = Field(min_length=1)
+    secret_token_ref: str | None = Field(default=None, pattern=SECRET_REF)
+
+    @model_validator(mode="after")
+    def consistent(self) -> "BotBinding":
+        if len(set(self.tenant_slugs)) != len(self.tenant_slugs):
+            raise ValueError("tenant_slugs must be unique")
+        if self.mode == BotMode.WEBHOOK and self.secret_token_ref is None:
+            raise ValueError("webhook bot requires secret_token_ref")
+        if self.mode == BotMode.STEWARD and self.secret_token_ref is not None:
+            raise ValueError("steward bot receives no webhook of ours and must not carry secret_token_ref")
+        if self.secret_token_ref == self.token_ref:
+            raise ValueError("secret_token_ref must differ from token_ref")
+        return self
+
+
+class IngressUpdate(Model):
+    """Raw Telegram update persisted before ACK. The tenant is unknown until the batch tenant is chosen."""
+    bot_id: str
+    update_id: int
+    tenant_slug: str | None = None
+    tg_user_id: int
+    message_id: int | None = None
+    media_group_id: str | None = None
+    kind: IngressKind
+    raw_ref: str = Field(min_length=1)
+    batch_id: str | None = None
+    ts: AwareDatetime
+
+
+class Attempt(Model):
+    """One-shot reservation of a Postiz mutation; see migrations/003_platform.sql for the invariants."""
+    tenant_slug: str
+    slot_id: str
+    channel_id: str
+    attempt_id: str = Field(default_factory=new_id, min_length=1)
+    postiz_post_id: str = Field(min_length=1)
+    step: AttemptStep
+    state: AttemptState = AttemptState.RESERVED
+    created_at: AwareDatetime
+    updated_at: AwareDatetime

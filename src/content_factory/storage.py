@@ -10,7 +10,7 @@ import sqlite3
 from typing import Iterator
 
 from .config import Tenant
-from .models import Asset, Delivery, Part, Result, Slot, State, new_id
+from .models import ActivePublisher, Asset, BotBinding, Delivery, Member, Part, Result, Role, Slot, State, new_id
 
 
 def utc_text(at: datetime) -> str:
@@ -87,13 +87,103 @@ class Store:
                     raise
 
     def register(self, tenant: Tenant) -> None:
-        with self.db:
-            self.db.execute("""INSERT INTO tenant VALUES(?,?,?) ON CONFLICT(tenant_slug)
-                DO UPDATE SET name=excluded.name,config=excluded.config""",
-                (tenant.slug, tenant.name, tenant.model_dump_json(by_alias=True)))
-            for channel in tenant.channels:
-                self.db.execute("""INSERT INTO channel VALUES(?,?,?) ON CONFLICT(tenant_slug,id)
-                    DO UPDATE SET config=excluded.config""", (tenant.slug, channel.id, channel.model_dump_json()))
+        # The owner is runtime state: excluded from stored config and never updated here (see set_active_publisher).
+        snapshot = {"channels": {"__all__": {"active_publisher"}}}
+        try:
+            with self.db:
+                self.db.execute("""INSERT INTO tenant(tenant_slug,name,config,postiz_org_id,postiz_api_key_ref)
+                    VALUES(?,?,?,?,?) ON CONFLICT(tenant_slug) DO UPDATE SET name=excluded.name,
+                    config=excluded.config,postiz_org_id=excluded.postiz_org_id,
+                    postiz_api_key_ref=excluded.postiz_api_key_ref""",
+                    (tenant.slug, tenant.name, tenant.model_dump_json(by_alias=True, exclude=snapshot),
+                     tenant.postiz_org_id, tenant.postiz_api_key_ref))
+                for channel in tenant.channels:
+                    self.db.execute("""INSERT INTO channel(tenant_slug,id,config,active_publisher) VALUES(?,?,?,?)
+                        ON CONFLICT(tenant_slug,id) DO UPDATE SET config=excluded.config""",
+                                    (tenant.slug, channel.id, channel.model_dump_json(exclude={"active_publisher"}),
+                                     channel.active_publisher))
+        except sqlite3.IntegrityError as exc:
+            message = str(exc)  # SQLite names the column or the index, by version
+            if tenant.postiz_org_id and "postiz_org" in message:
+                raise ValueError(f"postiz_org_id {tenant.postiz_org_id!r} is already bound to another tenant") from exc
+            if tenant.postiz_api_key_ref and ("postiz_api_key_ref" in message or "postiz_key" in message):
+                raise ValueError(
+                    f"postiz_api_key_ref {tenant.postiz_api_key_ref!r} is already used by another tenant") from exc
+            raise
+
+    def active_publisher(self, tenant: str, channel_id: str) -> ActivePublisher:
+        row = self.db.execute("SELECT active_publisher FROM channel WHERE tenant_slug=? AND id=?",
+                              (tenant, channel_id)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown channel {channel_id!r} for tenant {tenant}")
+        return ActivePublisher(row[0])
+
+    def set_active_publisher(self, tenant: str, channel_id: str, owner: ActivePublisher, *,
+                             expected: ActivePublisher) -> None:
+        """Cutover step: the only way to change who publishes a channel. Compare-and-swap, journaled,
+        and refused while a tick holds the database lock so ownership cannot flip mid-send."""
+        with self.lock(), self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.active_publisher(tenant, channel_id)
+            if current != expected:
+                raise ValueError(f"channel {channel_id} is owned by {current.value}, expected {expected.value}")
+            if owner == current:
+                raise ValueError(f"channel {channel_id} is already owned by {owner.value}")
+            self.db.execute("UPDATE channel SET active_publisher=? WHERE tenant_slug=? AND id=?",
+                            (owner, tenant, channel_id))
+            self._event(tenant, "active_publisher_changed",
+                        details={"channel_id": channel_id, "from": current.value, "to": owner.value})
+
+    def add_member(self, member: Member) -> None:
+        try:
+            with self.db:
+                self.db.execute("""INSERT INTO member(id,tenant_slug,tg_user_id,role,display_name,language,created_at)
+                    VALUES(?,?,?,?,?,?,?)""",
+                                (member.id, member.tenant_slug, member.tg_user_id, member.role, member.display_name,
+                                 member.language, utc_text(datetime.now(timezone.utc))))
+                self._event(member.tenant_slug, "member_added",
+                            details={"member_id": member.id, "role": member.role.value})
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"cannot add member to tenant {member.tenant_slug}: {exc}") from exc
+
+    def get_member(self, tenant: str, member_id: str) -> Member:
+        row = self.db.execute("SELECT * FROM member WHERE tenant_slug=? AND id=?", (tenant, member_id)).fetchone()
+        if row is None:
+            raise ValueError(f"member {member_id} not found for tenant {tenant}")
+        return Member.model_validate({k: row[k] for k in Member.model_fields})
+
+    def member_by_tg(self, tenant: str, tg_user_id: int) -> Member | None:
+        row = self.db.execute("SELECT * FROM member WHERE tenant_slug=? AND tg_user_id=?",
+                              (tenant, tg_user_id)).fetchone()
+        return Member.model_validate({k: row[k] for k in Member.model_fields}) if row else None
+
+    def members(self, tenant: str, role: Role | None = None) -> list[Member]:
+        query, params = "SELECT * FROM member WHERE tenant_slug=?", [tenant]
+        if role is not None:
+            query, params = query + " AND role=?", [*params, role]
+        return [Member.model_validate({k: r[k] for k in Member.model_fields})
+                for r in self.db.execute(query + " ORDER BY created_at,id", params)]
+
+    def bind_bot(self, binding: BotBinding) -> None:
+        try:
+            with self.db:
+                self.db.execute("""INSERT INTO bot_binding(bot_id,token_ref,mode,secret_token_ref)
+                    VALUES(?,?,?,?)""",
+                                (binding.bot_id, binding.token_ref, binding.mode, binding.secret_token_ref))
+                for slug in binding.tenant_slugs:
+                    self.db.execute("INSERT INTO bot_binding_tenant(bot_id,tenant_slug) VALUES(?,?)",
+                                    (binding.bot_id, slug))
+                    self._event(slug, "bot_bound", details={"bot_id": binding.bot_id, "mode": binding.mode.value})
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"cannot bind bot {binding.bot_id}: {exc}") from exc
+
+    def get_bot(self, bot_id: str) -> BotBinding:
+        row = self.db.execute("SELECT * FROM bot_binding WHERE bot_id=?", (bot_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"bot {bot_id} not found")
+        slugs = [r[0] for r in self.db.execute(
+            "SELECT tenant_slug FROM bot_binding_tenant WHERE bot_id=? ORDER BY tenant_slug", (bot_id,))]
+        return BotBinding.model_validate({**dict(row), "tenant_slugs": slugs})
 
     def _event(self, tenant: str, event: str, *, slot_id: str | None = None,
                delivery_id: str | None = None, details: dict | None = None) -> None:
@@ -342,6 +432,12 @@ class Store:
     def parts(self, tenant: str, delivery_id: str) -> list[Part]:
         return [Part.model_validate(dict(r)) for r in self.db.execute(
             "SELECT * FROM part WHERE tenant_slug=? AND delivery_id=? ORDER BY rowid", (tenant, delivery_id))]
+
+    def channel_attempts(self, tenant: str) -> list[tuple[str, str, datetime]]:
+        """(slot_id, channel_id, attempted_at) per delivery: a channel's day is its own attempt time, which
+        history() hides by collapsing a slot's deliveries to the earliest one."""
+        return [(r["slot_id"], r["channel_id"], datetime.fromisoformat(r["created_at"])) for r in self.db.execute(
+            "SELECT slot_id,channel_id,created_at FROM delivery WHERE tenant_slug=?", (tenant,))]
 
     def history(self, tenant: str) -> list[Slot]:
         """One slot per attempted publication, at its real attempt time, including uncertain sends."""
