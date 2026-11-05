@@ -16,7 +16,9 @@ from content_factory.storage import (ApprovalDenied, ApprovalError, LockedError,
 MIGRATIONS = Path(__file__).parents[1] / "migrations"
 # Bot-scoped tables: one bot serves several tenants, and an ingress row precedes the batch tenant choice.
 # Tenancy is carried by bot_binding_tenant (NOT NULL tenant_slug, FK) and by ingress_update's composite FK.
-PLATFORM_SCOPED = {"bot_binding", "ingress_update"}
+# admin_token_use burns a JWT id before any tenant is known; admin_session.tenant_slug is NULL only for a platform
+# administrator whose Postiz organisation is not a tenant (migration 010).
+PLATFORM_SCOPED = {"bot_binding", "ingress_update", "admin_token_use", "admin_session"}
 
 
 def test_migrations_wal_idempotence_and_tenant_columns(store):
