@@ -1,20 +1,93 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from enum import StrEnum
 import fcntl
 import hashlib
 from importlib.resources import files
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
-from typing import Iterator
+from typing import Any, Iterator
+
+from pydantic import AwareDatetime
 
 from .config import Tenant
-from .models import Asset, Delivery, Part, Result, Slot, State, new_id
+from .models import Asset, Delivery, Model, Part, Result, Slot, State, new_id
+
+HASH_VERSION = 2
+ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}")
 
 
 def utc_text(at: datetime) -> str:
     return at.astimezone(timezone.utc).isoformat()
+
+
+class Via(StrEnum):
+    """Channel an approval came through. IMPORT is journal history only and never approves anything."""
+    BOT = "bot"
+    ADMIN = "admin"
+    GRANT = "grant"
+    CLI = "cli"
+    IMPORT = "import"
+
+
+# bot and admin approvals answer a card the approver saw, so they must present its nonce.
+CARD_VIA = (Via.BOT, Via.ADMIN)
+DIRECT_VIA = (Via.GRANT, Via.CLI)
+
+
+class ApprovalError(ValueError):
+    pass
+
+
+class ApprovalDenied(ApprovalError):
+    """The actor or channel is not allowed to approve for this tenant; recorded in the event log."""
+
+
+class ApprovalChallenge(Model):
+    tenant_slug: str
+    slot_id: str
+    nonce: str
+    slot_version: int
+    content_hash: str
+    expires_at: AwareDatetime
+
+
+class ApprovalRecord(Model):
+    id: str
+    tenant_slug: str
+    slot_id: str
+    slot_version: int
+    content_hash: str
+    actor: str
+    via: Via
+    nonce: str | None
+    ts: AwareDatetime
+
+
+def media_digest(asset: Asset) -> dict[str, Any]:
+    """What is published, not where it lives: byte digest when known, otherwise the URL that identifies it."""
+    entry: dict[str, Any] = {"kind": asset.kind, "sha256": asset.sha256, "size": asset.size,
+                             "width": asset.width, "height": asset.height, "duration": asset.duration}
+    if asset.sha256 is None:
+        entry["source"] = asset.source
+    return entry
+
+
+def execution_payload(slot: Slot, channels: list[dict[str, Any]], media: list[Asset]) -> dict[str, Any]:
+    """Canonical per-channel publish payload (PLAN-PLATFORM 4 п.1). Every part of it gates the approval."""
+    when = slot.at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    digests = [media_digest(a) for a in media]
+    return {"v": HASH_VERSION, "tenant": slot.tenant_slug, "kind": str(slot.kind), "when_utc": when,
+            "channels": [{"config": config, "text": slot.caption, "media": digests}
+                         for config in sorted(channels, key=lambda c: c["id"])]}
+
+
+def payload_hash(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class LockedError(RuntimeError):
@@ -162,46 +235,176 @@ class Store:
             media = self.media(slot)
             for asset in media:
                 self.pin_asset(asset)
-        channels = [json.loads(self.db.execute("SELECT config FROM channel WHERE tenant_slug=? AND id=?",
-                    (slot.tenant_slug, channel)).fetchone()[0]) for channel in sorted(slot.channel_ids)]
-        payload = {"caption": slot.caption, "kind": slot.kind, "channels": channels,
-                   "media": [a.model_dump(mode="json") for a in media]}
-        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        channels = []
+        for channel_id in sorted(slot.channel_ids):
+            row = self.db.execute("SELECT config FROM channel WHERE tenant_slug=? AND id=?",
+                                  (slot.tenant_slug, channel_id)).fetchone()
+            if row is None:
+                raise ValueError(f"channel {channel_id} is not registered for tenant {slot.tenant_slug}")
+            channels.append(json.loads(row[0]))
+        return payload_hash(execution_payload(slot, channels, media))
 
     def check_approval(self, slot: Slot) -> Slot:
         if slot.approved_version is not None:
             try:
-                valid = slot.approved_hash == self.content_hash(slot)
+                valid = slot.approved_hash == self.content_hash(slot) and self._journaled(slot)
             except (ValueError, OSError):
                 valid = False
             if not valid:
                 with self.db:
                     self.db.execute("UPDATE slot SET approved_version=NULL,approved_hash=NULL WHERE tenant_slug=? AND id=?",
                                     (slot.tenant_slug, slot.id))
-                    self._event(slot.tenant_slug, "approval_reset", slot_id=slot.id)
+                    self._event(slot.tenant_slug, "approval_reset", slot_id=slot.id,
+                                details={"version": slot.approved_version, "reason": "content or approval record changed"})
                 slot.approved_version = None
                 slot.approved_hash = None
         return slot
 
-    def approve(self, tenant: str, slot_id: str) -> None:
-        slot = self.get_slot(tenant, slot_id)
-        original_media = self.media(slot)
-        media = [a.model_copy(deep=True) for a in original_media]
-        # Hash large files before acquiring SQLite's writer lock so cancel stays responsive.
+    def _journaled(self, slot: Slot) -> bool:
+        """The slot columns are a cache: an approval counts only while a live approval row backs it."""
+        return self.db.execute("""SELECT 1 FROM approval WHERE tenant_slug=? AND slot_id=? AND slot_version=?
+            AND content_hash=? AND via!='import'""",
+            (slot.tenant_slug, slot.id, slot.approved_version, slot.approved_hash)).fetchone() is not None
+
+    # --- approvers --------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _actor(actor: str) -> str:
+        if not isinstance(actor, str) or not ACTOR.fullmatch(actor):
+            raise ApprovalError("actor is required: a non-empty id such as tg:12345 without spaces")
+        return actor
+
+    def add_approver(self, tenant: str, actor: str, *, at: datetime | None = None) -> None:
+        self._actor(actor)
+        if self.db.execute("SELECT 1 FROM tenant WHERE tenant_slug=?", (tenant,)).fetchone() is None:
+            raise ValueError(f"tenant {tenant} is not registered")
+        with self.db:
+            added = self.db.execute("INSERT INTO approver VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                                    (tenant, actor, utc_text(at or datetime.now(timezone.utc)))).rowcount
+            if added:
+                self._event(tenant, "approver_added", details={"actor": actor})
+
+    def remove_approver(self, tenant: str, actor: str) -> None:
+        with self.db:
+            removed = self.db.execute("DELETE FROM approver WHERE tenant_slug=? AND actor=?", (tenant, actor)).rowcount
+            if removed:
+                self._event(tenant, "approver_removed", details={"actor": actor})
+
+    def approvers(self, tenant: str) -> list[str]:
+        return [r[0] for r in self.db.execute("SELECT actor FROM approver WHERE tenant_slug=? ORDER BY actor", (tenant,))]
+
+    def is_approver(self, tenant: str, actor: str) -> bool:
+        return self.db.execute("SELECT 1 FROM approver WHERE tenant_slug=? AND actor=?",
+                               (tenant, actor)).fetchone() is not None
+
+    def _authorize(self, tenant: str, actor: str, via: Via) -> None:
+        if not self.is_approver(tenant, actor):
+            raise ApprovalDenied(f"{actor} is not an approver of tenant {tenant}")
+        if via == Via.GRANT:
+            row = self.db.execute("SELECT config FROM tenant WHERE tenant_slug=?", (tenant,)).fetchone()
+            # Unknown kind fails closed: a standing grant is a charity exception, never for commerce (PLAN 7.2).
+            if row is None or json.loads(row[0]).get("kind") != "charity":
+                raise ApprovalDenied("grant approvals are allowed only for charity tenants")
+
+    # --- approval ---------------------------------------------------------------------------------------------
+
+    def _pinned(self, slot: Slot) -> tuple[list[Asset], list[Asset]]:
+        original = self.media(slot)
+        media = [a.model_copy(deep=True) for a in original]
+        # Hash large files before taking SQLite's writer lock so cancel stays responsive.
         for asset in media:
             self.pin_asset(asset)
+        return original, media
+
+    def issue_approval_nonce(self, tenant: str, slot_id: str, *, expires_at: datetime,
+                             at: datetime | None = None) -> ApprovalChallenge:
+        """Open a card for the slot as it is now. Any edit makes the card stale; it works once, until expires_at."""
+        now = at or datetime.now(timezone.utc)
+        if expires_at.tzinfo is None or expires_at <= now:
+            raise ApprovalError("card expiry must be a future timestamp with a UTC offset")
+        slot = self.get_slot(tenant, slot_id)
+        _, media = self._pinned(slot)
         fingerprint = self.content_hash(slot, media=media)
+        challenge = ApprovalChallenge(tenant_slug=tenant, slot_id=slot_id, nonce=secrets.token_urlsafe(12),
+                                      slot_version=slot.version, content_hash=fingerprint, expires_at=expires_at)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if (self.get_slot(tenant, slot_id) != slot or self.media(slot) != original_media
-                    or self.content_hash(slot, media=media) != fingerprint):
-                raise ValueError("slot changed during approval; review and approve again")
-            for asset in media:
-                self.db.execute("UPDATE asset SET data=? WHERE tenant_slug=? AND id=?",
-                                (asset.model_dump_json(), tenant, asset.id))
-            self.db.execute("UPDATE slot SET approved_version=version,approved_hash=? WHERE tenant_slug=? AND id=?",
-                            (fingerprint, tenant, slot_id))
-            self._event(tenant, "slot_approved", slot_id=slot_id)
+            if self.get_slot(tenant, slot_id) != slot:
+                raise ApprovalError("slot changed while the card was prepared; issue it again")
+            self.db.execute("""INSERT INTO approval_nonce(nonce,tenant_slug,slot_id,slot_version,content_hash,created_at,expires_at)
+                VALUES(?,?,?,?,?,?,?)""", (challenge.nonce, tenant, slot_id, slot.version, fingerprint,
+                                           utc_text(now), utc_text(expires_at)))
+        return challenge
+
+    def approve(self, tenant: str, slot_id: str, *, actor: str, via: Via | str, nonce: str | None = None,
+                at: datetime | None = None) -> ApprovalRecord:
+        """Approve the slot's current content as `actor`, who must be an approver of the tenant.
+
+        bot/admin approvals answer a card and must present its nonce. cli/grant approve what is stored now.
+        """
+        try:
+            via = Via(via)
+        except ValueError:
+            raise ApprovalError(f"unknown approval channel {via!r}") from None
+        if via == Via.IMPORT:
+            raise ApprovalError("import records are history and cannot approve a slot")
+        self._actor(actor)
+        if nonce is None and via in CARD_VIA:
+            raise ApprovalError(f"a card nonce is required for {via} approvals")
+        now = at or datetime.now(timezone.utc)
+        slot = self.get_slot(tenant, slot_id)
+        try:
+            self._authorize(tenant, actor, via)  # fail fast, before hashing large files; repeated under the lock
+            original_media, media = self._pinned(slot)
+            fingerprint = self.content_hash(slot, media=media)
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                if (self.get_slot(tenant, slot_id) != slot or self.media(slot) != original_media
+                        or self.content_hash(slot, media=media) != fingerprint):
+                    raise ApprovalError("slot changed during approval; review and approve again")
+                self._authorize(tenant, actor, via)
+                nonce = self._spend_nonce(tenant, slot, fingerprint, nonce, now)
+                for asset in media:
+                    self.db.execute("UPDATE asset SET data=? WHERE tenant_slug=? AND id=?",
+                                    (asset.model_dump_json(), tenant, asset.id))
+                self.db.execute("UPDATE slot SET approved_version=version,approved_hash=? WHERE tenant_slug=? AND id=?",
+                                (fingerprint, tenant, slot_id))
+                record = ApprovalRecord(id=new_id(), tenant_slug=tenant, slot_id=slot_id, slot_version=slot.version,
+                                        content_hash=fingerprint, actor=actor, via=via, nonce=nonce, ts=now)
+                self.db.execute("INSERT INTO approval VALUES(?,?,?,?,?,?,?,?,?)",
+                                (record.id, tenant, slot_id, slot.version, fingerprint, actor, via, nonce, utc_text(now)))
+                self._event(tenant, "slot_approved", slot_id=slot_id,
+                            details={"actor": actor, "via": via, "version": slot.version, "hash": fingerprint})
+        except ApprovalDenied as exc:
+            # The failed attempt rolled back; the denial itself must stay visible.
+            self.event(tenant, "approval_denied", slot_id=slot_id, details={"actor": actor, "via": via, "reason": str(exc)})
+            raise
+        return record
+
+    def _spend_nonce(self, tenant: str, slot: Slot, fingerprint: str, nonce: str | None, now: datetime) -> str:
+        if nonce is None:  # direct approval: mint and spend in one step so every live approval carries a nonce
+            nonce = secrets.token_urlsafe(12)
+            self.db.execute("""INSERT INTO approval_nonce(nonce,tenant_slug,slot_id,slot_version,content_hash,created_at,
+                expires_at,consumed_at) VALUES(?,?,?,?,?,?,?,?)""",
+                            (nonce, tenant, slot.id, slot.version, fingerprint, utc_text(now), utc_text(now), utc_text(now)))
+            return nonce
+        row = self.db.execute("SELECT * FROM approval_nonce WHERE tenant_slug=? AND nonce=?", (tenant, nonce)).fetchone()
+        if row is None or row["slot_id"] != slot.id:
+            raise ApprovalError("unknown approval nonce")
+        if row["consumed_at"] is not None:
+            raise ApprovalError("approval nonce was already used")
+        if datetime.fromisoformat(row["expires_at"]) <= now:
+            raise ApprovalError("approval nonce expired")
+        if row["slot_version"] != slot.version or row["content_hash"] != fingerprint:
+            raise ApprovalError("slot changed since the approval card was issued; request a new card")
+        # The caller holds BEGIN IMMEDIATE, so no other writer can spend the nonce between the check and this update.
+        self.db.execute("UPDATE approval_nonce SET consumed_at=? WHERE tenant_slug=? AND nonce=?", (utc_text(now), tenant, nonce))
+        return nonce
+
+    def approvals(self, tenant: str, slot_id: str) -> list[ApprovalRecord]:
+        return [ApprovalRecord.model_validate(dict(r)) for r in self.db.execute(
+            """SELECT id,tenant_slug,slot_id,slot_version,content_hash,actor,via,nonce,ts FROM approval
+            WHERE tenant_slug=? AND slot_id=? ORDER BY ts,rowid""", (tenant, slot_id))]
 
     def event(self, tenant: str, event: str, *, slot_id: str, delivery_id: str | None = None,
               details: dict | None = None) -> None:

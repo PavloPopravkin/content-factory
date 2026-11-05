@@ -33,7 +33,8 @@ cf db migrate
 SLOT_ID=$(cf slot add --tenant demo \
   --at "$(python -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())')" \
   --kind post --channels demo-feed --caption 'Hello from Content Factory')
-cf slot approve "$SLOT_ID"
+cf approver add --tenant demo --actor cli:operator
+cf slot approve "$SLOT_ID" --actor cli:operator
 cf tick --tenant demo
 cf status --tenant demo
 cf tick --tenant demo
@@ -54,7 +55,9 @@ cf tenant validate tenants/demo/tenant.yaml
 cf db migrate
 cf slot add --tenant demo --at '2026-10-26T10:00:00+02:00' --kind post \
   --channels demo-feed --caption 'A caption' --media ./photo.jpg --media ./second.jpg
-cf slot approve SLOT_ID --tenant demo
+cf approver add --tenant demo --actor tg:12345
+cf approver list --tenant demo
+cf slot approve SLOT_ID --tenant demo --actor tg:12345
 cf slot cancel SLOT_ID --tenant demo
 cf tick --tenant demo
 cf status --tenant demo
@@ -62,8 +65,9 @@ cf status --tenant demo
 
 `--channels` accepts comma-separated channel IDs. Repeat `--media` for local paths or HTTP(S) URLs.
 Times must contain a UTC offset. Cancel stops unsent channels and retains published objects and their ledger.
-Approval/cancel infer the tenant from the globally unique slot ID if `--tenant` is omitted. This local operator
-CLI is not an authentication or authorization service.
+Approval/cancel infer the tenant from the globally unique slot ID if `--tenant` is omitted. Approval needs an
+`--actor` that was registered with `cf approver add` for that tenant; the CLI records it with `via=cli`. This local
+operator CLI is not an authentication service: whoever can write the database can register an approver.
 
 ## Configuration and admission
 
@@ -80,10 +84,14 @@ Minimum gaps apply between all publication kinds and use elapsed UTC time across
 Multiple images/videos in a `post` require the channel's `carousel` capability.
 Manual approval, or a kind-specific approval requirement, binds to the exact slot version.
 `Store.revise()` increments the version and clears approval; slots with an existing delivery cannot be revised.
-Approval also stores a SHA-256 of the caption, kind, ordered media and channel configuration. Local files store
-their SHA-256 and size at ingest/approval and are checked again before upload. Before each request, content or
-target changes reset approval. URL media pins the URL and metadata, **not the bytes behind the URL**; use immutable
-URLs for approved derivatives. Remote media is not downloaded for integrity checks.
+Approval stores the actor, the channel it came through (`bot|admin|grant|cli`) and a one-time nonce in the
+append-only `approval` table, and pins a hash v2 of the final publish payload: per channel the text, the full channel
+configuration (integration id, settings), the digests of the ordered media, the kind and the publish time to the minute.
+The format and the card/nonce flow are in [docs/approval.md](docs/approval.md). Only an approver of the tenant can
+approve; a commerce tenant never accepts `via=grant`. Local files store their SHA-256 and size at ingest/approval and
+are checked again before upload. Before each request, content, target or approval-record changes reset approval.
+URL media pins the URL and metadata, **not the bytes behind the URL**; use immutable URLs for approved derivatives.
+Remote media is not downloaded for integrity checks.
 `schedule.max_lateness_minutes` defaults to 180. Older slots with unsent channels become `missed`, appear in
 `cf status`, and require a new slot; existing accepted/published objects remain in the delivery journal.
 Python's `tzdata` dependency supplies IANA timezones even when the host has no timezone database.
@@ -106,6 +114,8 @@ works while a tick is in an HTTP call. CLI writes use short SQLite transactions.
 `tenant_slug NOT NULL`; all domain links use composite tenant FKs.
 `schema_migrations` is global metadata with reserved scope `__schema__`.
 Migration 002 retains the delivery/part/event ledger and clears legacy approvals that had no content hash.
+Migration 004 clears every approval made under hash v1 (the payload changed) and adds `approver`, `approval_nonce`
+and `approval`; slots must be approved again after upgrading.
 
 A committed `submitting` delivery with a unique key is written **before** the adapter's first HTTP request.
 The `(tenant, slot, channel)` fence also prevents a later version from silently republishing the same slot.

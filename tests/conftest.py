@@ -41,10 +41,16 @@ def delivery(slot):
 
 
 @pytest.fixture
-def store(tmp_path, tenant):
+def approver():
+    return "tg:1001"
+
+
+@pytest.fixture
+def store(tmp_path, tenant, approver):
     with Store(tmp_path / "factory.sqlite3") as db:
         db.migrate()
         db.register(tenant)
+        db.add_approver(tenant.slug, approver)
         yield db
 
 

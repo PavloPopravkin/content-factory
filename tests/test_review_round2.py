@@ -85,7 +85,7 @@ def test_meta_reconcile_recovers_after_read_error(respx_mock, store, tenant, slo
     assert create.call_count == 2
 
 
-def test_cli_cancel_during_http_stops_next_request(respx_mock, store, tenant, slot, photo, now, client, monkeypatch, tmp_path):
+def test_cli_cancel_during_http_stops_next_request(respx_mock, store, tenant, slot, photo, now, client, monkeypatch, tmp_path, approver):
     import yaml
     enable(tenant, monkeypatch, 'telegram')
     directory = tmp_path / 'tenants' / tenant.slug
@@ -101,7 +101,7 @@ def test_cli_cancel_during_http_stops_next_request(respx_mock, store, tenant, sl
     def response(request):
         status = runner.invoke(app, args + ['status', '--tenant', tenant.slug])
         assert status.exit_code == 0, status.output
-        approved = runner.invoke(app, args + ['slot', 'approve', slot.id])
+        approved = runner.invoke(app, args + ['slot', 'approve', slot.id, '--actor', approver])
         assert approved.exit_code == 0, approved.output
         added = runner.invoke(app, args + ['slot', 'add', '--tenant', tenant.slug, '--kind', 'post',
                              '--at', (now + timedelta(days=1)).isoformat(), '--channels', slot.channel_ids[0]])
@@ -181,7 +181,7 @@ def test_postiz_org_bucket_survives_ticks_and_key_aliases(respx_mock, store, ten
 
 
 @pytest.mark.parametrize('change', ['caption', 'media', 'channels', 'channel_target'])
-def test_approval_hash_invalidates_changed_content(store, tenant, slot, photo, now, client, tmp_path, change):
+def test_approval_hash_invalidates_changed_content(store, tenant, slot, photo, now, client, tmp_path, change, approver):
     tenant.approval.mode = 'manual'
     file = tmp_path / 'photo.jpg'
     file.write_bytes(b'approved photo')
@@ -192,7 +192,7 @@ def test_approval_hash_invalidates_changed_content(store, tenant, slot, photo, n
     store.register(tenant)
     slot.media_ids = [photo.id]
     store.add_slot(slot)
-    store.approve(tenant.slug, slot.id)
+    store.approve(tenant.slug, slot.id, actor=approver, via='cli')
     if change == 'caption':
         with store.db:
             store.db.execute("UPDATE slot SET caption='edited' WHERE id=?", (slot.id,))
@@ -206,7 +206,7 @@ def test_approval_hash_invalidates_changed_content(store, tenant, slot, photo, n
     assert tick(store, tenant, clock=lambda: now, client=client).published == 0
     assert store.get_slot(tenant.slug, slot.id).approved_version is None
     assert not store.deliveries(tenant.slug)
-    store.approve(tenant.slug, slot.id)
+    store.approve(tenant.slug, slot.id, actor=approver, via='cli')
     assert tick(store, tenant, clock=lambda: now, client=client).published >= 1
 
 
@@ -258,7 +258,8 @@ def test_readme_quick_start_commands_with_dry_publisher(tmp_path):
     result = subprocess.run(['bash', '-euo', 'pipefail', '-c', commands], cwd=tmp_path, text=True,
                             capture_output=True, timeout=30,
                             env={'PATH': str(Path(sys.executable).parent) + os.pathsep + os.defpath,
-                                 'CF_DB': str(tmp_path / 'demo.sqlite3'), 'LANG': 'C.UTF-8'})
+                                 'CF_DB': str(tmp_path / 'demo.sqlite3'), 'LANG': 'C.UTF-8',
+                                 'PYTHONPATH': str(root / 'src')})  # test this checkout, not an installed copy
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'DRY' in result.stderr + result.stdout
     assert 'published=1' in result.stdout
@@ -325,7 +326,7 @@ def test_rate_limit_after_public_part_never_replays(respx_mock, store, tenant, s
     assert store.parts(tenant.slug, store.deliveries(tenant.slug)[0].id)[0].external_id == '1'
 
 
-def test_deferred_retry_rechecks_cancel_approval_and_blackout(respx_mock, store, tenant, slot, now, client, monkeypatch):
+def test_deferred_retry_rechecks_cancel_approval_and_blackout(respx_mock, store, tenant, slot, now, client, monkeypatch, approver):
     from content_factory.config import WeeklyBlackout
     enable(tenant, monkeypatch, 'telegram')
     store.add_slot(slot)
@@ -333,7 +334,7 @@ def test_deferred_retry_rechecks_cancel_approval_and_blackout(respx_mock, store,
     assert tick(store, tenant, clock=lambda: now, client=client).deferred == 1
     tenant.approval.mode = 'manual'
     assert tick(store, tenant, clock=lambda: now + timedelta(seconds=2), client=client).blocked == 1
-    store.approve(tenant.slug, slot.id)
+    store.approve(tenant.slug, slot.id, actor=approver, via='cli')
     tenant.schedule.blackout = [WeeklyBlackout(type='weekly', **{'from': 'sun 00:00', 'to': 'mon 00:00'})]
     assert tick(store, tenant, clock=lambda: now + timedelta(seconds=2), client=client).blocked == 1
     tenant.schedule.blackout = []
@@ -388,7 +389,7 @@ assert zoneinfo.ZoneInfo('Europe/Kyiv').key == 'Europe/Kyiv'
     assert result.returncode == 0, result.stderr
 
 
-def test_approval_hashing_does_not_block_cancel(store, tenant, slot, photo, tmp_path, monkeypatch):
+def test_approval_hashing_does_not_block_cancel(store, tenant, slot, photo, tmp_path, monkeypatch, approver):
     file = tmp_path / 'photo.jpg'
     file.write_bytes(b'photo')
     photo.source = str(file)
@@ -402,5 +403,5 @@ def test_approval_hashing_does_not_block_cancel(store, tenant, slot, photo, tmp_
         original(asset)
     monkeypatch.setattr(store, 'pin_asset', pin)
     with pytest.raises(ValueError, match='changed during approval'):
-        store.approve(tenant.slug, slot.id)
+        store.approve(tenant.slug, slot.id, actor=approver, via='cli')
     assert store.get_slot(tenant.slug, slot.id).cancelled
