@@ -12,7 +12,11 @@ SENDERS = re.compile(r"sendMessage|sendPhoto|sendVideo|sendMediaGroup|sendDocume
                      r"\.send_message\(|\.answer_callback\(")
 # The queue itself, the transport it drives, and the channel publisher (publishing a post is gated by
 # scheduler.send_gate and is not a message to a person).
-ALLOWED = {"bot/outbox.py", "bot/telegram_io.py", "publishers/telegram.py"}
+# bot/cards.py (T2.2) only calls the CardBot interface it is handed and owns no transport (see CARD_FORBIDDEN_IMPORTS);
+# the concrete CardBot must be built over the outbox. That adapter is open work (DEBT, wave B integration).
+ALLOWED = {"bot/outbox.py", "bot/telegram_io.py", "publishers/telegram.py", "bot/cards.py"}
+CARD_FORBIDDEN_IMPORTS = re.compile(r"^\s*(?:import|from)\s+(?:httpx|requests|urllib|http\.client|socket|aiohttp|"
+                                    r"(?:\.|content_factory\.)(?:bot\.)?telegram_io)\b", re.M)
 
 
 def offenders(root: Path) -> list[str]:
@@ -28,6 +32,13 @@ def offenders(root: Path) -> list[str]:
 def test_only_outbox_calls_telegram_send():
     assert all((SRC / name).is_file() for name in ALLOWED), "the allowlist names a file that no longer exists"
     assert offenders(SRC) == []
+
+
+def test_cards_own_no_transport():
+    # The allowance for bot/cards.py is only for calls on the injected interface: it must not reach Telegram itself.
+    source = (SRC / "bot" / "cards.py").read_text()
+    assert CARD_FORBIDDEN_IMPORTS.findall(source) == []
+    assert CARD_FORBIDDEN_IMPORTS.search("import httpx\nfrom .telegram_io import HttpTelegramIO\n")
 
 
 def test_the_scan_would_catch_a_direct_call(tmp_path):
