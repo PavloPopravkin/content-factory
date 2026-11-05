@@ -1,8 +1,9 @@
 """POST /policy/admit (PLAN-PLATFORM 7.5, T1.5): signed, fail-closed, one-shot, recomputes the approved hash."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 import hashlib
+from itertools import count
 import json
 from pathlib import Path
 import secrets
@@ -50,14 +51,17 @@ class World:
     asset: Asset
     clock: Clock
     tmp_path: Path
+    ops: object = field(default_factory=lambda: count(1), init=False, repr=False)
 
     @cached_property
     def client(self) -> TestClient:
         return TestClient(create_app(db_path=self.store.path, tenants=[self.tenant], secret=SECRET, clock=self.clock))
 
     def body(self, **changes) -> dict:
+        # Every call is a new mutation unless a test pins op_id: repeating an op_id is what a blind retry looks like.
         body = {"org_id": ORG, "post_id": POST, "integration_id": "integ-1", "step": "send", "attempt_id": "att-1",
-                "path": "api", "text": "Hello", "media": [{"path": "/uploads/p.jpg", "sha256": PHOTO_SHA}],
+                "op_id": f"op-{next(self.ops)}", "path": "api", "text": "Hello",
+                "media": [{"path": "/uploads/p.jpg", "sha256": PHOTO_SHA}],
                 "settings": {"__type": "instagram", "post_type": "post"}, "publish_date": self.slot.at.isoformat()}
         return {**body, **changes}
 
@@ -240,12 +244,21 @@ def test_the_response_signature_is_bound_to_the_request(world):
 @pytest.mark.parametrize("change", [
     {"extra": 1}, {"step": "publish"}, {"path": "carrier-pigeon"}, {"publish_date": "2026-11-04T11:55:00"},
     {"media": [{"path": "/x", "sha256": "ABC"}]}, {"org_id": ""}, {"attempt_id": ""}, {"text": None},
+    {"op_id": ""}, {"op_id": "has space"}, {"op_id": "x" * 129}, {"op_id": None},
 ])
 def test_malformed_body_is_a_signed_400_and_writes_nothing(world, change):
     response = world.post({**world.body(), **change})
     assert response.status_code == 400 and response.json()["allow"] is False
     assert response.headers["X-CF-Response-Signature"]
     assert world.attempts() == [] and world.events() == []
+
+
+def test_a_request_without_op_id_is_a_400(world):
+    body = world.body()
+    del body["op_id"]                                                    # a client that does not name its mutation
+    response = world.post(body)
+    assert response.status_code == 400 and response.json()["allow"] is False
+    assert world.attempts() == []
 
 
 def test_not_json_is_a_400(world):
@@ -256,6 +269,28 @@ def test_not_json_is_a_400(world):
 def test_oversized_body_is_refused(world):
     response = world.post(raw=b"{" + b" " * (300 * 1024) + b"}")
     assert response.status_code == 413 and response.json()["allow"] is False
+
+
+def chunks(payload: bytes, size: int = 4096):
+    for start in range(0, len(payload), size):
+        yield payload[start:start + size]
+
+
+def test_a_chunked_body_is_capped_while_it_arrives(world):
+    # No Content-Length, so only the stream can be counted; nothing is authenticated at this point.
+    response = world.client.post("/policy/admit", content=chunks(b"{" + b" " * (300 * 1024) + b"}"),
+                                 headers={"X-CF-Timestamp": "1", "X-CF-Nonce": "n" * 16, "X-CF-Signature": "0" * 64})
+    assert response.status_code == 413 and response.json()["allow"] is False
+    assert world.attempts() == [] and rows(world.store, "SELECT * FROM policy_nonce") == []
+
+
+def test_a_signed_chunked_body_is_admitted(world):
+    content = json.dumps(world.body()).encode()
+    nonce, stamp = secrets.token_hex(12), int(world.clock().timestamp())
+    signature = sign_request(SECRET, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=content)
+    response = world.client.post("/policy/admit", content=chunks(content, 50), headers={
+        "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": signature})
+    assert response.status_code == 200
 
 
 # --- fail closed ------------------------------------------------------------------------------------------------
@@ -478,16 +513,84 @@ def test_a_second_attempt_is_never_admitted_after_the_first_began(world):
     assert world.attempts() == [("att-1", "send", "sent"), ("att-2", "send", "denied")]
 
 
-def test_the_steps_of_one_attempt_are_admitted_each_time(world):
-    for _ in range(3):
-        assert world.admit(attempt_id="att-1").status_code == 200
+def test_the_distinct_mutations_of_one_attempt_are_each_admitted(world):
+    for index in range(3):                                               # three album items, one attempt
+        assert world.admit(attempt_id="att-1", op_id=f"item:{index}").status_code == 200
     assert world.attempts() == [("att-1", "send", "sent")]
+    assert [r["op_id"] for r in rows(world.store, "SELECT op_id FROM attempt_op ORDER BY rowid")] == [
+        "item:0", "item:1", "item:2"]
 
 
-def test_another_step_is_independent(world):
+def test_a_repeat_of_an_allowed_mutation_is_refused_and_the_attempt_becomes_unknown(world):
+    # Lost response, provider 500 or a retry loop: the factory cannot know the first try took no effect.
+    assert world.admit(op_id="item:0").status_code == 200
+    assert "op_repeated" in world.reasons(op_id="item:0")
+    assert world.attempts() == [("att-1", "send", "unknown")]
+    assert "attempt_closed" in world.reasons(op_id="item:1")             # and the rest of the attempt stays closed
+    assert "attempt_in_effect" in world.reasons(attempt_id="att-2", op_id="item:0")
+    assert len(rows(world.store, "SELECT * FROM attempt_op")) == 1
+
+
+def test_a_refused_mutation_is_not_recorded_as_allowed(world):
+    assert "content_mismatch:channels.demo-feed.text" in world.reasons(op_id="item:0", text="edited")
+    assert rows(world.store, "SELECT * FROM attempt_op") == []
+    assert world.admit(attempt_id="att-2", op_id="item:0").status_code == 200   # a denial proves no effect
+
+
+def test_the_same_mutation_asked_twice_at_once_is_admitted_once(world):
+    count = 8
+    barrier = threading.Barrier(count)
+    outcomes, failures = [], []
+
+    def worker():
+        request = AdmitRequest.model_validate(world.body(op_id="item:0"))
+        try:
+            with Store(world.store.path) as store:
+                barrier.wait(timeout=30)
+                outcomes.append(decide(store, {ORG: world.tenant}, request, world.clock))
+        except Exception as exc:  # pragma: no cover - the assertion below reports it
+            failures.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not failures, failures
+    assert [d.allow for d in outcomes].count(True) == 1
+    assert all("op_repeated" in d.reasons for d in outcomes if not d.allow)
+    assert len(rows(world.store, "SELECT * FROM attempt_op")) == 1
+
+
+def test_finalize_needs_the_send_of_the_same_attempt(world):
+    assert "finalize_without_send" in world.reasons(step="finalize", attempt_id="att-0")  # nothing was sent at all
     assert world.admit(step="send", attempt_id="att-1").status_code == 200
-    assert world.admit(step="finalize", attempt_id="att-2").status_code == 200
-    assert world.attempts() == [("att-1", "send", "sent"), ("att-2", "finalize", "sent")]
+    assert "finalize_without_send" in world.reasons(step="finalize", attempt_id="att-2")  # another attempt's send
+    assert world.admit(step="finalize", attempt_id="att-1").status_code == 200
+    assert sorted(world.attempts()) == [("att-0", "finalize", "denied"), ("att-1", "finalize", "sent"),
+                                        ("att-1", "send", "sent"), ("att-2", "finalize", "denied")]
+
+
+def test_a_send_in_doubt_stops_every_other_step_of_the_post(world):
+    # The review scenario: send allowed, then refused mid-way (the text was edited in Postiz) -> unknown.
+    assert world.admit(step="send").status_code == 200
+    assert "content_mismatch:channels.demo-feed.text" in world.reasons(step="send", text="edited")
+    assert ("att-1", "send", "unknown") in world.attempts()
+    for attempt_id in ("att-1", "att-2"):                                 # with the old and with a new attempt id
+        reasons = world.reasons(step="finalize", attempt_id=attempt_id)
+        assert "post_unknown" in reasons, reasons
+    assert [state for _, step, state in world.attempts() if step == "finalize"] == ["denied", "denied"]
+
+
+def test_a_refused_finalize_makes_the_sent_step_of_its_attempt_unknown(store, tenant, tmp_path):
+    window = window_of(tenant)
+    world = build_world(store, tenant, tmp_path, now=window.start - timedelta(minutes=40))
+    assert world.admit(step="send").status_code == 200
+    world.clock.at = window.start + timedelta(minutes=1)                  # the window opens between send and finalize
+    assert "shabbat_window" in world.reasons(step="finalize")
+    assert sorted(world.attempts()) == [("att-1", "finalize", "denied"), ("att-1", "send", "unknown")]
+    world.clock.at = window.end + timedelta(minutes=5)
+    assert "post_unknown" in world.reasons(step="finalize", attempt_id="att-2")
 
 
 def test_a_denied_continuation_makes_the_attempt_unknown_and_closes_it(world):
@@ -600,6 +703,26 @@ def test_the_window_that_starts_between_two_steps_stops_the_next_step(store, ten
     assert "attempt_closed" in world.reasons()
 
 
+@pytest.mark.parametrize("media_kind,lead", [("photo", 15), ("video", 60)])
+def test_a_later_upload_of_the_same_attempt_keeps_the_send_deadline(store, tenant, tmp_path, media_kind, lead):
+    window = window_of(tenant)
+    world = build_world(store, tenant, tmp_path, now=window.start - timedelta(minutes=lead + 1), media_kind=media_kind)
+    assert world.admit(op_id="item:0").status_code == 200                # the first upload starts before the deadline
+    world.clock.at = window.start - timedelta(minutes=lead - 1)           # the next album item would start after it
+    assert "shabbat_deadline" in world.reasons(op_id="item:1")
+    assert world.attempts() == [("att-1", "send", "unknown")]             # partial: stopped, never retried
+
+
+def test_finalize_is_checked_against_the_window_not_the_send_lead(store, tenant, tmp_path):
+    window = window_of(tenant)
+    world = build_world(store, tenant, tmp_path, now=window.start - timedelta(minutes=70), media_kind="video")
+    assert world.admit(step="send").status_code == 200                   # the video upload began before its 60 min lead
+    world.clock.at = window.start - timedelta(minutes=30)                 # processing took long: inside the lead now
+    assert world.admit(step="finalize").status_code == 200                # publishing what was uploaded is not an upload
+    world.clock.at = window.start
+    assert "shabbat_window" in world.reasons(step="finalize", op_id="again")
+
+
 @pytest.mark.parametrize("break_it,code", [
     (lambda t: setattr(t.shabbat_locations[0], "tz", "Nowhere/Land"), "shabbat_error:error_bad_tz"),
     (lambda t: setattr(t.shabbat_locations[0], "lat", 123.0), "shabbat_error:error_bad_location"),
@@ -618,6 +741,42 @@ def test_a_channel_owned_by_a_legacy_engine_is_denied(world):
     world.store.set_active_publisher(world.tenant.slug, world.slot.channel_ids[0], ActivePublisher.LEGACY_AUTOPOST,
                                      expected=ActivePublisher.FACTORY)
     assert "channel_owner:legacy_autopost" in world.reasons()
+
+
+# --- state that changes between the hash and the writer lock -----------------------------------------------------
+
+def race_in_settle(monkeypatch, change):
+    """Run `change` after admit hashed the payload and before it takes the writer lock."""
+    import content_factory.admission as admission
+    original = admission._settle
+
+    def settle(*args, **kwargs):
+        change()
+        return original(*args, **kwargs)
+    monkeypatch.setattr(admission, "_settle", settle)
+
+
+def test_a_channel_config_changed_between_hash_and_commit_is_not_admitted(world, monkeypatch):
+    world.tenant.approval.mode = "manual"
+    world.store.approve(world.tenant.slug, world.slot.id, actor="tg:1001", via=Via.CLI)
+
+    def change_channel():
+        other = world.tenant.model_copy(deep=True)
+        other.channels[0].external_id = "integ-moved"
+        with Store(world.store.path) as store:
+            store.register(other)
+    race_in_settle(monkeypatch, change_channel)
+    assert "slot_changed" in world.reasons()
+    assert world.attempts() == [("att-1", "send", "denied")]              # no `sent` row: nothing may go out
+
+
+def test_postiz_media_relinked_between_hash_and_commit_is_not_admitted(world, monkeypatch):
+    def relink():
+        with Store(world.store.path) as store:                            # admit runs in its own thread: own connection
+            link_post(store, world.tenant.slug, world.slot.id, world.slot.channel_ids[0], POST, ["/uploads/new.jpg"])
+    race_in_settle(monkeypatch, relink)
+    assert "slot_changed" in world.reasons()
+    assert world.attempts() == [("att-1", "send", "denied")]
 
 
 # --- the contract with the real adapter -------------------------------------------------------------------------
@@ -684,6 +843,8 @@ def test_the_schema_keeps_tenants_apart(world, store, tenant):
     for sql, params in [
         ("INSERT INTO postiz_post VALUES('p9',?,?,?,'t')", ("other", world.slot.id, world.slot.channel_ids[0])),
         ("INSERT INTO postiz_post_media VALUES(?,5,?,?,'/x')", (POST, tenant.slug, foreign.id)),
+        # A consistent (tenant, asset) pair of ANOTHER tenant still may not hang on this tenant's post.
+        ("INSERT INTO postiz_post_media VALUES(?,5,'other',?,'/x')", (POST, foreign.id)),
         ("INSERT INTO guard_event VALUES('e','t','other','o','p',?,'api','send','a','allow','[]')", (world.slot.id,)),
         ("INSERT INTO guard_event VALUES('e','t',NULL,'o','p',NULL,'fax','send','a','allow','[]')", ()),
         ("INSERT INTO guard_event VALUES('e','t',NULL,'o','p',NULL,'api','send','a','maybe','[]')", ()),
@@ -691,6 +852,21 @@ def test_the_schema_keeps_tenants_apart(world, store, tenant):
     ]:
         with pytest.raises(sqlite3.IntegrityError), store.db:
             store.db.execute(sql, params)
+
+
+def test_the_op_journal_is_append_only_and_tied_to_its_tenant(world):
+    world.admit(op_id="item:0")
+    for sql, params in [
+        ("UPDATE attempt_op SET op_id='item:9'", ()),
+        ("DELETE FROM attempt_op", ()),
+        # same attempt, claimed by another tenant
+        ("INSERT INTO attempt_op VALUES('other',?,'send','att-1','item:1','t')", (POST,)),
+        # an op of an attempt that does not exist
+        ("INSERT INTO attempt_op VALUES(?,?,'send','att-ghost','item:1','t')", (world.tenant.slug, POST)),
+    ]:
+        with pytest.raises(sqlite3.IntegrityError), world.store.db:
+            world.store.db.execute(sql, params)
+    assert [r["op_id"] for r in rows(world.store, "SELECT op_id FROM attempt_op")] == ["item:0"]
 
 
 def test_migration_005_upgrades_a_database_in_use(tmp_path):

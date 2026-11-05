@@ -140,12 +140,16 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
     @app.post("/policy/admit")
     async def admit(request: Request) -> Response:
         declared = request.headers.get("content-length", "0")
-        if not declared.isdigit() or int(declared) > MAX_BODY_BYTES:
+        if not (declared.isascii() and declared.isdigit()) or int(declared) > MAX_BODY_BYTES:
             return reply(413, {"code": "too_large", "reasons": ["body too large"]})
-        body = await request.body()
-        if len(body) > MAX_BODY_BYTES:
-            return reply(413, {"code": "too_large", "reasons": ["body too large"]})
-        return await run_in_threadpool(handle, request.headers, body)
+        # Not request.body(): a chunked request has no Content-Length, and nothing is authenticated yet, so the
+        # cap must hold while the bytes arrive, not after they were all buffered.
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
+                return reply(413, {"code": "too_large", "reasons": ["body too large"]})
+        return await run_in_threadpool(handle, request.headers, bytes(body))
 
     return app
 

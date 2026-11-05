@@ -10,7 +10,10 @@ state only. The answer is allow only when ALL of these hold; every failed condit
   payload the approval hash v2 was taken over (`Store.payload`), and the approval is still valid;
 * not Shabbat now, the daily/channel/gap limits hold, the slot is not late (the same `planner.admit` the
   scheduler's send gate uses);
-* no other attempt already began, finished or lost an external effect for this post step (7.5 item 3a).
+* no other attempt already began, finished or lost an external effect for this post step (7.5 item 3a), the
+  post has no attempt in doubt (`unknown`) on any other step, and `finalize` follows a `send` of the same attempt;
+* this exact mutation (`op_id`) was not allowed before: a repeat of an allowed mutation may be a blind retry of
+  something that already went out, so it is refused and the attempt turns `unknown` (7.5 items 2a, 6).
 
 An allow is journaled as attempt state `sent` in the SAME transaction as the answer, before the guard can make
 the call: whatever happens afterwards (crash, lost response) the step reads as "may have happened" and is never
@@ -55,6 +58,10 @@ class AdmitRequest(Model):
     step: AttemptStep
     # One id per attempt of the workflow; repeated calls with the same id are the steps of that one attempt.
     attempt_id: str = Field(min_length=1, max_length=128)
+    # ONE external HTTP/SDK mutation inside the attempt. Distinct mutations (album items, stories) get distinct ids;
+    # every retry of the same mutation reuses its id and is refused here: the factory cannot know whether the first
+    # try took effect, and "unknown is never retried blindly" (7.5 items 2a, 6).
+    op_id: str = Field(pattern=r"^[A-Za-z0-9:_.\-]{1,128}$")
     path: Literal["ui", "api", "mcp", "agent", "unknown"]
     text: str
     media: list[GuardMedia]
@@ -158,37 +165,49 @@ def decide(store: Store, tenants: Mapping[str, Tenant], request: AdmitRequest,
     if needs_approval:
         slot = store.check_approval(slot)
     media = store.media(slot)
-    links = store.db.execute("SELECT asset_id,media_path FROM postiz_post_media WHERE postiz_post_id=? ORDER BY position",
-                             (request.post_id,)).fetchall()
+    links = _links(store, request.post_id)
     expected = store.payload(slot, media=media)
-    observed = observed_payload(expected, request, channel_id, slot.kind, media, [r["media_path"] for r in links])
+    observed = observed_payload(expected, request, channel_id, slot.kind, media, [path for _, path in links])
     observed_hash = payload_hash(observed)
     reasons = [f"content_mismatch:{p}" for p in diff_paths(_keyed(expected), _keyed(observed))]
     if not reasons and observed_hash != payload_hash(expected):
         reasons.append("content_mismatch")
-    if [r["asset_id"] for r in links] != slot.media_ids:
+    if [asset_id for asset_id, _ in links] != slot.media_ids:
         reasons.append("media_link_stale")
     if needs_approval and slot.approved_version == slot.version and slot.approved_hash != observed_hash:
         reasons.append("approval_hash_mismatch")
 
-    return _settle(store, tenant, request, slot, media, channel_id, reasons, observed_hash, clock)
+    return _settle(store, tenant, request, slot, media, channel_id, reasons, observed_hash, clock,
+                   expected=expected, links=links)
+
+
+def _links(store: Store, post_id: str) -> list[tuple[str, str]]:
+    return [(r["asset_id"], r["media_path"]) for r in store.db.execute(
+        "SELECT asset_id,media_path FROM postiz_post_media WHERE postiz_post_id=? ORDER BY position", (post_id,))]
 
 
 def _settle(store: Store, tenant: Tenant, request: AdmitRequest, slot: Slot, media: list[Asset], channel_id: str,
-            reasons: list[str], observed_hash: str, clock: Callable[[], datetime]) -> Decision:
+            reasons: list[str], observed_hash: str, clock: Callable[[], datetime], *, expected: dict[str, Any],
+            links: list[tuple[str, str]]) -> Decision:
     # Phase B: everything that depends on mutable state is read and written under one writer lock, and the
-    # clock is read at the atomic step (hashing above may have taken a while).
+    # clock is read at the atomic step (hashing above may have taken a while). The WHOLE canonical payload is
+    # compared again, not only the slot and its assets: a channel's config (integration, settings) and the Postiz
+    # media links live in other rows and can change between the hash and this lock.
     with store.db:
         store.db.execute("BEGIN IMMEDIATE")
         now = clock()
-        if store.get_slot(tenant.slug, slot.id) != slot or store.media(slot) != media:
+        if (store.get_slot(tenant.slug, slot.id) != slot or store.media(slot) != media
+                or store.payload(slot, media=media) != expected or _links(store, request.post_id) != links):
             reasons.append("slot_changed")
-        rows = store.db.execute("SELECT attempt_id,state FROM attempt WHERE postiz_post_id=? AND step=?",
-                                (request.post_id, request.step)).fetchall()
-        mine = next((r["state"] for r in rows if r["attempt_id"] == request.attempt_id), None)
+        attempts = store.db.execute("SELECT attempt_id,step,state FROM attempt WHERE postiz_post_id=?",
+                                    (request.post_id,)).fetchall()
+        mine = next((r["state"] for r in attempts if r["step"] == request.step and r["attempt_id"] == request.attempt_id), None)
         reasons += _delivery_reasons(store, tenant.slug, slot.id, channel_id, request.step)
-        # A call inside an attempt that already began (continuation) uploads nothing new: no media lead.
-        lead_media = None if mine == "sent" or not media else ("video" if any(a.kind == "video" for a in media) else "photo")
+        # The send lead covers a transfer that may finish after the window opens, so it applies to EVERY call of
+        # step `send` (a later album item or story uploads again) and never to `finalize`, which publishes what an
+        # earlier `send` of the same attempt already uploaded (that `send` passed the lead; see _attempt_reasons).
+        lead_media = (None if request.step == AttemptStep.FINALIZE or not media
+                      else "video" if any(a.kind == "video" for a in media) else "photo")
         verdict = shabbat_check(now, tenant.shabbat_locations, lead_media)
         if not verdict.allowed:
             reasons += _shabbat_reasons(verdict)
@@ -200,12 +219,7 @@ def _settle(store: Store, tenant: Tenant, request: AdmitRequest, slot: Slot, med
                                                       channel_attempts=store.channel_attempts(tenant.slug))]
         if now - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
             reasons.append("max_lateness")
-        if mine in ("unknown", "done"):
-            reasons.append("attempt_closed")
-        elif mine == "denied":
-            reasons.append("attempt_denied")
-        if any(r["state"] in EFFECT_STATES and r["attempt_id"] != request.attempt_id for r in rows):
-            reasons.append("attempt_in_effect")
+        reasons += _attempt_reasons(store, request, attempts, mine)
         allowed = not reasons
         _journal_attempt(store, tenant.slug, slot.id, channel_id, request, mine, allowed, now)
         _record(store, request, tenant.slug, slot.id, "allow" if allowed else "deny", reasons, now)
@@ -230,6 +244,31 @@ def _delivery_reasons(store: Store, tenant: str, slot_id: str, channel_id: str, 
     return []
 
 
+def _attempt_reasons(store: Store, request: AdmitRequest, attempts: Sequence[sqlite3.Row], mine: str | None) -> list[str]:
+    """The one-shot rules (7.5 items 2a, 3a, 6) over the whole journal of this post. `attempts` is every row of the
+    post (all steps), `mine` the state of this (step, attempt_id)."""
+    reasons = []
+    if mine in ("unknown", "done"):
+        reasons.append("attempt_closed")
+    elif mine == "denied":
+        reasons.append("attempt_denied")
+    if any(r["state"] in EFFECT_STATES and r["step"] == request.step and r["attempt_id"] != request.attempt_id
+           for r in attempts):
+        reasons.append("attempt_in_effect")
+    # A step in doubt anywhere stops the whole post until the reconciler resolves it: no other step may go on
+    # with a half-published post.
+    if any(r["state"] == "unknown" and r["step"] != request.step for r in attempts):
+        reasons.append("post_unknown")
+    if request.step == AttemptStep.FINALIZE:
+        send = next((r["state"] for r in attempts if r["step"] == AttemptStep.SEND and r["attempt_id"] == request.attempt_id), None)
+        if send not in ("sent", "done", "unknown"):  # `unknown` is already named by post_unknown
+            reasons.append("finalize_without_send")  # nothing of this attempt was uploaded, or its send was refused
+    if store.db.execute("SELECT 1 FROM attempt_op WHERE postiz_post_id=? AND step=? AND attempt_id=? AND op_id=?",
+                        (request.post_id, request.step, request.attempt_id, request.op_id)).fetchone():
+        reasons.append("op_repeated")
+    return reasons
+
+
 def _journal_attempt(store: Store, tenant: str, slot_id: str, channel_id: str, request: AdmitRequest,
                      mine: str | None, allowed: bool, now: datetime) -> None:
     ts = utc_text(now)
@@ -239,17 +278,21 @@ def _journal_attempt(store: Store, tenant: str, slot_id: str, channel_id: str, r
         store.db.execute("""INSERT INTO attempt(tenant_slug,slot_id,channel_id,attempt_id,postiz_post_id,step,state,
             created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
                          (tenant, slot_id, channel_id, request.attempt_id, request.post_id, request.step, state, ts, ts))
-    elif allowed:  # `sent` again (next call of the same attempt) or `reserved` by another writer
+    elif allowed:  # `sent` again (next mutation of the same attempt) or `reserved` by another writer
         store.db.execute("UPDATE attempt SET state='sent',updated_at=? WHERE postiz_post_id=? AND step=? AND attempt_id=?",
                          (ts, *key))
     elif mine == "reserved":
         store.db.execute("UPDATE attempt SET state='denied',updated_at=? WHERE postiz_post_id=? AND step=? AND attempt_id=?",
                          (ts, *key))
-    elif mine == "sent":
-        # An earlier call of this attempt was allowed and may have reached the provider: partial, never retried.
-        store.db.execute("UPDATE attempt SET state='unknown',updated_at=? WHERE postiz_post_id=? AND step=? AND attempt_id=?",
-                         (ts, *key))
-    # unknown/done/denied are final and stay as they are.
+    if allowed:
+        store.db.execute("INSERT INTO attempt_op(tenant_slug,postiz_post_id,step,attempt_id,op_id,ts) VALUES(?,?,?,?,?,?)",
+                         (tenant, request.post_id, request.step, request.attempt_id, request.op_id, ts))
+    else:
+        # A refusal inside an attempt that already began (any of its steps: a later album item, a finalize after the
+        # send) leaves a post published in part: what was allowed may have had effect and is never retried
+        # automatically. Only `sent` moves; `denied`, `unknown` and `done` are final.
+        store.db.execute("UPDATE attempt SET state='unknown',updated_at=? WHERE postiz_post_id=? AND attempt_id=? AND state='sent'",
+                         (ts, request.post_id, request.attempt_id))
 
 
 def _record(store: Store, request: AdmitRequest, tenant_slug: str | None, slot_id: str | None, verdict: str,
