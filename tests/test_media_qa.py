@@ -235,10 +235,22 @@ def test_a_doubtful_word_that_would_change_the_verdict_goes_to_quarantine(rig):
     assert "quarantined" in r.blockers()[0]
 
 
-def test_ocr_noise_below_the_floor_and_harmless_doubt_do_not_stop_a_reel(rig):
-    words = spoken("Fully insured") + [OcrWord("guaranteed", 12.0), OcrWord("tile", 45.0)]
+def test_texture_noise_and_harmless_doubt_do_not_stop_a_reel(rig):
+    # Stray digits and fragments from a textured floor are not claims; a doubtful word that changes nothing passes.
+    words = spoken("Fully insured") + [OcrWord("7", 4.0), OcrWord("ee", 9.0), OcrWord("|", 12.0), OcrWord("tile", 45.0)]
     r = rig(ocr=FakeOcr({"frame@1.500": words}), voices=[FakeVoice("")])
     assert r.run().status == QaStatus.PASSED
+
+
+def test_a_claim_read_below_the_noise_floor_goes_to_a_person_not_to_a_pass(rig):
+    # Review T3.7 P1: low confidence is no proof that nothing is written there.
+    for words in ([OcrWord("guaranteed", 12.0)], [OcrWord("200+", 29.0), OcrWord("reviews", 29.0)],
+                  spoken("Fully insured") + [OcrWord("bonded", 3.0)]):
+        r = rig(ocr=FakeOcr({"frame@1.500": words}), voices=[FakeVoice("")])
+        report = r.run()
+        assert report.status == QaStatus.QUARANTINED, words
+        assert all(f.severity == "quarantine" and f.code.startswith("doubtful_") and f.at_s == 1.5 for f in report.findings)
+        assert "quarantined" in r.blockers()[0]
 
 
 def test_a_definite_violation_beats_doubt(rig):
@@ -251,7 +263,7 @@ def test_a_held_title_card_is_read_once(rig):
     r = rig(ocr=ocr, voices=[FakeVoice("")], same_frames=True)
     report = r.run()
     assert report.status == QaStatus.PASSED and ocr.reads == 1
-    assert "4 frames, 1 distinct" in next(s.detail for s in report.stages if s.name == "ocr")
+    assert "6 frames, 1 distinct" in next(s.detail for s in report.stages if s.name == "ocr")
 
 
 def test_speech_without_a_provider_is_skipped_out_loud_and_quarantined(rig):
@@ -394,10 +406,38 @@ def test_parse_probe_garbage_is_unreadable_not_a_crash():
 
 
 def test_frame_times_cover_the_whole_video():
-    assert frame_times(2.0, interval=0.5, max_frames=60) == [0.25, 0.75, 1.25, 1.75]
-    assert frame_times(0.3, interval=1.0, max_frames=60) == [0.15]
+    assert frame_times(2.0, interval=0.5, max_frames=60) == [0.0, 0.25, 0.75, 1.25, 1.75]
+    assert frame_times(0.3, interval=1.0, max_frames=60) == [0.0, 0.05, 0.15]
     spread = frame_times(120.0, interval=1.0, max_frames=10)
-    assert len(spread) == 10 and spread[0] == 6.0 and spread[-1] == 114.0  # the late caption is not cut off by the cap
+    assert len(spread) == 12 and spread[1] == 6.0 and spread[-2] == 114.0  # the late caption is not cut off by the cap
+    assert spread[0] == 0.0 and spread[-1] == 119.75  # the first and the last frame are always read
+
+
+def test_a_card_that_sits_before_the_first_midpoint_or_after_the_last_is_still_read(rig):
+    # Review T3.7 P1: with midpoints only, a 0.4 s title in a 4 s clip fell between the frames and the reel passed.
+    for at, frame in ((0.0, "frame@0.000"), (3.75, "frame@3.750")):
+        r = rig(ocr=FakeOcr({frame: spoken("200+ reviews")}), voices=[FakeVoice("")])
+        report = r.run()
+        assert report.status == QaStatus.REJECTED and {f.at_s for f in report.findings} == {at}
+
+
+def test_text_that_stays_on_screen_for_one_sampling_interval_is_always_read():
+    # The guarantee of the sampling: a caption visible for `interval` seconds is in some frame, wherever it starts.
+    for duration in (4.0, 9.0, 59.5, 120.0):
+        times = frame_times(duration, interval=1.0, max_frames=120)
+        starts = [i * 0.05 for i in range(int((duration - 1.0) / 0.05) + 1)]
+        missed = [a for a in starts if not any(a <= t <= a + 1.0 for t in times)]
+        assert not missed, (duration, missed[:3])
+
+
+def test_a_video_the_cap_can_only_sample_goes_to_a_person(rig):
+    # Review T3.7 P1: past the cap the sampling cannot guarantee a caption is seen, so it is no automatic pass.
+    r = rig(ocr=FakeOcr(), voices=[FakeVoice("")], config=QaConfig(max_frames=3))  # 4 s at one frame per second
+    report = r.run()
+    assert report.status == QaStatus.QUARANTINED
+    assert [(f.stage, f.code) for f in report.findings] == [("ocr", "ocr_sparse_sampling")]
+    full = rig(ocr=FakeOcr(), voices=[FakeVoice("")], config=QaConfig(max_frames=4))
+    assert full.run().status == QaStatus.PASSED
 
 
 def test_tesseract_tsv_is_parsed_to_words_with_confidence():
@@ -436,8 +476,8 @@ def test_unfinished_qa_blocks_admission(rig):
         return done
 
     report = slow.run(clock=lambda: clock["now"], runner=advancing)
-    assert report.status == QaStatus.INCOMPLETE and states(report)["ocr"] == "incomplete" and "deadline" in report.stages[1].detail
-    assert states(report)["speech"] == states(report)["visual"] == "not_run"
+    assert report.status == QaStatus.INCOMPLETE and states(report)["probe"] == "incomplete" and "deadline" in report.stages[0].detail
+    assert states(report)["ocr"] == states(report)["speech"] == states(report)["visual"] == "not_run"
     assert "QA is unfinished" in slow.blockers()[0]
     # finished: the gate opens
     done = rig(ocr=FakeOcr(), voices=[FakeVoice("")])
@@ -780,6 +820,180 @@ def test_the_window_opening_between_audio_extraction_and_the_provider_call_sends
     assert r.ledger.events("wwg", report.run_id) == ["speech:groq:request", "speech:groq:stopped"]
 
 
+# --- review T3.7: a deadline the network cannot outlive, standing rejections, a gate that re-reads the facts ------------
+
+
+class Dripping(httpx.SyncByteStream):
+    """An answer that arrives in tiny pieces, each one well inside any HTTP timeout, while the clock runs on."""
+
+    def __init__(self, moment, step=timedelta(seconds=30), pieces=40):
+        self.moment, self.step, self.pieces = moment, step, pieces
+        self.sent = 0
+
+    def __iter__(self):
+        body = b'{"text": "' + b"x" * self.pieces + b'"}'
+        for i in range(len(body)):
+            self.moment["now"] += self.step
+            self.sent += 1
+            yield body[i:i + 1]
+
+
+def test_a_dripping_answer_is_cut_at_the_deadline_not_waited_for(respx_mock, audio):
+    moment = {"now": NOW}
+    lease = Lease(clock=lambda: moment["now"], locations=tuple(LOCS), deadline=NOW + timedelta(minutes=2))
+    stream = Dripping(moment)
+    respx_mock.post(GROQ).mock(return_value=httpx.Response(200, stream=stream))
+    with pytest.raises(DeadlineExceeded):
+        GroqWhisper(["k1"]).transcribe(audio, lease)
+    assert stream.sent <= 5  # four pieces of 30 s fit the two minutes; the fifth is the last one read
+
+
+def test_an_upload_stops_reading_the_file_when_the_lease_ends(audio):
+    moment = {"now": NOW}
+    lease = Lease(clock=lambda: moment["now"], locations=tuple(LOCS), deadline=NOW + timedelta(minutes=2))
+    with audio.open("rb") as handle:
+        wrapped = qa._DeadlineFile(handle, lease)
+        assert wrapped.read(4) == b"fLaC" and wrapped.tell() == 4
+        moment["now"] = lease.deadline  # the lease ends in the middle of the upload
+        with pytest.raises(DeadlineExceeded):
+            wrapped.read(4)
+
+
+def test_a_stage_that_ends_after_the_deadline_leaves_the_run_unfinished(rig):
+    # Review T3.7 P1: an answer that arrives after W.start - margin must not be recorded as a pass.
+    clock = {"now": NOW}
+
+    class LateOcr(FakeOcr):
+        def read(self, image, lease):
+            clock["now"] += timedelta(minutes=40)  # the one and only frame is read after the lease has ended
+            return []
+
+    r = rig(kind="photo", ocr=LateOcr())
+    report = r.run(clock=lambda: clock["now"])
+    assert report.status == QaStatus.INCOMPLETE and states(report)["ocr"] == "incomplete"
+    assert states(report)["speech"] == states(report)["visual"] == "not_run" and "deadline" in report.stages[1].detail
+    assert "QA is unfinished" in r.blockers()[0]
+
+
+@pytest.mark.parametrize("answer", [{"text": None}, {"text": []}, {"text": {}}, {"text": 7}, {"text": True}])
+def test_a_transcript_that_is_not_text_is_a_broken_answer_not_silence(respx_mock, lease, audio, answer):
+    # Review T3.7 P2: str(None) was "None" and the speech stage passed with nothing checked.
+    respx_mock.post(GROQ).mock(return_value=httpx.Response(200, json=answer))
+    with pytest.raises(ProviderError, match="not text"):
+        GroqWhisper(["k1"]).transcribe(audio, lease)
+
+
+def test_an_empty_transcript_is_silence(respx_mock, lease, audio):
+    respx_mock.post(GROQ).mock(return_value=httpx.Response(200, json={"text": ""}))
+    assert GroqWhisper(["k1"]).transcribe(audio, lease).text == ""
+
+
+def test_a_broken_answer_hands_over_to_the_next_provider_or_leaves_the_run_unfinished(rig, respx_mock):
+    respx_mock.post(GROQ).mock(return_value=httpx.Response(200, json={"text": None}))
+    r = rig(ocr=FakeOcr(), voices=[GroqWhisper(["k1"])])
+    report = r.run()
+    assert report.status == QaStatus.INCOMPLETE and states(report)["speech"] == "incomplete"
+    assert r.ledger.events("wwg", report.run_id) == ["speech:groq:request", "speech:groq:failed"]
+
+
+def test_a_gate_with_an_old_facts_object_still_sees_a_withdrawn_fact(rig):
+    # Review T3.7 P1: qa_blockers compared the report with the version the object loaded long ago.
+    r = rig(ocr=FakeOcr(), voices=[FakeVoice("")])
+    assert r.run().status == QaStatus.PASSED and r.blockers() == []
+    facts_file = r.qa.facts.facts.path
+    original = facts_file.read_text()
+    data = json.loads(original)
+    data["approvedClaims"]["fullyInsured"] = False
+    facts_file.write_text(json.dumps(data))
+    assert any("stale" in b for b in r.blockers())  # no reload() in between
+    facts_file.write_text(original)
+    assert r.blockers() == []  # the file is what the run saw again
+    facts_file.unlink()
+    assert "cannot be read" in r.blockers()[0]  # a vanished file (a closed vault) vouches for nothing
+
+
+def test_a_release_does_not_outlive_the_facts_file_it_was_given_against(rig):
+    r, report = quarantined(rig)
+    r.ledger.review("wwg", report.run_id, actor="yevhen", decision="release")
+    assert r.blockers() == []
+    facts_file = r.qa.facts.facts.path
+    data = json.loads(facts_file.read_text())
+    data["approvedClaims"]["rating"] = "4.9"
+    facts_file.write_text(json.dumps(data))
+    assert any("stale" in b for b in r.blockers())
+
+
+def test_a_gate_without_media_asks_nothing_of_the_facts(rig):
+    r = rig(ocr=FakeOcr(), voices=[FakeVoice("")])
+    r.qa.facts.facts.path.unlink()
+    assert qa_blockers(r.ledger, r.qa.facts, "wwg", []) == []
+
+
+def test_the_facts_of_another_tenant_open_nothing(rig):
+    r = rig(ocr=FakeOcr(), voices=[FakeVoice("")])
+    r.run()
+    assert "tenant" in qa_blockers(r.ledger, r.qa.facts, "yourhelp", [r.asset])[0]
+
+
+def test_an_exact_rejection_stands_when_the_same_bytes_are_run_with_a_weaker_check(rig):
+    # Review T3.7 P2: rejected, rerun without an OCR engine, quarantined, released: the violation was washed out.
+    r = rig(ocr=FakeOcr({"frame@0.500": spoken("bonded")}), voices=[FakeVoice("")])
+    first = r.run()
+    assert first.status == QaStatus.REJECTED
+    r.ocr = None
+    r.qa = r.build(r.qa.facts)
+    second = r.run()
+    assert second.status == QaStatus.QUARANTINED
+    with pytest.raises(ValueError, match="already rejected these bytes"):
+        r.ledger.review("wwg", second.run_id, actor="yevhen", decision="release")
+    assert r.blockers() and r.ledger.latest("wwg", r.asset.sha256).status == QaStatus.QUARANTINED
+    # A person can still refuse it, and a quarantine that nobody released stays closed.
+    assert r.ledger.review("wwg", second.run_id, actor="yevhen", decision="reject").status == QaStatus.REJECTED
+
+
+def test_a_later_clean_looking_run_does_not_lift_an_exact_rejection(rig):
+    r = rig(ocr=FakeOcr({"frame@0.500": spoken("bonded")}), voices=[FakeVoice("")])
+    assert r.run().status == QaStatus.REJECTED
+    r.ocr = FakeOcr()  # the engine read nothing this time
+    r.qa = r.build(r.qa.facts)
+    assert r.run().status == QaStatus.PASSED
+    assert "rejected by QA" in r.blockers()[0] and "replace the material" in r.blockers()[0]
+
+
+def test_a_rejection_ends_with_new_facts(rig):
+    r = rig(ocr=FakeOcr({"frame@0.500": spoken("bonded")}), voices=[FakeVoice("")])
+    r.run()
+    old = r.qa.facts
+    r.ocr = FakeOcr()
+    r.qa = r.build(old)
+    r.run()
+    assert r.blockers()
+    data = json.loads(old.facts.path.read_text())
+    data["approvedClaims"]["rating"] = "4.9"  # the facts were revised: every stored result, rejections included, is old
+    old.facts.path.write_text(json.dumps(data))
+    r.qa = r.build(old.reload())
+    assert r.run().status == QaStatus.PASSED and r.blockers() == []
+    assert r.ledger.rejection("wwg", r.asset.sha256, facts_version=old.version, claims_digest=old.claims_digest,
+                              qa_version=qa.QA_VERSION) is not None  # the old rejection is still on record
+
+
+def test_a_probe_killed_by_a_signal_is_a_tool_failure_not_a_verdict_on_the_file(rig):
+    r = rig(ocr=FakeOcr(), voices=[FakeVoice("")], probe_rc=-9)
+    report = r.run()
+    assert report.status == QaStatus.INCOMPLETE and states(report)["probe"] == "incomplete"
+    assert "signal 9" in report.stages[0].detail and not report.findings
+    r.tools.probe_rc = 0  # the next run may succeed: nothing was held against the file
+    assert r.run().status == QaStatus.PASSED
+
+
+def test_the_report_says_what_each_visual_rule_passed_on(rig, make_policy):
+    catalog = {"faces": [hashlib.sha256(b"catalog-face").hexdigest()]}
+    r = rig(policy=make_policy(RULES), ocr=FakeOcr(), voices=[FakeVoice("")], content=b"catalog-face", approved_files=catalog)
+    report = r.run(visual_review={"caps": "ok", "proofPhotos": "ok"})
+    assert report.status == QaStatus.PASSED
+    assert "cleared by caps: verdict ok; faces: approved file; proofPhotos: verdict ok" in report.stages[3].detail
+
+
 # --- the real tools, when they are installed ------------------------------------------------------------------------
 
 REAL = all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "tesseract"))
@@ -822,6 +1036,22 @@ def test_real_tools_pass_an_approved_claim_and_catch_a_claim_in_the_audio_path(t
     loud = MediaQa(engine.facts, ledger, ocr=qa.default_ocr(), transcribers=[FakeVoice("we guarantee it")])
     again = loud.run(asset, clip, locations=LOCS, clock=clock_at(NOW))
     assert again.status == QaStatus.REJECTED and {f.stage for f in again.findings} == {"speech"}
+
+
+@pytest.mark.skipif(not REAL, reason="needs ffmpeg, ffprobe and tesseract")
+def test_real_tools_reject_a_claim_that_flashes_only_at_the_start_of_the_reel(tmp_path, make_policy):
+    # Review T3.7 P1, reproduced with the real tools: "200+ reviews" in the first 0.4 s of a clip passed the midpoints.
+    clip = tmp_path / "flash.mp4"
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=640x360:d=4:r=10",
+           "-vf", "drawtext=text='200+ reviews':fontcolor=black:fontsize=56:x=(w-text_w)/2:y=(h-text_h)/2:enable='lt(t,0.4)'",
+           "-pix_fmt", "yuv420p", "-c:v", "libx264", str(clip)]
+    subprocess.run(cmd, check=True, timeout=60)
+    ledger = QaLedger(tmp_path / "flash-qa.sqlite")
+    asset = Asset(tenant_slug="wwg", source=str(clip), kind="video", sha256=qa._sha256(clip))
+    engine = MediaQa(make_policy(), ledger, ocr=qa.default_ocr())
+    report = engine.run(asset, clip, locations=LOCS, clock=clock_at(NOW))
+    assert report.status == QaStatus.REJECTED and {f.at_s for f in report.findings if f.severity == "reject"} == {0.0}
+    assert qa_blockers(ledger, engine.facts, "wwg", [asset])
 
 
 @pytest.mark.skipif(not shutil.which("ffprobe") or not shutil.which("ffmpeg"), reason="needs ffprobe")

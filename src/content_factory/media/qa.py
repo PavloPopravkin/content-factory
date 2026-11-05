@@ -26,8 +26,9 @@ Result of a run, `QaStatus`:
 * PASSED       every stage ran and found nothing.
 
 `qa_blockers` is what `/policy/admit` calls (inventory MED-5): it lets a slot pass only for media whose LATEST
-result is PASSED (or released by a person) against the CURRENT facts version, claims digest and QA version.
-Anything else, including "never checked" and "still running", is a blocker.
+result is PASSED (or released by a person) against the facts files as they are NOW (re-read at the gate), the claims
+digest and QA version, and only if the same bytes were never REJECTED under those facts. Anything else, including
+"never checked", "still running" and "facts unreadable", is a blocker.
 
 Long-job contract (inventory class LEASE, invariant I4): the run starts only if `now + max_runtime` ends before
 the next Shabbat window opens, every tool is killed with its process group at the deadline, the network call to
@@ -59,7 +60,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, BinaryIO, Literal, Protocol
 
 import httpx
 from pydantic import AwareDatetime, Field
@@ -314,11 +315,17 @@ def parse_probe(raw: bytes, kind: str) -> tuple[MediaInfo | None, list[Finding]]
     return info, findings
 
 
+_END_BACK = 0.25  # the last frame is taken this far before the end: a seek to the very end can return no frame
+
+
 def frame_times(duration: float, *, interval: float, max_frames: int) -> list[float]:
-    """Midpoints of equal slices of the video: about one frame per `interval`, never more than `max_frames`,
-    spread over the whole length so a caption shown late is not skipped by a cap."""
+    """Midpoints of equal slices of the video, about one per `interval` and at most `max_frames`, spread over the
+    whole length so a caption shown late is not skipped by a cap, plus the very first and the very last frame:
+    title and end cards sit there and no midpoint reaches them. Text that stays on screen for `interval` seconds
+    is in some frame as long as the cap is not reached (`MediaQa._ocr` quarantines the video when it is)."""
     count = min(max_frames, max(1, math.ceil(duration / interval)))
-    return [round((i + 0.5) * duration / count, 3) for i in range(count)]
+    middles = [round((i + 0.5) * duration / count, 3) for i in range(count)]
+    return sorted({0.0, *middles, round(max(0.0, duration - _END_BACK), 3)})
 
 
 # --- OCR -----------------------------------------------------------------------------------------------------
@@ -390,7 +397,25 @@ class Transcriber(Protocol):
 
 
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+_MAX_ANSWER = 4 * 1024 * 1024  # a transcript is text; anything bigger is not one
 _GROQ_KEY = re.compile(r"^GROQ_KEY_(\d+)$")
+
+
+class _DeadlineFile:
+    """A file handle that stops handing out bytes when the lease ends, so an upload cannot outlive the run."""
+
+    def __init__(self, handle: BinaryIO, lease: Lease):
+        self._handle, self._lease = handle, lease
+
+    def read(self, size: int = -1) -> bytes:
+        self._lease.remaining()
+        return self._handle.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._handle.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._handle.tell()
 
 
 class GroqWhisper:
@@ -411,24 +436,39 @@ class GroqWhisper:
         refused = 0
         for key in self._keys:
             lease.gate()  # an external call: the window is checked right before it
-            try:
-                with audio.open("rb") as handle:
-                    response = httpx.post(
-                        GROQ_URL, headers={"Authorization": f"Bearer {key}", "User-Agent": "content-factory-qa/1"},
-                        data={"model": self.model, "response_format": "json", "temperature": "0"},
-                        files={"file": (audio.name, handle, "audio/flac")}, timeout=lease.timeout(180))
-            except httpx.HTTPError as exc:
-                raise ProviderError(f"groq request failed: {type(exc).__name__}") from None
-            if response.status_code in (401, 403, 429):
+            status, body = self._post(key, audio, lease)
+            if status in (401, 403, 429):  # refused before any work, so the next key is not a repeat of a done request
                 refused += 1
                 continue
-            if response.status_code != 200:
-                raise ProviderError(f"groq answered {response.status_code}")
+            if status != 200:
+                raise ProviderError(f"groq answered {status}")
             try:
-                return Transcript(str(response.json()["text"]), self.name)
+                text = json.loads(body)["text"]
             except (ValueError, KeyError, TypeError):
                 raise ProviderError("groq answered without a transcript") from None
+            if not isinstance(text, str):  # null, a list or an object is a broken answer, not "nobody speaks"
+                raise ProviderError("groq answered with a transcript that is not text")
+            return Transcript(text, self.name)
         raise ProviderError(f"groq refused all {refused} keys")
+
+    def _post(self, key: str, audio: Path, lease: Lease) -> tuple[int, bytes]:
+        """One request that cannot outlive the lease: the upload and the answer are read in chunks and the deadline is
+        checked at every chunk, so a server that drips bytes cannot keep the run alive past the window."""
+        try:
+            with audio.open("rb") as handle, httpx.Client(timeout=lease.timeout(20.0)) as client, client.stream(
+                    "POST", GROQ_URL, headers={"Authorization": f"Bearer {key}", "User-Agent": "content-factory-qa/1"},
+                    data={"model": self.model, "response_format": "json", "temperature": "0"},
+                    files={"file": (audio.name, _DeadlineFile(handle, lease), "audio/flac")}) as response:
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    lease.remaining()
+                    body += chunk
+                    if len(body) > _MAX_ANSWER:
+                        raise ProviderError("groq answer is too large")
+                lease.remaining()
+                return response.status_code, bytes(body)
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"groq request failed: {type(exc).__name__}") from None
 
 
 def groq_from_env(environ: Mapping[str, str] | None = None) -> GroqWhisper | None:
@@ -556,6 +596,19 @@ class QaLedger:
                               (tenant_slug, asset_sha256)).fetchone()
         return None if row is None else self._record(row)
 
+    def rejection(self, tenant_slug: str, asset_sha256: str, *, facts_version: str, claims_digest: str,
+                  qa_version: int) -> QaReport | None:
+        """An exact violation found on these bytes under these facts and QA rules. It stands over every later run of
+        the same bytes: a rerun with a weaker check (no OCR engine, a skipped stage) must not turn it into a quarantine
+        that a person can release. It ends only with new bytes, new facts or a new QA version."""
+        rows = self.db.execute("SELECT report FROM qa_run WHERE tenant_slug=? AND asset_sha256=? AND status=? ORDER BY seq DESC",
+                               (tenant_slug, asset_sha256, QaStatus.REJECTED.value))
+        for row in rows:
+            report = QaReport.model_validate_json(row["report"])
+            if (report.facts_version, report.claims_digest, report.qa_version) == (facts_version, claims_digest, qa_version):
+                return report
+        return None
+
     def review(self, tenant_slug: str, run_id: str, *, actor: str, decision: Literal["release", "reject"],
                note: str = "", at: datetime | None = None) -> QaRecord:
         """A person clears or refuses a quarantined run. Only the latest run of its asset, only while quarantined:
@@ -573,6 +626,11 @@ class QaLedger:
             raise ValueError(f"run {run_id} is not the latest run of its asset, check the newer result")
         if record.report.status != QaStatus.QUARANTINED or record.reviewer is not None:
             raise ValueError(f"run {run_id} is {record.status.value}, only a quarantined run waits for a decision")
+        report = record.report
+        earlier = self.rejection(tenant_slug, row["asset_sha256"], facts_version=report.facts_version,
+                                 claims_digest=report.claims_digest, qa_version=report.qa_version)
+        if decision == "release" and earlier is not None:
+            raise ValueError(f"run {earlier.run_id} already rejected these bytes under the same facts, replace the material")
         with self.db:
             self.db.execute("INSERT INTO qa_review(tenant_slug,run_id,decision,actor,note,at) VALUES(?,?,?,?,?,?)",
                             (tenant_slug, run_id, decision, actor, note, _stamp(at or _utcnow())))
@@ -583,10 +641,21 @@ class QaLedger:
 
 def qa_blockers(ledger: QaLedger, facts: FactsPolicy, tenant_slug: str, assets: Iterable[Asset]) -> list[str]:
     """Reasons a slot with these media may not be admitted. Empty = every picture or video passed QA, or was
-    released by a person, against the CURRENT facts version, claims digest and QA version.
+    released by a person, against the facts files AS THEY ARE NOW, the current claims digest and QA version.
 
-    Never checked, still running, killed half way, quarantined, rejected and stale all block. The bytes are
-    bound by sha256, so the asset must be the derivative that is published, with its digest pinned."""
+    Never checked, still running, killed half way, quarantined, rejected (now or by an earlier run of the same
+    bytes) and stale all block. The files are read again here, so a long-lived `facts` object cannot vouch for a
+    result after a fact was withdrawn or the file became unreadable. The bytes are bound by sha256, so the asset must
+    be the derivative that is published, with its digest pinned."""
+    assets = list(assets)
+    if not assets:
+        return []
+    if facts.tenant_slug != tenant_slug:
+        return [f"media qa: the facts policy is for tenant {facts.tenant_slug!r}, not {tenant_slug!r}"]
+    try:
+        current = facts.reload()
+    except Exception as exc:  # noqa: BLE001 - facts that cannot be read are facts that cannot vouch for anything
+        return [f"media qa: the facts files cannot be read now ({type(exc).__name__}), no QA result can be trusted"]
     blockers: list[str] = []
     for asset in assets:
         label = f"media qa: asset {asset.id}"
@@ -598,8 +667,12 @@ def qa_blockers(ledger: QaLedger, facts: FactsPolicy, tenant_slug: str, assets: 
             blockers.append(f"{label} has no QA result")
         elif record.status in (QaStatus.PASSED, QaStatus.RELEASED):
             report = record.report
-            if (report.facts_version, report.claims_digest, report.qa_version) != (facts.version, facts.claims_digest, QA_VERSION):
+            if (report.facts_version, report.claims_digest, report.qa_version) != (current.version, current.claims_digest, QA_VERSION):
                 blockers.append(f"{label}: QA result is stale (facts, claims or QA rules changed), run it again")
+            elif (earlier := ledger.rejection(tenant_slug, asset.sha256, facts_version=current.version,
+                                              claims_digest=current.claims_digest, qa_version=QA_VERSION)) is not None:
+                blockers.append(f"{label} was rejected by QA in run {earlier.run_id}, a later run does not lift that, "
+                                f"replace the material")
         elif record.status == QaStatus.INCOMPLETE:
             why = "; ".join(f"{s.name}: {s.detail}" for s in record.report.stages if s.state in ("incomplete", "not_run")
                             ) or "the run has not finished"
@@ -619,7 +692,7 @@ def qa_blockers(ledger: QaLedger, facts: FactsPolicy, tenant_slug: str, assets: 
 class QaConfig:
     max_runtime: timedelta = timedelta(minutes=30)
     frame_interval: float = 1.0       # seconds between key frames
-    max_frames: int = 60
+    max_frames: int = 120             # a video longer than max_frames * frame_interval is only sampled: a person looks
     ocr_min_conf: float = 60.0        # words at or above this are the text of the frame
     ocr_noise_floor: float = 30.0     # words below this are texture and are ignored; between the two they are doubtful
     max_audio_bytes: int = 24 * 1024 * 1024  # Groq takes 25 MB; longer audio is a person's job
@@ -707,24 +780,26 @@ class MediaQa:
         self.ledger.begin(run.report(QaStatus.INCOMPLETE))
         with tempfile.TemporaryDirectory(prefix="cf-qa-") as tmp:
             work = Path(tmp)
-            info = self._step(run, "probe", lambda: self._probe(run, lease, path))
+            info = self._step(run, lease, "probe", lambda: self._probe(run, lease, path))
             if info is None:
                 for name in ("ocr", "speech"):
                     run.stage(name, "not_run", run.stopped or "the probe gave no media info")  # type: ignore[arg-type]
             else:
-                self._step(run, "ocr", lambda: self._ocr(run, lease, info, path, work))
-                self._step(run, "speech", lambda: self._speech(run, lease, info, path, work, clock))
-            self._step(run, "visual", lambda: self._visual(run, digest, review))
+                self._step(run, lease, "ocr", lambda: self._ocr(run, lease, info, path, work))
+                self._step(run, lease, "speech", lambda: self._speech(run, lease, info, path, work, clock))
+            self._step(run, lease, "visual", lambda: self._visual(run, digest, review))
         report = run.report(finished_at=clock())
         self.ledger.finish(report)
         return report
 
-    def _step(self, run: _Run, name: Stage, stage: Callable[[], Any]) -> Any:
+    def _step(self, run: _Run, lease: Lease, name: Stage, stage: Callable[[], Any]) -> Any:
         if run.stopped:
             run.stage(name, "not_run", f"stopped: {run.stopped}")
             return None
         try:
-            return stage()
+            result = stage()
+            lease.remaining()  # a stage that ended after the deadline is not a result of this lease: the run stays unfinished
+            return result
         except QaStop as exc:
             run.stopped = exc.code
             run.stage(name, "incomplete", f"{exc.code}: {exc}")
@@ -738,6 +813,8 @@ class MediaQa:
 
     def _probe(self, run: _Run, lease: Lease, path: Path) -> MediaInfo | None:
         done = lease.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)], cap=30)
+        if done.returncode < 0:  # killed by a signal (out of memory, a stray kill): the tool failed, the file is not judged
+            raise ToolFailed(f"ffprobe was killed by signal {-done.returncode}")
         if done.returncode != 0:
             info, findings = None, [Finding(stage="probe", severity="reject", code="probe_unreadable",
                                             detail=f"ffprobe exit {done.returncode}: {done.stderr[-200:].decode('utf-8', 'replace')}")]
@@ -759,10 +836,11 @@ class MediaQa:
             cache[text] = report
         return cache[text]
 
-    def _flag(self, run: _Run, stage: Stage, report: FactsReport, at_s: float | None, *, severity: str, skip: set | None = None) -> None:
+    def _flag(self, run: _Run, stage: Stage, report: FactsReport, at_s: float | None, *, severity: str, skip: set | None = None,
+              ignore: frozenset[str] = frozenset()) -> None:
         for v in report.violations:
             key = (v.code, v.category, v.match)
-            if skip is not None and key in skip:
+            if (skip is not None and key in skip) or v.code in ignore:
                 continue
             code = v.code if severity == "reject" else f"doubtful_{v.code}"
             run.add(Finding(stage=stage, severity=severity, code=code, at_s=at_s,  # type: ignore[arg-type]
@@ -789,6 +867,12 @@ class MediaQa:
             run.stage("ocr", "skipped", "no OCR engine: install tesseract or pass an engine")
             return
         cfg, cache, seen = self.config, {}, set()
+        if info.kind == "video" and math.ceil((info.duration or 0.0) / cfg.frame_interval) > cfg.max_frames:
+            # The cap thins the frames out: text that is on screen for `frame_interval` seconds can fall between two of
+            # them. Automation cannot vouch for such a video, a person looks.
+            run.add(Finding(stage="ocr", severity="quarantine", code="ocr_sparse_sampling",
+                            detail=f"{info.duration:.0f} s is more than {cfg.max_frames} frames at one per "
+                                   f"{cfg.frame_interval:g} s, so a short caption may fall between the frames read"))
         frames = self._frames(lease, info, path, work)
         for at_s, image in frames:
             digest = _sha256(image, lease)
@@ -798,17 +882,27 @@ class MediaQa:
             words = self.ocr.read(image, lease)
             confident = " ".join(w.text for w in words if w.conf >= cfg.ocr_min_conf)
             doubtful = " ".join(w.text for w in words if w.conf >= cfg.ocr_noise_floor)
-            if not doubtful:
+            everything = " ".join(w.text for w in words)
+            if not everything:
                 continue
-            run.texts.append(SeenText(source="ocr", at_s=at_s, text=confident, doubtful_text=doubtful if doubtful != confident else ""))
+            if doubtful:
+                run.texts.append(SeenText(source="ocr", at_s=at_s, text=confident, doubtful_text=doubtful if doubtful != confident else ""))
             sure = self._facts_report(run, cache, confident) if confident else None
+            known = set()
             if sure is not None:
                 run.claims.update(sure.fact_ids)
                 self._flag(run, "ocr", sure, at_s, severity="reject")
+                known = {(v.code, v.category, v.match) for v in sure.violations}
             if doubtful != confident:
                 # Words the OCR is unsure of matter only if they would change the verdict: then a person looks.
-                known = {(v.code, v.category, v.match) for v in sure.violations} if sure is not None else set()
-                self._flag(run, "ocr", self._facts_report(run, cache, doubtful), at_s, severity="quarantine", skip=known)
+                maybe = self._facts_report(run, cache, doubtful)
+                self._flag(run, "ocr", maybe, at_s, severity="quarantine", skip=known)
+                known |= {(v.code, v.category, v.match) for v in maybe.violations}
+            if everything != doubtful:
+                # Below the noise floor texture throws out stray digits, so numbers do not count here. A named claim or a
+                # prohibited phrase that only shows up in the worst-read words is still a person's call, not a pass.
+                self._flag(run, "ocr", self._facts_report(run, cache, everything), at_s, severity="quarantine", skip=known,
+                           ignore=frozenset({"unknown_number"}))
         run.stage("ocr", "ok", f"{len(frames)} frames, {len(seen)} distinct, engine {self.ocr.name}")
 
     # speech
@@ -862,12 +956,18 @@ class MediaQa:
             return
         if not isinstance(rules, dict):
             raise FactsUnavailable("visualRules in the facts file is not an object")
-        waiting = []
+        waiting, cleared = [], []
         for rule in sorted(rules):
             verdict = review.get(rule)
             if verdict == "violated":  # a reviewer's "violated" outranks a file approval
                 run.add(Finding(stage="visual", severity="reject", code="visual_rule_violated", match=rule, detail=str(rules[rule])))
-            elif verdict != "ok" and digest not in self.approved_files.get(rule, ()):  # else: reviewed ok, or this exact file is approved
+            elif verdict == "ok":
+                cleared.append(f"{rule}: verdict ok")
+            elif digest in self.approved_files.get(rule, ()):
+                cleared.append(f"{rule}: approved file")
+            else:
                 waiting.append(rule)
                 run.add(Finding(stage="visual", severity="quarantine", code="visual_rule_unreviewed", match=rule, detail=str(rules[rule])))
-        run.stage("visual", "ok", f"{len(rules)} rules" + (f", unreviewed: {', '.join(waiting)}" if waiting else ""))
+        # The report says on what each rule passed: a verdict supplied by the caller, or the exact approved file.
+        run.stage("visual", "ok", f"{len(rules)} rules" + (f", unreviewed: {', '.join(waiting)}" if waiting else "")
+                  + (f", cleared by {'; '.join(cleared)}" if cleared else ""))
