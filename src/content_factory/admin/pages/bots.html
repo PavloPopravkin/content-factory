@@ -1,0 +1,8 @@
+{% extends layout %}
+{% from '_ui.html' import badge, empty with context %}
+{% block content %}
+<header class="page-head"><div><h1>Bots</h1><p>The webhook check runs on the host, not from this page. This page makes no network calls.</p></div></header>
+{% if bots %}<div class="table-wrap"><table class="data"><caption class="visually-hidden">Platform bots and ingress activity</caption><thead><tr>{% for label in ['Bot','Mode','Token reference','Webhook secret reference','Tenants','Newest ingress','Updates (24h)','Outbox'] %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead><tbody>
+{% for bot in bots %}<tr><td data-label="Bot">{{ bot.bot_id }}</td><td data-label="Mode">{{ badge(bot.mode) }}</td><td data-label="Token reference"><code class="mono">{{ bot.token_ref }}</code></td><td data-label="Webhook secret reference"><code class="mono">{{ bot.secret_token_ref or 'none' }}</code></td><td data-label="Tenants"><div class="chips">{% for slug in bot.tenant_slugs %}<span class="badge">{{ slug }}</span>{% else %}<span class="muted">None</span>{% endfor %}</div></td><td data-label="Newest ingress">{{ bot.newest_ingress|local }}</td><td data-label="Updates (24h)" class="num">{{ bot.updates_24h }}</td><td data-label="Outbox"><div class="chips">{% for state,count in bot.outbox_counts.items() %}{{ badge(state, state ~ ' ' ~ count) }}{% else %}<span class="muted">No messages</span>{% endfor %}</div></td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty('robot', 'No bots are bound. Configured platform bots appear here.') }}{% endif %}
+{% endblock %}

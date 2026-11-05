@@ -1,0 +1,534 @@
+"""Read-only screen models, kept separate so displaying a post never repairs or pins it.
+
+Models are plain dictionaries (nested rows too), except the frozen TenantSummary and
+ShabbatBanner. Every public builder takes the session's tenant slug. Dates in models
+are aware datetimes; slot rows expose approval/hash/shabbat consistently on all screens.
+"""
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import json
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+from .. import shabbat
+from ..config import Tenant
+from ..library import catalog
+from ..models import Asset, AssetOrigin, Role, Slot, State
+from ..storage import Store, utc_text
+from .auth import Session
+
+PAGE_SIZE = 50
+# Local files the preview route may serve: images and video only, never SVG or anything that could carry script.
+MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+               ".gif": "image/gif", ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+               ".webm": "video/webm"}
+
+
+@dataclass(frozen=True)
+class TenantSummary:
+    slug: str
+    name: str
+    kind: str
+    timezone: str
+    ops_language: str
+
+
+@dataclass(frozen=True)
+class ShabbatBanner:
+    kind: str
+    text: str
+    resume_at: datetime | None
+
+
+def moment(value: str | datetime | None) -> datetime | None:
+    if value is None or isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def public_url(value: object) -> str | None:
+    if not isinstance(value, str) or any(ord(c) < 32 for c in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        return value if parsed.scheme in {"http", "https"} and parsed.netloc else None
+    except ValueError:
+        return None
+
+
+def page_number(value: str | None) -> int:
+    try:
+        number = int(value or "1")
+        return number if 1 <= number <= (2**63-1)//PAGE_SIZE else 1
+    except ValueError:
+        return 1
+
+
+def choice(value: str | None, allowed: tuple[str, ...], default: str = "") -> str:
+    return value if value in allowed else default
+
+
+def tenant_data(store: Store, slug: str) -> dict[str, Any]:
+    row = store.db.execute("SELECT name,config FROM tenant WHERE tenant_slug=?", (slug,)).fetchone()
+    if row is None:
+        raise ValueError("tenant no longer exists")
+    raw = json.loads(row["config"])
+    # register() omits runtime owners from JSON; rehydrate them from the authoritative column, only in memory.
+    owners = {r["id"]: r["active_publisher"] for r in store.db.execute(
+        "SELECT id,active_publisher FROM channel WHERE tenant_slug=?", (slug,))}
+    for channel in raw.get("channels", []):
+        channel["active_publisher"] = owners.get(channel.get("id"))
+    error = None
+    try:
+        raw = Tenant.model_validate_json(json.dumps(raw)).model_dump(mode="json")
+    except ValueError as exc:
+        # Keep policy readable when stored locations break validation; never treat that config as allowed.
+        error = str(exc)
+    summary = TenantSummary(slug, row["name"], raw.get("kind", "unknown"), raw.get("timezone", "UTC"),
+                            raw.get("languages", {}).get("ops", "en"))
+    return {"summary": summary, "config": raw, "error": error}
+
+
+def zone(data: dict[str, Any] | None) -> ZoneInfo:
+    try:
+        return ZoneInfo(data["summary"].timezone if data else "UTC")
+    except (ValueError, KeyError):
+        return ZoneInfo("UTC")
+
+
+def verdict(at: datetime, data: dict[str, Any] | None, media: str | None = None) -> dict[str, Any]:
+    try:
+        if data and data["error"]:
+            raise ValueError(data["error"])
+        result = shabbat.check(at, data["config"]["shabbat_locations"] if data else (), media=media)
+        return {"allowed": result.allowed, "code": result.code.value, "reason": result.reason,
+                "resume_at": result.resume_at}
+    except Exception as exc:
+        return {"allowed": False, "code": "error", "reason": str(exc), "resume_at": None}
+
+
+def banner(now: datetime, data: dict[str, Any] | None) -> ShabbatBanner | None:
+    result = verdict(now, data)
+    if result["allowed"]:
+        return None
+    kind = {"in_window": "window", "send_deadline": "deadline"}.get(result["code"], "error")
+    return ShabbatBanner(kind, result["reason"], result["resume_at"])
+
+
+def actor_name(store: Store, slug: str, actor: str) -> str:
+    if actor.startswith("tg:") and actor[3:].isdigit():
+        member = store.member_by_tg(slug, int(actor[3:]))
+        if member:
+            return member.display_name
+    return f"{actor} (no member)"
+
+
+def approver_rows(store: Store, slug: str) -> list[dict[str, Any]]:
+    return [{"actor": actor, "name": actor_name(store, slug, actor)} for actor in store.approvers(slug)]
+
+
+def human_size(size: int | None) -> str:
+    if size is None:
+        return "unknown"
+    for power, suffix in ((3, "GiB"), (2, "MiB"), (1, "KiB")):
+        if size >= 1024 ** power:
+            return f"{size / 1024 ** power:.1f} {suffix}"
+    return f"{size} B"
+
+
+def preview_type(asset: Asset) -> str | None:
+    """Content type of a local file the preview route may serve, else None (remote sources are linked, not served)."""
+    if asset.source.startswith(("http://", "https://")):
+        return None
+    mime = MEDIA_TYPES.get(Path(asset.source).suffix.lower())
+    return mime if mime and mime.startswith("image/" if asset.kind == "photo" else "video/") else None
+
+
+def asset_row(asset: Asset) -> dict[str, Any]:
+    def strings(key: str) -> list[str]:
+        value = asset.meta.get(key)
+        return value if isinstance(value, list) and all(isinstance(item, str) for item in value) else []
+
+    post = asset.meta.get("post")
+    post = post if isinstance(post, dict) else {}
+    human = human_size(asset.size)
+    return {"id": asset.id, "kind": asset.kind, "origin": asset.origin or "unspecified", "size": human,
+            "width": asset.width, "height": asset.height, "duration": asset.duration,
+            "captured_at": asset.captured_at, "hashed": asset.sha256 is not None,
+            "tags": strings("tags"), "derivatives": strings("derivatives"), "source_url": public_url(asset.source),
+            "previewable": preview_type(asset) is not None,
+            "platform": post.get("platform") if isinstance(post.get("platform"), str) else None,
+            "permalink": public_url(post.get("permalink")), "slot_count": 0, "next_slot_at": None,
+            "published": False}
+
+
+def slots_between(store: Store, slug: str, start: datetime | None, end: datetime | None = None, *,
+                  open_only: bool = False) -> list[Slot]:
+    """Slots with start <= at < end, read through the index instead of loading every slot of the tenant.
+    `at` is stored as utc_text, whose ISO form orders like time. `open_only` drops cancelled and missed slots."""
+    query, params = "SELECT id FROM slot WHERE tenant_slug=?", [slug]
+    if start is not None:
+        query, params = query + " AND at>=?", [*params, utc_text(start)]
+    if end is not None:
+        query, params = query + " AND at<?", [*params, utc_text(end)]
+    if open_only:
+        query += " AND cancelled=0 AND missed=0"
+    return [store.get_slot(slug, r[0]) for r in store.db.execute(query + " ORDER BY at,id", params)]
+
+
+def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verify: bool = False) -> dict[str, Any]:
+    """`verify` hashes the bytes on disk, in memory only, the way `Store.approve` does. Lists keep the stored digests
+    (cheap); the slot sheet and the approve POST verify, so the hash an approver is shown is the hash the card gets."""
+    current_hash, hash_error, media = None, None, []
+    try:
+        media = store.media(slot)
+        hashed = media
+        if verify:
+            hashed = [a.model_copy(deep=True) for a in media]
+            for asset in hashed:
+                store.pin_asset(asset)
+        current_hash = store.content_hash(slot, media=hashed)
+    except Exception:
+        hash_error = "Current content hash could not be computed."
+    required = (data["config"]["approval"]["mode"] == "manual"
+                or slot.kind in data["config"]["approval"]["require_for_kinds"])
+    history = store.approvals(slug, slot.id)
+    approved = bool(current_hash and slot.approved_version == slot.version and slot.approved_hash == current_hash
+                    and store._journaled(slot))
+    approval = "not_required" if not required else "approved" if approved else "stale" if history else "awaiting"
+    deliveries = store.deliveries(slug, slot.id)
+    rank = {"published": 0, "accepted": 1, "submitting": 2, "deferred": 3, "failed": 4, "unknown": 5}
+    delivery_state = max((d.state for d in deliveries), key=lambda s: rank[s], default=None)
+    refusal = store.db.execute("""SELECT ts,reasons FROM guard_event WHERE tenant_slug=? AND slot_id=?
+        AND verdict='deny' ORDER BY ts DESC,rowid DESC LIMIT 1""", (slug, slot.id)).fetchone()
+    preview_ids = [r[0] for r in store.db.execute(
+        "SELECT postiz_post_id FROM postiz_post WHERE tenant_slug=? AND slot_id=? ORDER BY postiz_post_id", (slug, slot.id))]
+    # Media that could not be read counts as video: the longer lead is the safe side of an unknown (7.1 fail closed).
+    media_kind = "video" if hash_error or any(a.kind == "video" for a in media) else "photo" if media else None
+    shown = [asset_row(a) for a in media]
+    return {"id": slot.id, "at": slot.at, "kind": slot.kind, "channel_ids": slot.channel_ids,
+            "caption": slot.caption, "media_count": len(slot.media_ids), "version": slot.version,
+            "approved_hash": slot.approved_hash, "approval": approval, "approved": approved, "required": required,
+            "cancelled": slot.cancelled, "missed": slot.missed, "delivery": delivery_state,
+            "hash": current_hash, "hash_error": hash_error, "preview_ids": preview_ids,
+            "refusal": {"ts": moment(refusal["ts"]), "reasons": json.loads(refusal["reasons"])} if refusal else None,
+            "shabbat": verdict(slot.at, data, media_kind), "media": shown,
+            # An approver must be able to look at every file: served here, or a link to its public source.
+            "preview_ok": all(a["previewable"] or a["source_url"] for a in shown)}
+
+
+def approval_rows(store: Store, slug: str, rows: list[dict[str, Any]], data: dict[str, Any],
+                  known: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    result = []
+    slots: dict[str, dict[str, Any]] = dict(known or {})
+    for record in rows:
+        sid = record["slot_id"]
+        if sid not in slots:
+            slots[sid] = slot_row(store, slug, store.get_slot(slug, sid), data)
+        slot = slots[sid]
+        previous = store.db.execute("""SELECT content_hash FROM approval WHERE tenant_slug=? AND slot_id=?
+            AND (ts<? OR (ts=? AND rowid<?)) ORDER BY ts DESC,rowid DESC LIMIT 1""",
+            (slug, sid, record["ts"], record["ts"], record["sequence"])).fetchone()
+        result.append({**record, "ts": moment(record["ts"]), "at": slot["at"],
+                       "actor_name": actor_name(store, slug, record["actor"]),
+                       "previous_hash": previous[0] if previous else None,
+                       "hash_changed": bool(previous and previous[0] != record["content_hash"]),
+                       "current": bool(slot["approved"] and record["via"] != "import"
+                                       and record["slot_version"] == slot["version"]
+                                       and record["content_hash"] == slot["hash"])})
+    return result
+
+
+def approve_panel(store: Store, session: Session, slot: dict[str, Any]) -> dict[str, Any]:
+    reason = None
+    if session.role != Role.APPROVER:
+        reason = "Only approvers may approve this post."
+    elif not store.is_approver(session.tenant_slug, f"tg:{session.member.tg_user_id}"):
+        reason = "You are not a designated approver for this tenant."
+    elif slot["cancelled"]:
+        reason = "This post is cancelled."
+    elif slot["missed"]:
+        reason = "This post was missed."
+    elif slot["hash"] is None:
+        reason = slot["hash_error"]
+    elif slot["approved"]:
+        reason = "This post is already approved."
+    elif not slot["required"]:
+        reason = "Approval is not required for this post."
+    elif not slot["preview_ok"]:
+        reason = "A media file of this post cannot be shown on this page, so it cannot be approved here."
+    return {"can_approve": reason is None, "reason_not": reason, "slot_version": slot["version"],
+            "content_hash": slot["hash"], "slot_id": slot["id"], "message": None, "history": []}
+
+
+def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    slug = session.tenant_slug
+    row = slot_row(store, slug, slot, data, verify=True)
+    channels = channels_view(store, slug, data, now)["channels"]
+    records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
+        WHERE tenant_slug=? AND slot_id=? ORDER BY ts DESC,rowid DESC""", (slug, slot.id))]
+    deliveries = []
+    for delivery in store.deliveries(slug, slot.id):
+        deliveries.append({**delivery.model_dump(), "parts": [
+            {"kind": p.kind, "external_id": p.external_id, "url": public_url(p.url)}
+            for p in store.parts(slug, delivery.id)]})
+    guards = guard_rows(store, slug, slot_id=slot.id)
+    return {"slot": row, "channels": [c for c in channels if c["id"] in slot.channel_ids],
+            "approvals": approval_rows(store, slug, records, data, {slot.id: row}), "deliveries": deliveries, "guards": guards,
+            "approve": approve_panel(store, session, row)}
+
+
+def inbox_view(store: Store, slug: str, query: Mapping[str, str]) -> dict[str, Any]:
+    state = choice(query.get("state"), ("collecting", "ready", "abandoned"))
+    page = page_number(query.get("page"))
+    batches = [dict(r) for r in store.db.execute("""SELECT b.*,m.display_name,
+        j.state AS curator_state FROM bot_batch b LEFT JOIN member m
+        ON m.tenant_slug=b.tenant_slug AND m.id=b.member_id LEFT JOIN curator_job j
+        ON j.tenant_slug=b.tenant_slug AND j.batch_key=b.batch_id
+        WHERE b.tenant_slug=? AND b.state!='choosing' AND (?='' OR b.state=?)
+        ORDER BY b.last_at DESC,b.batch_id LIMIT ? OFFSET ?""", (slug, state, state, PAGE_SIZE, (page-1)*PAGE_SIZE))]
+    for row in batches:
+        counts = store.db.execute("""SELECT kind,COUNT(*) AS n,
+            SUM(media_error IS NOT NULL OR process_error IS NOT NULL) AS errors FROM ingress_update
+            WHERE tenant_slug=? AND batch_id=? AND bot_id=? GROUP BY kind""", (slug, row["batch_id"], row["bot_id"])).fetchall()
+        row["counts"] = {kind: sum(r["n"] for r in counts if r["kind"] == kind)
+                         for kind in ("media", "text", "voice", "callback")}
+        row["errors"] = sum(r["errors"] for r in counts)
+        for key in ("opened_at", "last_at", "claimed_at"):
+            row[key] = moment(row[key])
+    return {"batches": batches, "state": state, "page": page, "has_next": len(batches) == PAGE_SIZE}
+
+
+def library_view(store: Store, slug: str, query: Mapping[str, str], now: datetime) -> dict[str, Any]:
+    view = choice(query.get("view"), ("library", "history"), "library")
+    kind = choice(query.get("kind"), ("photo", "video"))
+    origin = choice(query.get("origin"), ("bot", "import", "archive", "history", "unspecified"))
+    page = page_number(query.get("page"))
+    assets = [a for a in store.assets(slug) if (a.origin == AssetOrigin.HISTORY) == (view == "history")
+              and (not kind or a.kind == kind) and (not origin or (a.origin or "unspecified") == origin)]
+    published = catalog.published_asset_ids(store, slug)
+    rows = []
+    for asset in assets[(page-1)*PAGE_SIZE:page*PAGE_SIZE]:
+        row = asset_row(asset)
+        uses = [moment(r[0]) for r in store.db.execute("""SELECT s.at FROM slot_asset sa JOIN slot s
+            ON s.tenant_slug=sa.tenant_slug AND s.id=sa.slot_id WHERE sa.tenant_slug=? AND sa.asset_id=?""", (slug, asset.id))]
+        row.update(slot_count=len(uses), next_slot_at=min((at for at in uses if at >= now), default=None),
+                   published=asset.id in published)
+        rows.append(row)
+    return {"assets": rows, "stats": catalog.stats(store, slug), "view": view, "kind": kind, "origin": origin,
+            "page": page, "has_next": len(assets) > page*PAGE_SIZE}
+
+
+def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str, str], now: datetime) -> dict[str, Any]:
+    tz = zone(data)
+    try:
+        value = query.get("week", "")
+        if len(value) != 10 or value[4] != "-" or value[7] != "-":
+            raise ValueError("expected YYYY-MM-DD")
+        start = date.fromisoformat(value)
+        if not date(2, 1, 1) <= start <= date(9998, 12, 1):
+            raise ValueError("week is outside the supported date range")
+    except ValueError:
+        start = now.astimezone(tz).date()
+    start -= timedelta(days=start.weekday())
+    # One day of slack on both sides covers any timezone offset; the exact local-day filter follows.
+    begin = datetime.combine(start - timedelta(days=1), datetime.min.time(), timezone.utc)
+    rows = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, begin, begin + timedelta(days=9))
+            if start <= slot.at.astimezone(tz).date() < start + timedelta(days=7)]
+    return {"week": start, "prev_week": start-timedelta(weeks=1), "next_week": start+timedelta(weeks=1),
+            "days": [{"date": start+timedelta(days=n), "slots": [r for r in rows
+                        if r["at"].astimezone(tz).date() == start+timedelta(days=n)]} for n in range(7)],
+            "totals": {"slots": len(rows), "awaiting": sum(r["approval"] in {"awaiting", "stale"} for r in rows),
+                       "approved": sum(r["approval"] == "approved" for r in rows),
+                       "blocked": sum(not r["shabbat"]["allowed"] for r in rows)}}
+
+
+def approvals_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    waiting = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, now, open_only=True)]
+    records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
+        WHERE tenant_slug=? ORDER BY ts DESC,rowid DESC LIMIT 50""", (slug,))]
+    return {"waiting": [r for r in waiting if r["required"] and not r["approved"]],
+            "decisions": approval_rows(store, slug, records, data)}
+
+
+def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    config = data["config"]
+    locations = config.get("shabbat_locations", [])
+    try:
+        today = now.astimezone(ZoneInfo(locations[0]["tz"])).date()
+    except Exception:
+        today = now.astimezone(zone(data)).date()
+    friday = today + timedelta(days=4-today.weekday())
+    weeks = []
+    for n in range(8):
+        day = friday+timedelta(weeks=n)
+        groups, windows = [], []
+        deny = bool(data["error"])
+        for label, places in (("Tenant locations", locations), ("Platform baseline", shabbat.PLATFORM_LOCATIONS)):
+            rows = []
+            for place in places:
+                name = place["name"] if isinstance(place, dict) else place.name
+                tz = place["tz"] if isinstance(place, dict) else place.tz
+                row = {"name": name, "timezone": tz, "start": None, "end": None, "error": None}
+                try:
+                    location = shabbat.Location(**place) if isinstance(place, dict) else place
+                    window = shabbat.window_for(location, day)
+                    windows.append(window)
+                    row.update(start=window.start, end=window.end)
+                except Exception as exc:
+                    row["error"] = str(exc)
+                    deny = True
+                rows.append(row)
+            groups.append({"label": label, "rows": rows})
+        merged: list[shabbat.Window] = []
+        for window in sorted(windows, key=lambda w: w.start):
+            if merged and window.start <= merged[-1].end:
+                last = merged[-1]
+                merged[-1] = shabbat.Window(last.start, max(last.end, window.end), tuple(dict.fromkeys(last.names+window.names)))
+            else:
+                merged.append(window)
+        weeks.append({"friday": day, "groups": groups, "union": merged, "deny": deny})
+    return {"verdict": verdict(now, data), "weeks": weeks, "limits": config["schedule"],
+            "approval_mode": ("required" if config["approval"]["mode"] == "manual" else
+                              "required_for" if config["approval"]["require_for_kinds"] else "none"),
+            "require_for_kinds": config["approval"]["require_for_kinds"], "approvers": approver_rows(store, slug),
+            "facts_ref": config.get("facts_ref"), "facts_version": config.get("facts_version"), "config_error": data["error"]}
+
+
+def channels_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    channels = []
+    for record in store.db.execute("SELECT id,config,active_publisher FROM channel WHERE tenant_slug=? ORDER BY id", (slug,)):
+        config = json.loads(record["config"])
+        counts = {r["state"]: r["n"] for r in store.db.execute(
+            "SELECT state,COUNT(*) AS n FROM delivery WHERE tenant_slug=? AND channel_id=? AND created_at>=? GROUP BY state",
+            (slug, record["id"], utc_text(now-timedelta(days=7))))}
+        newest = store.db.execute("SELECT MAX(created_at) FROM delivery WHERE tenant_slug=? AND channel_id=?",
+                                  (slug, record["id"])).fetchone()[0]
+        last = moment(newest)
+        channels.append({**{key: config.get(key) for key in ("id", "type", "publisher", "external_id", "secret_ref", "capabilities", "voice")},
+                         "active_publisher": record["active_publisher"], "delivery_counts": counts, "last_delivery_at": last,
+                         "cap": data["config"]["schedule"]["per_channel_caps"].get(record["id"])})
+    return {"channels": channels, "postiz_org_id": data["config"].get("postiz_org_id"),
+            "postiz_api_key_ref": data["config"].get("postiz_api_key_ref")}
+
+
+def guard_rows(store: Store, slug: str, *, slot_id: str | None = None, since: datetime | None = None,
+               limit: int = -1, offset: int = 0) -> list[dict[str, Any]]:
+    rows = store.db.execute("""SELECT * FROM guard_event WHERE tenant_slug=? AND (? IS NULL OR slot_id=?)
+        AND (? IS NULL OR ts>=?) ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?""",
+                            (slug, slot_id, slot_id, since and utc_text(since), since and utc_text(since), limit, offset))
+    return [{**dict(row), "ts": moment(row["ts"]), "reasons": json.loads(row["reasons"])} for row in rows]
+
+
+def journal_view(store: Store, slug: str, query: Mapping[str, str]) -> dict[str, Any]:
+    """One page of one tab. The big tables (deliveries, guard events, event log) are paged in SQL with one extra row
+    to know whether a next page exists; only the small `unknown` tab is merged in Python."""
+    tab = choice(query.get("tab"), ("deliveries", "unknown", "guard", "events"), "deliveries")
+    state = choice(query.get("state"), tuple(s.value for s in State))
+    page = page_number(query.get("page"))
+    window = (PAGE_SIZE + 1, (page-1)*PAGE_SIZE)
+    rows: list[dict[str, Any]] = []
+    if tab == "unknown":
+        # Two tables merge into one list, so each is read down to the end of the requested page and the merge is
+        # sliced afterwards; an OFFSET per table would skip rows that the other table pushed off the page.
+        depth = page*PAGE_SIZE + 1
+        for row in store.db.execute("""SELECT d.*,s.at AS slot_at FROM delivery d JOIN slot s
+            ON s.tenant_slug=d.tenant_slug AND s.id=d.slot_id WHERE d.tenant_slug=? AND d.state='unknown'
+            ORDER BY d.created_at DESC,d.id DESC LIMIT ?""", (slug, depth)):
+            rows.append({**dict(row), "row_type": "delivery", "at": moment(row["slot_at"]), "created_at": moment(row["created_at"]),
+                         "order": (moment(row["created_at"]), "delivery", row["id"])})
+        for row in store.db.execute("""SELECT rowid AS rid,* FROM attempt WHERE tenant_slug=? AND state IN ('sent','unknown')
+            ORDER BY updated_at DESC,rowid DESC LIMIT ?""", (slug, depth)):
+            rows.append({**dict(row), "row_type": "attempt", "created_at": moment(row["updated_at"]),
+                         "order": (moment(row["updated_at"]), "attempt", f"{row['rid']:020d}")})
+        rows.sort(key=lambda r: r["order"], reverse=True)
+        rows = rows[(page-1)*PAGE_SIZE:page*PAGE_SIZE + 1]
+    elif tab == "deliveries":
+        for row in store.db.execute("""SELECT d.*,s.at AS slot_at FROM delivery d JOIN slot s
+            ON s.tenant_slug=d.tenant_slug AND s.id=d.slot_id WHERE d.tenant_slug=? AND (?='' OR d.state=?)
+            ORDER BY d.created_at DESC,d.id LIMIT ? OFFSET ?""", (slug, state, state, *window)):
+            rows.append({**dict(row), "row_type": "delivery", "at": moment(row["slot_at"]), "created_at": moment(row["created_at"])})
+    elif tab == "guard":
+        rows = guard_rows(store, slug, limit=window[0], offset=window[1])
+    else:
+        rows = [{**dict(r), "at": moment(r["at"]), "details": json.dumps(json.loads(r["details"]), separators=(",", ":"), ensure_ascii=False)[:160]}
+                for r in store.db.execute("SELECT * FROM event_log WHERE tenant_slug=? ORDER BY at DESC,rowid DESC LIMIT ? OFFSET ?",
+                                          (slug, *window))]
+    return {"tab": tab, "state": state, "page": page, "rows": rows[:PAGE_SIZE], "has_next": len(rows) > PAGE_SIZE}
+
+
+def members_view(store: Store, slug: str) -> dict[str, Any]:
+    rows = []
+    actors = set()
+    for member in store.db.execute("""SELECT m.*,COUNT(p.postiz_user_id) AS postiz_users FROM member m
+        LEFT JOIN member_postiz_user p ON p.tenant_slug=m.tenant_slug AND p.member_id=m.id
+        WHERE m.tenant_slug=? GROUP BY m.id ORDER BY m.display_name,m.id""", (slug,)):
+        actor = f"tg:{member['tg_user_id']}"
+        actors.add(actor)
+        rows.append({**dict(member), "created_at": moment(member["created_at"]), "approver": store.is_approver(slug, actor)})
+    return {"members": rows, "orphans": [r for r in approver_rows(store, slug) if r["actor"] not in actors]}
+
+
+def health_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    checks = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    migration = store.db.execute("""SELECT sm.name FROM schema_migrations sm CROSS JOIN tenant t
+        WHERE t.tenant_slug=? ORDER BY sm.version DESC LIMIT 1""", (slug,)).fetchone()
+    add("Database", "ok", f"Connected; latest migration: {migration[0] if migration else 'none'}")
+    latest = store.db.execute("SELECT at,event FROM event_log WHERE tenant_slug=? ORDER BY at DESC,rowid DESC LIMIT 1", (slug,)).fetchone()
+    add("Last activity", "ok" if latest else "warn", f"{moment(latest['at']):%Y-%m-%d %H:%MZ} {latest['event']}" if latest else "No activity recorded")
+    add("Tick heartbeat", "info", "No heartbeat is recorded yet; it arrives with the health alert (T5.3).")
+    result = verdict(now, data)
+    add("Shabbat now", "ok" if result["allowed"] else "fail" if result["code"].startswith("error") else "warn", result["reason"])
+    guards = guard_rows(store, slug, since=now-timedelta(days=1))
+    reasons = Counter(reason for r in guards if r["verdict"] == "deny" for reason in r["reasons"])
+    top = "; ".join(f"{reason} ({n})" for reason, n in reasons.most_common(5)) or "none"
+    add("Guard events (24h)", "warn" if reasons else "ok",
+        f"allow={sum(r['verdict'] == 'allow' for r in guards)}, deny={sum(r['verdict'] == 'deny' for r in guards)}; top deny reasons: {top}")
+    unknown = store.db.execute("SELECT COUNT(*) FROM delivery WHERE tenant_slug=? AND state='unknown'", (slug,)).fetchone()[0]
+    failed = store.db.execute("SELECT COUNT(*) FROM delivery WHERE tenant_slug=? AND state='failed' AND created_at>=?",
+                              (slug, utc_text(now-timedelta(days=1)))).fetchone()[0]
+    add("Unknown deliveries", "warn" if unknown else "ok", str(unknown))
+    add("Failed deliveries (24h)", "fail" if failed else "ok", str(failed))
+    stuck = store.db.execute("SELECT COUNT(*) FROM attempt WHERE tenant_slug=? AND state IN ('sent','unknown')", (slug,)).fetchone()[0]
+    add("Stuck attempts", "warn" if stuck else "ok", str(stuck))
+    jobs = {r["state"]: r["n"] for r in store.db.execute("SELECT state,COUNT(*) AS n FROM curator_job WHERE tenant_slug=? GROUP BY state", (slug,))}
+    run = store.db.execute("SELECT outcome FROM curator_run WHERE tenant_slug=? ORDER BY started_at DESC,rowid DESC LIMIT 1", (slug,)).fetchone()
+    queue = ", ".join(f"{n} {state}" for state, n in sorted(jobs.items())) or "no jobs"
+    add("Curator", "fail" if jobs.get("failed") else "ok", f"{queue}; last run: {run[0] if run else 'none'}")
+    waiting = approvals_view(store, slug, data, now)["waiting"]
+    count = sum(r["at"] <= now+timedelta(hours=48) for r in waiting)
+    add("Awaiting approval (48h)", "warn" if count else "ok", str(count))
+    return {"checks": checks}
+
+
+def bots_view(store: Store, now: datetime) -> dict[str, Any]:
+    bots = []
+    for row in store.db.execute("SELECT * FROM bot_binding ORDER BY bot_id"):
+        updates = [moment(r[0]) for r in store.db.execute("SELECT ts FROM ingress_update WHERE bot_id=?", (row["bot_id"],))]
+        bots.append({**dict(row), "tenant_slugs": [r[0] for r in store.db.execute("SELECT tenant_slug FROM bot_binding_tenant WHERE bot_id=? ORDER BY tenant_slug", (row["bot_id"],))],
+                     "newest_ingress": max(updates, default=None), "updates_24h": sum(at >= now-timedelta(days=1) for at in updates),
+                     "outbox_counts": {r["state"]: r["n"] for r in store.db.execute("SELECT state,COUNT(*) AS n FROM bot_outbox WHERE bot_id=? GROUP BY state", (row["bot_id"],))}})
+    return {"bots": bots}
+
+
+def tenants_view(store: Store, now: datetime) -> dict[str, Any]:
+    tenants = []
+    for row in store.db.execute("SELECT tenant_slug,postiz_org_id,postiz_api_key_ref FROM tenant ORDER BY tenant_slug"):
+        slug = row["tenant_slug"]
+        data = tenant_data(store, slug)
+        tenants.append({"tenant": data["summary"], "postiz_org_id": row["postiz_org_id"], "postiz_api_key_ref": row["postiz_api_key_ref"],
+                        "members_by_role": {r["role"]: r["n"] for r in store.db.execute("SELECT role,COUNT(*) AS n FROM member WHERE tenant_slug=? GROUP BY role", (slug,))},
+                        "channel_count": store.db.execute("SELECT COUNT(*) FROM channel WHERE tenant_slug=?", (slug,)).fetchone()[0],
+                        "approval_mode": "required" if data["config"]["approval"]["mode"] == "manual" else "required_for" if data["config"]["approval"]["require_for_kinds"] else "none",
+                        "facts_version": data["config"].get("facts_version"),
+                        "upcoming_slots": store.db.execute("SELECT COUNT(*) FROM slot WHERE tenant_slug=? AND at>? AND cancelled=0 AND missed=0",
+                                                           (slug, utc_text(now))).fetchone()[0],
+                        "postiz_users": store.db.execute("SELECT COUNT(*) FROM member_postiz_user WHERE tenant_slug=?", (slug,)).fetchone()[0]})
+    return {"tenants": tenants}

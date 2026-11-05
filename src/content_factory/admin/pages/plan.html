@@ -1,0 +1,23 @@
+{% extends layout %}
+{% from '_icons.html' import icon %}
+{% from '_ui.html' import badge, link with context %}
+{% block content %}
+<header class="page-head"><div><h1>Plan</h1><p>Week of {{ week }}</p></div><nav class="page-actions" aria-label="Week">{{ link('/cf/plan?week=' ~ prev_week, 'Previous week', 'arrow-left') }}{{ link('/cf/plan', 'Today', 'calendar-blank') }}{{ link('/cf/plan?week=' ~ next_week, 'Next week', 'arrow-right') }}</nav></header>
+<div class="stats">{% for label, value in [('Slots',totals.slots),('Awaiting approval',totals.awaiting),('Approved',totals.approved),('Blocked by Shabbat',totals.blocked)] %}<div class="stat"><span class="stat-value">{{ value }}</span><span class="stat-label">{{ label }}</span></div>{% endfor %}</div>
+<div id="plan-body" class="week">
+{% for day in days %}<section class="day{% if (day.date.strftime('%a') ~ ' ' ~ day.date.day ~ ' ' ~ day.date.strftime('%b')) == (now|local).rsplit(' ', 1)[0] %} today{% endif %}">
+<h2 class="day-head"><strong>{{ day.date.strftime('%a') }}</strong><span>{{ day.date.strftime('%d %b') }}</span></h2>
+<div class="day-slots">{% for slot in day.slots %}<article class="slot{% if slot.cancelled %} is-cancelled{% endif %}" data-slot-id="{{ slot.id }}">
+<div class="slot-top"><a href="/cf/plan/{{ slot.id|urlencode }}" hx-get="/cf/plan/{{ slot.id|urlencode }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{{ slot.at|local }}</a>{{ badge(slot.kind) }}</div>
+<p class="slot-text">{{ slot.caption|excerpt(90) }}</p>
+<div class="slot-meta">{% for channel in slot.channel_ids %}<span class="badge">{{ channel }}</span>{% endfor %}<span class="muted">{{ slot.media_count }} media</span></div>
+<div class="slot-meta">{{ badge(slot.approval) }}{% if slot.delivery %}{{ badge(slot.delivery) }}{% endif %}{% if slot.cancelled %}{{ badge('cancelled', 'Cancelled') }}{% endif %}{% if slot.missed %}{{ badge('missed', 'Missed') }}{% endif %}</div>
+{% if not slot.shabbat.allowed %}<p class="slot-meta">{{ badge('deny', 'Shabbat not allowed') }}{% if slot.shabbat.resume_at %}<span class="muted">until {{ slot.shabbat.resume_at|local }}</span>{% endif %}</p>{% endif %}
+{% if slot.hash_error %}<p class="alert alert-bad" role="alert">{{ slot.hash_error }}</p>{% endif %}
+{% if slot.refusal %}<p class="slot-note">{{ icon('prohibit') }}<span>Refused {{ slot.refusal.ts|local }}, {{ slot.refusal.reasons|join(', ')|excerpt(70) }}</span></p>{% endif %}
+<p class="slot-meta"><span class="hash muted" title="{{ slot.hash or 'unavailable' }}">{{ slot.hash|short if slot.hash else 'Hash unavailable' }}</span></p>
+{% for id in slot.preview_ids %}<a class="btn btn-quiet" aria-label="Preview in Postiz" title="Preview in Postiz" href="/p/{{ id|urlencode }}" target="_blank" rel="noopener">{{ icon('link-simple') }}Preview</a>{% endfor %}
+</article>{% else %}<p class="day-empty">No posts</p>{% endfor %}</div>
+</section>{% endfor %}
+</div>
+{% endblock %}

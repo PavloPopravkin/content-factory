@@ -1,0 +1,2 @@
+{% from '_icons.html' import icon %}
+{% if banner %}<aside id="shabbat-banner" class="banner banner-{{ banner.kind }}" role="status">{{ icon('moon-stars') }}<div><p>{{ banner.text }}</p>{% if banner.resume_at %}<p>Resume {{ banner.resume_at|local }} ({{ banner.resume_at|utc }}).</p>{% endif %}</div></aside>{% endif %}

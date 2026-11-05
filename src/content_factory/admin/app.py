@@ -11,12 +11,14 @@ import logging
 import os
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..models import Role
 from ..storage import Store
-from .auth import AdminContext, AuthSettings, Session, require_platform_admin, require_roles, router as auth_router, utc_now
+from .auth import AdminContext, AuthSettings, router as auth_router, utc_now
+from . import screens
 
 LOG = logging.getLogger(__name__)
 
@@ -28,31 +30,16 @@ TENANT_SCREENS: dict[str, frozenset[Role]] = {
     "plan": frozenset({Role.ADMIN, Role.APPROVER}),
     "approvals": frozenset({Role.APPROVER}),
     "policy": frozenset({Role.ADMIN}),
+    "channels": frozenset({Role.ADMIN}),
     "journal": frozenset({Role.ADMIN}),
+    "members": frozenset({Role.ADMIN}),
     "health": frozenset({Role.ADMIN}),
 }
 PLATFORM_SCREENS = ("bots", "tenants")
 
 
-def screen_router() -> APIRouter:
-    """One route per screen with its access rule attached. The body is a stub until the pages (T5.2) replace it."""
-    router = APIRouter(prefix="/cf")
-
-    def tenant_screen(name: str, roles: frozenset[Role]) -> None:
-        @router.get(f"/{name}", name=f"screen_{name}")
-        def page(session: Session = Depends(require_roles(*roles))) -> JSONResponse:
-            return JSONResponse({"screen": name, "tenant": session.tenant_slug, "role": session.role.value})
-
-    def platform_screen(name: str) -> None:
-        @router.get(f"/{name}", name=f"screen_{name}")
-        def page(session: Session = Depends(require_platform_admin)) -> JSONResponse:
-            return JSONResponse({"screen": name})
-
-    for name, roles in TENANT_SCREENS.items():
-        tenant_screen(name, roles)
-    for name in PLATFORM_SCREENS:
-        platform_screen(name)
-    return router
+CSP = ("frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
+       "img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
 
 
 def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastAPI | None = None,
@@ -78,14 +65,19 @@ def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastA
         if request.url.path.startswith("/cf"):
             # Pages embed per-user data and may carry a one-time token in the URL: keep both out of caches and
             # Referer, and let only the Postiz page on our own origin frame them.
-            response.headers["Cache-Control"] = "no-store"
+            response.headers["Cache-Control"] = ("public, max-age=3600" if request.url.path.startswith("/cf/static/")
+                                                 else "no-store")
             response.headers["Referrer-Policy"] = "no-referrer"
             response.headers["X-Content-Type-Options"] = "nosniff"
-            response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+            response.headers["Content-Security-Policy"] = CSP
+            if "HX-Request" not in response.headers.get("Vary", ""):
+                response.headers.add_vary_header("HX-Request")
         return response
 
     app.include_router(auth_router)
-    app.include_router(screen_router())
+    app.include_router(screens.screen_router())
+    app.add_exception_handler(StarletteHTTPException, screens.error_response)
+    app.mount("/cf/static", StaticFiles(directory=Path(__file__).with_name("static")), name="admin_static")
     if policy_app is not None:
         app.mount("/", policy_app)
     return app

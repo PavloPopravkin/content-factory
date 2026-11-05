@@ -1,0 +1,17 @@
+{% from '_icons.html' import icon %}
+{% from '_ui.html' import badge, empty with context %}
+<section id="approve-panel" class="panel approve" aria-live="polite">
+<h2>Approve this post</h2>
+{% if approve.message %}<p class="alert alert-ok" role="alert">{{ icon('check-circle') }}{{ approve.message }}</p>{% endif %}
+{% if approve.reason_not and not approve.message %}<p class="alert alert-bad" role="alert">{{ approve.reason_not }}</p>{% endif %}
+{% if approve.can_approve %}
+<p>Approval applies to this version and content hash.</p>
+<form action="/cf/approvals/{{ approve.slot_id|urlencode }}/approve" method="post" hx-post="/cf/approvals/{{ approve.slot_id|urlencode }}/approve" hx-target="#approve-panel" hx-swap="outerHTML" class="approve" data-cf="approve-form">
+<input type="hidden" name="slot_version" value="{{ approve.slot_version }}">
+<input type="hidden" name="content_hash" value="{{ approve.content_hash }}">
+<button class="btn btn-primary" type="submit">{{ icon('seal-check') }}Approve this version</button>
+</form>
+<noscript><p class="alert alert-warn">Approval needs JavaScript. Enable it to approve this version.</p></noscript>
+{% endif %}
+{% for record in approve.history %}<dl class="facts"><dt>Approved by</dt><dd>{{ record.actor_name }}</dd><dt>Version</dt><dd class="num">{{ record.slot_version }}</dd><dt>Hash</dt><dd class="hash" title="{{ record.content_hash }}">{{ record.content_hash|short }}</dd><dt>Time</dt><dd>{{ record.ts|local }}</dd></dl>{% endfor %}
+</section>

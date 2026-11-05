@@ -127,7 +127,9 @@ def test_token_opens_a_session_bound_to_the_organisations_tenant(http, db_path):
     assert response.headers["location"] == "/cf/"
     me = http.get("/cf/session").json()
     assert (me["tenant"], me["role"], me["platform_admin"], me["display_name"]) == ("demo", "admin", False, "admin demo")
-    assert http.get("/cf/plan").json() == {"screen": "plan", "tenant": "demo", "role": "admin"}
+    page = http.get("/cf/plan")
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert 'data-tenant="demo"' in page.text
     [login_event] = events(db_path, "demo", "admin_login")
     assert login_event["postiz_user_id"] == "u-admin-a" and login_event["role"] == "admin"
 
@@ -149,7 +151,9 @@ def test_session_is_stored_only_as_a_hash(http, db_path):
 def test_pages_are_not_cacheable_and_only_our_origin_may_frame_them(http):
     for response in (http.get("/cf/plan"), login(http), http.get("/cf/plan")):
         assert response.headers["cache-control"] == "no-store"
-        assert response.headers["content-security-policy"] == "frame-ancestors 'self'"
+        assert response.headers["content-security-policy"] == (
+            "frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
         assert response.headers["referrer-policy"] == "no-referrer"
 
 
@@ -169,7 +173,9 @@ def test_the_menu_entry_lands_on_the_plan(http):
     assert sign_in(http, mint(), next="/").headers["location"] == "/cf/"
     assert http.get("/cf/", follow_redirects=False).headers["location"] == "/cf/plan"
     assert http.get("/cf", follow_redirects=False).headers["location"] == "/cf/plan"
-    assert http.get("/cf/").json() == {"screen": "plan", "tenant": "demo", "role": "admin"}  # followed to the page
+    page = http.get("/cf/")
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert 'data-tenant="demo"' in page.text
 
 
 def test_the_token_is_never_taken_from_the_url(http, db_path):
@@ -307,12 +313,16 @@ def test_other_tenant_is_invisible_to_the_session_of_this_one(http):
     login(http, "u-admin-a")
     # Whatever the request names, the tenant is the session's: there is no parameter that switches it.
     for path in ("/cf/plan?tenant=other", "/cf/plan?tenant_slug=other&org=org-b", "/cf/session?tenant=other"):
-        assert http.get(path).json()["tenant"] == "demo"
-    assert http.get("/cf/plan", headers={"X-Tenant": "other", "X-Postiz-Org": ORG_B}).json()["tenant"] == "demo"
+        response = http.get(path)
+        if path.startswith("/cf/session"):
+            assert response.json()["tenant"] == "demo"
+        else:
+            assert 'data-tenant="demo"' in response.text
+    assert 'data-tenant="demo"' in http.get("/cf/plan", headers={"X-Tenant": "other", "X-Postiz-Org": ORG_B}).text
     other = TestClient(http.app)
     assert sign_in(other, mint("u-admin-b", ORG_B)).status_code == 303
-    assert other.get("/cf/plan").json()["tenant"] == "other"
-    assert http.get("/cf/plan").json()["tenant"] == "demo"
+    assert 'data-tenant="other"' in other.get("/cf/plan").text
+    assert 'data-tenant="demo"' in http.get("/cf/plan").text
 
 
 def test_the_same_postiz_user_in_two_tenants_gets_the_role_of_the_organisation_they_came_through(http, db_path):
@@ -340,7 +350,7 @@ EXPECTED = {
 def test_the_plan_screens_match_section_6_2():
     assert {s: sorted(r.value for r in roles) for s, roles in TENANT_SCREENS.items()} == {
         "inbox": ["admin"], "library": ["admin"], "plan": ["admin", "approver"], "approvals": ["approver"],
-        "policy": ["admin"], "journal": ["admin"], "health": ["admin"]}
+        "policy": ["admin"], "channels": ["admin"], "journal": ["admin"], "members": ["admin"], "health": ["admin"]}
     assert PLATFORM_SCREENS == ("bots", "tenants")
 
 

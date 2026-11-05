@@ -1,0 +1,8 @@
+{% extends layout %}
+{% from '_ui.html' import badge, empty with context %}
+{% block content %}
+<header class="page-head"><div><h1>Tenants</h1><p>Platform organisations and their factory configuration.</p></div></header>
+{% if tenants %}<div class="table-wrap"><table class="data"><caption class="visually-hidden">Platform tenants and configuration summaries</caption><thead><tr>{% for label in ['Tenant','Kind','Postiz organisation','API key reference','Members by role','Channels','Approval','Facts version','Upcoming slots','Postiz users'] %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead><tbody>
+{% for row in tenants %}<tr><td data-label="Tenant" class="wrap"><p>{{ row.tenant.name }}</p><p class="mono muted">{{ row.tenant.slug }}</p></td><td data-label="Kind">{{ badge(row.tenant.kind) }}</td><td data-label="Postiz organisation" class="mono">{{ row.postiz_org_id or 'none' }}</td><td data-label="API key reference"><code class="mono">{{ row.postiz_api_key_ref or 'none' }}</code></td><td data-label="Members by role"><div class="chips">{% for role,count in row.members_by_role.items() %}{{ badge(role, (role|role_label) ~ ' ' ~ count) }}{% else %}<span class="muted">No members</span>{% endfor %}</div></td><td data-label="Channels" class="num">{{ row.channel_count }}</td><td data-label="Approval">{{ badge(row.approval_mode) }}</td><td data-label="Facts version">{{ row.facts_version or 'none' }}</td><td data-label="Upcoming slots" class="num">{{ row.upcoming_slots }}</td><td data-label="Postiz users" class="num">{{ row.postiz_users }}</td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty('buildings', 'No tenants are registered. Configured organisations appear here.') }}{% endif %}
+{% endblock %}
