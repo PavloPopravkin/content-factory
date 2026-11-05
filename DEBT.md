@@ -48,3 +48,16 @@ Fixed in round 2: findings 1-4, 10, 12, 13, 14. Still open, P2:
   Postiz JWT) arrives with the bot and guard; commerce approvals must not rely on `cli` after that.
 - Remote (URL) media bytes are never verified against `sha256`; only the address is pinned by the hash. Fixed
   properly by immutable derivatives with a verified digest (plan Derivative / T3.x).
+
+## Открыто после T3.2, derivatives (2026-11-05)
+- Если процесс, который держит ffmpeg, убит жёстко (SIGKILL, OOM), ffmpeg-потомок не увидит границу шабата и доживёт
+  до конца кодирования. Лечится запуском пачки под systemd-юнитом/cgroup с остановкой по таймеру шабата (T1.10)
+  или `PR_SET_PDEATHSIG`; в модуле пока нет. Остаточные `out_dir/.tmp-*` после такого падения чистит оператор.
+- Очереди и запуска на S2 нет: модуль и CLI считают одну пачку последовательно (`python -m content_factory.library.derivatives`).
+  Раннер с lease и стопом на границе шабата входит в T3.8; повтор после паузы безопасен за счёт индекса по sha256.
+- Derivative не записывается в таблицу `Derivative` и не получает `postiz_media_path`: привязку к Asset делает
+  импорт библиотеки (T3.1) и бот, этот модуль возвращает только sha256, путь и ffprobe-факты.
+- Кроп 4:5 всегда по центру, без поиска лиц и объекта; рилс из ландшафта ставится на размытый фон. Если куратору
+  понадобится точка фокуса, добавляется параметром `focus`, не отдельным профилем.
+- Профили `gbp_1200`, `tg_doc` из раздела 4 плана не реализованы (в задаче T3.2 их нет).
+
