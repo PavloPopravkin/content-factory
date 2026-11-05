@@ -5,8 +5,11 @@ Profiles: `jpeg_full` (HEIC/PNG/JPG to JPEG), `ig_4x5` (1080x1350 center crop fo
 `<out_dir>/<sha256[:2]>/<sha256>.<ext>` only after `verify_derivative` (ffprobe) passed, and EXIF
 (GPS of customers' homes) is never carried over.
 
-Shabbat (PLAN 7.1): the gate runs before any work, a running ffmpeg is stopped at the window start,
-and every problem in the evaluation denies (`ShabbatPause`).
+Shabbat (PLAN 7.1): the gate runs before any work; a checkpoint runs after every stage (hashing, build,
+before anything is published) and in a one-second loop beside ffmpeg, so a derivative is never published
+inside the window and a running ffmpeg is stopped at the window start. Every problem in the evaluation denies
+(`ShabbatPause`). SIGTERM and SIGHUP stop ffmpeg too. Video input is limited to MOV/MP4/Matroska so a playlist
+or concat file cannot make ffmpeg read other local files.
 
 The caller must supply a tenant-scoped out_dir. This module is tenant-agnostic:
 no paths or indexes are shared across tenants on its own initiative.
@@ -21,13 +24,16 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -48,6 +54,9 @@ _POLL_S = 1.0
 _SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
 _SRGB_BYTES = _SRGB.tobytes()
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+# ffprobe format_name: "mov,mp4,m4a,3gp,3g2,mj2" for MOV/MP4 and "matroska,webm" for Matroska/WebM. HLS, concat and
+# the other demuxers that follow references to other files are not allowed as an original.
+_VIDEO_DEMUXERS = {"mov", "matroska"}
 
 
 class DerivativeError(Exception):
@@ -130,7 +139,8 @@ def sha256_file(path) -> str:
 def _probe(path: Path) -> dict:
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+             "-show_streams", "-show_format", "-of", "json", str(path)],
             capture_output=True, timeout=60, check=False,
         )
         if result.returncode:
@@ -261,6 +271,8 @@ def verify_derivative(path, profile: str) -> Probe:
             with Image.open(path) as image:
                 if image.getexif():
                     problems.append("image must not contain EXIF")
+                if any(image.info.get(key) for key in ("xmp", "comment", "photoshop")):
+                    problems.append("image must not contain XMP, IPTC or a JPEG comment")
         except (OSError, ValueError) as exc:
             problems.append(f"cannot inspect image EXIF: {exc}")
     else:
@@ -325,7 +337,8 @@ def _image(source: Path, target: Path, spec: Profile) -> bool:
                     image = ImageOps.fit(image, (spec.width, spec.height), Image.Resampling.LANCZOS,
                                          centering=(0.5, 0.5))
                 image.save(target, "JPEG", quality=92 if spec.name == "jpeg_full" else 90,
-                           subsampling=2, optimize=True, icc_profile=_SRGB_BYTES, exif=b"")
+                           subsampling=2, optimize=True, icc_profile=_SRGB_BYTES, exif=b"",
+                           comment=b"")  # Pillow would copy the source COM marker otherwise
                 return upscaled
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
@@ -340,6 +353,22 @@ def _clock_check(now: Callable[[], datetime], locations) -> tuple[datetime | Non
     return at, shabbat.check(at, locations)
 
 
+def _boundary_check(now: Callable[[], datetime], locations, boundary: datetime) -> None:
+    """Raise ShabbatPause unless the clock works and is strictly before the window start (fail closed)."""
+    try:
+        at = now()
+        valid = isinstance(at, datetime) and at.tzinfo is not None and at.utcoffset() is not None
+        crossed = valid and at >= boundary
+    except Exception as exc:
+        raise ShabbatPause(shabbat.Verdict(
+            False, shabbat.Code.ERR_INTERNAL, f"clock failed: {exc}")) from exc
+    if not valid or crossed:
+        verdict = shabbat.check(at, locations)
+        if verdict.allowed:
+            verdict = shabbat.Verdict(False, shabbat.Code.IN_WINDOW, "stopped at the Shabbat window boundary")
+        raise ShabbatPause(verdict)
+
+
 def _stop(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
         proc.terminate()
@@ -350,11 +379,35 @@ def _stop(proc: subprocess.Popen) -> None:
             proc.wait()
 
 
-def _encode(command: list[str], target: Path, now, locations, boundary: datetime) -> None:
+@contextmanager
+def _exit_on_termination() -> Iterator[None]:
+    """Turn SIGTERM/SIGHUP into SystemExit so the `finally` that stops ffmpeg runs.
+
+    Python's default action for both is to die at once, which would leave ffmpeg encoding with nobody
+    watching the Shabbat window. A handler the caller already installed is left alone, and so is any
+    thread other than the main one (signals can only be handled there).
+    """
+    installed: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def handler(signum, frame):
+            raise SystemExit(128 + signum)
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) is signal.SIG_DFL:
+                installed[number] = signal.signal(number, handler)
+    try:
+        yield
+    finally:
+        for number, previous in installed.items():
+            signal.signal(number, previous)
+
+
+def _encode(command: list[str], target: Path, checkpoint: Callable[[], None]) -> None:
     nice = shutil.which("nice")
     if nice:
         command = [nice, "-n", "10", *command]
-    with (target.parent / "stderr.log").open("w+b") as stderr:
+    with _exit_on_termination(), (target.parent / "stderr.log").open("w+b") as stderr:
+        checkpoint()
         try:
             proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr)
         except OSError as exc:
@@ -371,19 +424,7 @@ def _encode(command: list[str], target: Path, now, locations, boundary: datetime
                     proc.wait(timeout=min(_POLL_S, remaining))
                 except subprocess.TimeoutExpired:
                     pass
-                try:
-                    at = now()
-                    valid = isinstance(at, datetime) and at.tzinfo is not None and at.utcoffset() is not None
-                    crossed = valid and at >= boundary
-                except Exception as exc:
-                    raise ShabbatPause(shabbat.Verdict(
-                        False, shabbat.Code.ERR_INTERNAL, f"clock failed: {exc}")) from exc
-                if not valid or crossed:
-                    verdict = shabbat.check(at, locations)
-                    if verdict.allowed:
-                        verdict = shabbat.Verdict(False, shabbat.Code.IN_WINDOW,
-                                                  "stopped at the Shabbat window boundary")
-                    raise ShabbatPause(verdict)
+                checkpoint()
                 if proc.returncode is not None:
                     break
             if proc.returncode:
@@ -396,8 +437,11 @@ def _encode(command: list[str], target: Path, now, locations, boundary: datetime
 
 
 def _video(source: Path, target: Path, start: float, length: float | None,
-           now, locations, boundary: datetime) -> tuple[bool, float]:
+           checkpoint: Callable[[], None]) -> tuple[bool, float]:
     data = _probe(source)
+    container = data.get("format", {}).get("format_name", "")
+    if not _VIDEO_DEMUXERS & set(container.split(",")):
+        raise DerivativeError(f"unsupported video container: {container or 'unknown'} (MOV, MP4 or Matroska only)")
     videos = [s for s in data.get("streams", []) if s.get("codec_type") == "video"
               and not s.get("disposition", {}).get("attached_pic", 0)]
     duration = _number(data.get("format", {}).get("duration"))
@@ -427,7 +471,7 @@ def _video(source: Path, target: Path, start: float, length: float | None,
                   "[bg][fg]overlay=(W-w)/2:(H-h)/2")
         factor = min(1080 / width, 1920 / height)
     chain += ",setsar=1,format=yuv420p"
-    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file"]
     if start:
         command += ["-ss", str(start)]
     command += ["-i", str(source), "-t", str(min(effective, REEL_MAX_SECONDS)),
@@ -438,7 +482,7 @@ def _video(source: Path, target: Path, start: float, length: float | None,
                 "-color_range", "tv", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                 "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
                 "-threads", "2", "-f", "mp4", str(target)]
-    _encode(command, target, now, locations, boundary)
+    _encode(command, target, checkpoint)
     return factor > 1, min(effective, REEL_MAX_SECONDS)
 
 
@@ -461,13 +505,35 @@ def _cached(index: Path, out: Path, spec: Profile, source_hash: str) -> Derivati
         return None
 
 
+def _number_key(value: float) -> str:
+    """Exact and readable: 1 -> "1", 0.8 -> "0.8", 3600.123 -> "3600.123" (`:g` would round to 6 digits)."""
+    value = float(value)
+    return str(int(value)) if value.is_integer() else repr(value)
+
+
+def _clip_key(profile: str, start_s: float, length_s: float | None) -> str:
+    if start_s == 0 and length_s is None:
+        return profile
+    return f"{profile}@{_number_key(start_s)}+{'None' if length_s is None else _number_key(length_s)}"
+
+
 def make_derivative(source, profile: str, out_dir, *, locations=(), source_sha256=None,
                     start_s=0.0, length_s=None, now: Callable[[], datetime] | None = None) -> Derivative:
-    """Gate first, then verify and atomically publish a derivative and its resume index."""
+    """Gate first, then verify and atomically publish a derivative and its resume index.
+
+    `source_sha256`, when given, is the caller's expectation and is checked against the bytes of the original
+    (a stale Asset record must not bind a derivative to the wrong provenance). `now` is for tests only;
+    production callers leave it out so the real clock decides.
+    """
     clock = now if now is not None else lambda: datetime.now(timezone.utc)
     _, verdict = _clock_check(clock, locations)
     if not verdict.allowed:
         raise ShabbatPause(verdict)
+    boundary = verdict.window.start
+
+    def checkpoint() -> None:
+        _boundary_check(clock, locations, boundary)
+
     spec = _profile(profile)
     if (not isinstance(start_s, (int, float)) or not math.isfinite(start_s) or start_s < 0
             or (length_s is not None and (not isinstance(length_s, (int, float))
@@ -477,11 +543,11 @@ def make_derivative(source, profile: str, out_dir, *, locations=(), source_sha25
         raise DerivativeError("source_sha256 must be 64 lowercase hexadecimal characters")
     try:
         source, out = Path(source).resolve(), Path(out_dir).resolve()
-        source_hash = source_sha256 if source_sha256 is not None else sha256_file(source)
-        key = spec.name
-        if start_s != 0 or length_s is not None:
-            key += f"@{start_s:g}+{length_s:g}" if length_s is not None else f"@{start_s:g}+None"
-        index = out / "index" / source_hash / (key + ".json")
+        source_hash = sha256_file(source)
+        if source_sha256 is not None and source_sha256 != source_hash:
+            raise DerivativeError(f"source_sha256 does not match the original: {source_sha256} != {source_hash}")
+        checkpoint()
+        index = out / "index" / source_hash / (_clip_key(spec.name, start_s, length_s) + ".json")
         cached = _cached(index, out, spec, source_hash)
         if cached is not None:
             return cached
@@ -492,14 +558,14 @@ def make_derivative(source, profile: str, out_dir, *, locations=(), source_sha25
             if spec.kind == "image":
                 upscaled = _image(source, target, spec)
             else:
-                upscaled, expected = _video(source, target, start_s, length_s, clock, locations,
-                                            verdict.window.start)
+                upscaled, expected = _video(source, target, start_s, length_s, checkpoint)
             probe = verify_derivative(target, profile)
             # ffmpeg exits 0 on a truncated input and just encodes what it could read.
             if expected is not None and abs(probe.duration_s - expected) > max(0.5, 0.03 * expected):
                 raise DerivativeError(f"output lasts {probe.duration_s:.2f} s but the source promised "
                                       f"{expected:.2f} s: the source is truncated or damaged")
             digest = sha256_file(target)
+            checkpoint()  # nothing becomes visible to other stages inside the window
             final = out / digest[:2] / (digest + spec.ext)
             final.parent.mkdir(parents=True, exist_ok=True)
             if not final.exists() or sha256_file(final) != digest:
@@ -517,27 +583,16 @@ def make_derivative(source, profile: str, out_dir, *, locations=(), source_sha25
         raise DerivativeError(f"cannot create derivative: {exc}") from exc
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] | None = None) -> int:
+    """`clock` is a test hook. The command line has no time override: the real clock always decides."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True, choices=PROFILES)
     parser.add_argument("--out", required=True)
     parser.add_argument("--preset", action="append", default=[], choices=sorted(shabbat.PRESETS))
-    parser.add_argument("--at")
     parser.add_argument("--start", type=float, default=0.0)
     parser.add_argument("--length", type=float)
     parser.add_argument("sources", nargs="+")
     args = parser.parse_args(argv)
-    clock = None
-    if args.at is not None:
-        try:
-            at = datetime.fromisoformat(args.at)
-            if at.tzinfo is None or at.utcoffset() is None:
-                raise ValueError("--at must include a timezone offset")
-        except ValueError as exc:
-            verdict = shabbat.Verdict(False, shabbat.Code.ERR_BAD_INPUT, f"cannot read --at: {exc}")
-            print(json.dumps(verdict.as_dict(), ensure_ascii=False))
-            return 9
-        clock = lambda: at
     failed = False
     for source in args.sources:
         try:

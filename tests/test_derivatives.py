@@ -4,10 +4,15 @@ from fractions import Fraction
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import struct
 import subprocess
+import sys
+import textwrap
+import time
 
 from PIL import Image, ImageCms, ImageStat
 import pillow_heif
@@ -45,6 +50,29 @@ def video(path, *, size="180x320", duration=2, fps=15, audio=False, color=False)
 
 def make(source, profile, out, **kwargs):
     return d.make_derivative(source, profile, out, now=clock, **kwargs)
+
+
+def clock_after_encoder_starts(monkeypatch, late):
+    """ALLOWED until ffmpeg is launched, then `late` (a moment, or an exception to raise)."""
+    encoders = []
+    real_popen = subprocess.Popen
+
+    def record_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if "ffmpeg" in args[0]:
+            encoders.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", record_popen)
+
+    def now():
+        if not encoders:
+            return ALLOWED
+        if isinstance(late, Exception):
+            raise late
+        return late
+
+    return now, encoders
 
 
 def streams(path):
@@ -423,22 +451,13 @@ def test_raising_clock_fails_closed_without_disk_access(tmp_path):
 
 def test_mid_run_shabbat_stops_ffmpeg_and_removes_all_unfinished_output(tmp_path, monkeypatch):
     source = video(tmp_path / "long.mp4", size="1280x720", duration=40, fps=15)
-    moments = iter([ALLOWED, SATURDAY])
     monkeypatch.setattr(d, "_POLL_S", 0.05)
-    real_popen = subprocess.Popen
-    children = []
-
-    def record_popen(*args, **kwargs):
-        proc = real_popen(*args, **kwargs)
-        children.append(proc)
-        return proc
-
-    monkeypatch.setattr(subprocess, "Popen", record_popen)
+    now, encoders = clock_after_encoder_starts(monkeypatch, SATURDAY)
     out = tmp_path / "out"
     with pytest.raises(d.ShabbatPause):
-        d.make_derivative(source, REEL, out, now=lambda: next(moments, SATURDAY))
-    assert children
-    assert all(proc.poll() is not None for proc in children)
+        d.make_derivative(source, REEL, out, now=now)
+    assert encoders
+    assert all(proc.poll() is not None for proc in encoders)
     assert not list(out.glob(".tmp-*"))
     assert not [p for p in out.rglob("*") if p.is_file()]
 
@@ -446,27 +465,100 @@ def test_mid_run_shabbat_stops_ffmpeg_and_removes_all_unfinished_output(tmp_path
 @pytest.mark.parametrize("bad_clock", ["naive", "raises", "after_window"])
 def test_mid_run_clock_errors_and_skipped_boundary_fail_closed(tmp_path, monkeypatch, bad_clock):
     source = video(tmp_path / "source.mp4", duration=2)
-    calls = 0
-
-    def changing_clock():
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return ALLOWED
-        if bad_clock == "raises":
-            raise RuntimeError("clock failed")
-        if bad_clock == "naive":
-            return ALLOWED.replace(tzinfo=None)
-        return datetime(2026, 11, 8, 12, tzinfo=timezone.utc)
-
+    late = {"naive": ALLOWED.replace(tzinfo=None), "raises": RuntimeError("clock failed"),
+            "after_window": datetime(2026, 11, 8, 12, tzinfo=timezone.utc)}[bad_clock]
     monkeypatch.setattr(d, "_POLL_S", 0.01)
+    now, encoders = clock_after_encoder_starts(monkeypatch, late)
     out = tmp_path / "out"
     with pytest.raises(d.ShabbatPause) as caught:
-        d.make_derivative(source, REEL, out, now=changing_clock)
+        d.make_derivative(source, REEL, out, now=now)
+    assert encoders
     assert not caught.value.verdict.allowed
     if bad_clock != "after_window":
         assert caught.value.verdict.is_error
     assert not [p for p in out.rglob("*") if p.is_file()]
+
+
+@pytest.mark.parametrize("allowed_reads", [1, 2])
+def test_shabbat_checkpoints_discard_work_that_crosses_the_window(tmp_path, monkeypatch, allowed_reads):
+    # Reads: 1 gate, 2 after hashing, 3 before the derivative is published. Pillow cannot be interrupted, so
+    # an image finished inside the window is thrown away instead of being published.
+    source = tmp_path / "source.png"
+    Image.new("RGB", (60, 80), "red").save(source)
+    built = []
+    real_image = d._image
+    monkeypatch.setattr(d, "_image", lambda *args: built.append(1) or real_image(*args))
+    reads = 0
+
+    def clock_flipping_to_saturday():
+        nonlocal reads
+        reads += 1
+        return ALLOWED if reads <= allowed_reads else SATURDAY
+
+    out = tmp_path / "out"
+    with pytest.raises(d.ShabbatPause) as caught:
+        d.make_derivative(source, "jpeg_full", out, now=clock_flipping_to_saturday)
+    assert caught.value.verdict.code == shabbat.Code.IN_WINDOW
+    assert bool(built) == (allowed_reads == 2)
+    assert not [p for p in out.rglob("*") if p.is_file()]
+
+
+def test_ffmpeg_is_not_launched_when_the_window_opens_before_it_starts(tmp_path, monkeypatch):
+    source = video(tmp_path / "source.mp4", duration=2)
+    now, encoders = clock_after_encoder_starts(monkeypatch, SATURDAY)
+    reads = 0
+
+    def clock_flipping_before_launch():
+        nonlocal reads
+        reads += 1
+        return ALLOWED if reads <= 2 else SATURDAY  # gate and after hashing, then the pre-launch checkpoint
+
+    out = tmp_path / "out"
+    with pytest.raises(d.ShabbatPause):
+        d.make_derivative(source, REEL, out, now=clock_flipping_before_launch)
+    assert not encoders
+    assert not [p for p in out.rglob("*") if p.is_file()]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="finds the child through /proc")
+def test_sigterm_to_the_parent_stops_the_encoder_child(tmp_path):
+    marker = b"sleep\x0047.31\x00"
+
+    def children():
+        found = []
+        for entry in Path("/proc").iterdir():
+            try:
+                if entry.name.isdigit() and marker in (entry / "cmdline").read_bytes():
+                    found.append(int(entry.name))
+            except OSError:
+                pass
+        return found
+
+    script = textwrap.dedent("""
+        import sys
+        from pathlib import Path
+        from content_factory.library import derivatives as d
+        d._encode(["sleep", "47.31"], Path(sys.argv[1]) / "output.mp4", lambda: None)
+    """)
+    env = {**os.environ, "PYTHONPATH": str(Path(d.__file__).parents[2])}
+    parent = subprocess.Popen([sys.executable, "-c", script, str(tmp_path)], env=env)
+    try:
+        deadline = time.monotonic() + 15
+        while not children() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert children(), "the encoder child never started"
+        parent.send_signal(signal.SIGTERM)
+        assert parent.wait(timeout=15) == 128 + signal.SIGTERM
+        deadline = time.monotonic() + 10
+        while children() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not children(), "the encoder child outlived its parent"
+    finally:
+        for pid in children():
+            os.kill(pid, signal.SIGKILL)
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait()
 
 
 def test_encoder_timeout_stops_process_and_cleans_temp_output(tmp_path, monkeypatch):
@@ -484,7 +576,7 @@ def test_cli_success_one_json_line(tmp_path, capsys):
     source = tmp_path / "source.jpg"
     Image.new("RGB", (40, 60)).save(source)
     code = d.main(["--profile", "jpeg_full", "--out", str(tmp_path / "out"),
-                   "--at", ALLOWED.isoformat(), "--preset", "kyiv", str(source)])
+                   "--preset", "kyiv", str(source)], clock=clock)
     assert code == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 1
@@ -494,8 +586,8 @@ def test_cli_success_one_json_line(tmp_path, capsys):
 
 
 def test_cli_shabbat_prints_verdict_and_stops(tmp_path, capsys):
-    code = d.main(["--profile", "jpeg_full", "--out", str(tmp_path / "out"),
-                   "--at", SATURDAY.isoformat(), "missing", "other"])
+    code = d.main(["--profile", "jpeg_full", "--out", str(tmp_path / "out"), "missing", "other"],
+                  clock=lambda: SATURDAY)
     assert code == 3
     record = json.loads(capsys.readouterr().out)
     assert record["allowed"] is False
@@ -507,19 +599,80 @@ def test_cli_error_continues_with_next_source(tmp_path, capsys):
     broken.write_text("not media")
     good = tmp_path / "good.jpg"
     Image.new("RGB", (20, 30)).save(good)
-    code = d.main(["--profile", "jpeg_full", "--out", str(tmp_path / "out"),
-                   "--at", ALLOWED.isoformat(), str(broken), str(good)])
+    code = d.main(["--profile", "jpeg_full", "--out", str(tmp_path / "out"), str(broken), str(good)],
+                  clock=clock)
     assert code == 1
     records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert "error" in records[0]
     assert "sha256" in records[1]
 
 
-@pytest.mark.parametrize("at", ["", "garbage", "2026-11-04T12:00:00"])
-def test_cli_invalid_at_returns_nine(tmp_path, capsys, at):
-    assert d.main(["--profile", "jpeg_full", "--out", str(tmp_path / "out"), "--at", at, "missing"]) == 9
+def test_cli_has_no_time_override_and_obeys_the_real_clock(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.jpg"
+    Image.new("RGB", (40, 60)).save(source)
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit) as caught:
+        d.main(["--profile", "jpeg_full", "--out", str(out), "--at", ALLOWED.isoformat(), str(source)])
+    assert caught.value.code == 2
+
+    class SaturdayNow(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 7, 12, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(d, "datetime", SaturdayNow)
+    assert d.main(["--profile", "jpeg_full", "--out", str(out), str(source)]) == 3
     assert json.loads(capsys.readouterr().out)["allowed"] is False
-    assert not (tmp_path / "out").exists()
+    assert not out.exists()
+
+
+def test_playlist_posing_as_a_reel_source_is_rejected_before_ffmpeg(tmp_path):
+    segment = video(tmp_path / "private.ts", duration=2)
+    playlist = tmp_path / "source.m3u8"
+    playlist.write_text(f"#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:2,\n{segment}\n#EXT-X-ENDLIST\n")
+    out = tmp_path / "out"
+    with pytest.raises(d.DerivativeError, match="unsupported video container: hls"):
+        make(playlist, REEL, out)
+    assert not [p for p in out.rglob("*") if p.is_file()]
+    with pytest.raises(d.DerivativeError, match="unsupported video container"):
+        make(segment, REEL, out)
+
+
+def test_matroska_source_is_accepted(tmp_path):
+    result = make(video(tmp_path / "source.mkv", duration=2), REEL, tmp_path / "out")
+    assert d.verify_derivative(result.path, REEL).codec == "h264"
+
+
+def test_source_sha256_must_match_the_original_on_hit_and_on_miss(tmp_path):
+    source = tmp_path / "source.png"
+    Image.new("RGB", (40, 50), "red").save(source)
+    out = tmp_path / "out"
+    digest = d.sha256_file(source)
+    assert make(source, "jpeg_full", out, source_sha256=digest).source_sha256 == digest
+    Image.new("RGB", (40, 50), "blue").save(source)
+    for profile in ("jpeg_full", "ig_4x5"):  # a cache hit and a cache miss
+        with pytest.raises(d.DerivativeError, match="does not match the original"):
+            make(source, profile, out, source_sha256=digest)
+    assert not list((out / "index" / digest).glob("ig_4x5*"))
+
+
+def test_jpeg_comment_and_xmp_are_not_carried_over_and_verifier_rejects_them(tmp_path):
+    source = tmp_path / "source.jpg"
+    Image.new("RGB", (40, 60)).save(source, comment=b"home at 12 Main St", xmp=b"<x:xmpmeta>GPS</x:xmpmeta>")
+    with pytest.raises(d.VerificationError, match="XMP, IPTC or a JPEG comment"):
+        d.verify_derivative(source, "jpeg_full")
+    result = make(source, "jpeg_full", tmp_path / "out")
+    data = result.path.read_bytes()
+    assert b"Main St" not in data and b"xmpmeta" not in data
+    assert d.verify_derivative(result.path, "jpeg_full").codec == "mjpeg"
+
+
+def test_clip_keys_are_exact():
+    assert d._clip_key(REEL, 0, None) == REEL
+    assert d._clip_key(REEL, 1, 0.8) == f"{REEL}@1+0.8"
+    assert d._clip_key(REEL, 3600.0, None) == f"{REEL}@3600+None"
+    assert d._clip_key(REEL, 3600.123, None) != d._clip_key(REEL, 3600.124, None)
+    assert d._clip_key(REEL, 0, 59.9999) != d._clip_key(REEL, 0, 60)
 
 
 @pytest.mark.parametrize(("name", "profile"), [
