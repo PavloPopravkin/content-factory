@@ -48,3 +48,17 @@ Fixed in round 2: findings 1-4, 10, 12, 13, 14. Still open, P2:
   Postiz JWT) arrives with the bot and guard; commerce approvals must not rely on `cli` after that.
 - Remote (URL) media bytes are never verified against `sha256`; only the address is pinned by the hash. Fixed
   properly by immutable derivatives with a verified digest (plan Derivative / T3.x).
+
+## Открыто после T2.5, мост в легаси autopost (2026-11-05)
+- Движок autopost проверяет шабат и апрув один раз перед слотом (`engine.py:352-368`) и считает отпечаток по путям. Мост
+  сужает это копиями по sha256 и хешем фабрики в записи (`cf.hash`), но полная гарантия требует общего `send_gate` в движке
+  перед каждым каналом: T8.1. Пока его нет, обещание "доказанный шабат и апрув" до cutover на Postiz не даём (PLAN 10 п.5, H02).
+- `media/cf` только растёт: мост ничего не удаляет. Уборка копий, на которые не ссылается ни одна запись плана и ни один
+  `state.json`, нужна отдельной задачей (нельзя трогать файл, который ещё читает публикация).
+- Мост экспортирует только `legacy_autopost`. Формат `yourhelp/autopost/slots.py` и шаг M4 для YourHelp этим не закрыты.
+- Типа канала gbp в `config.Channel.type` нет (PLAN раздел 8): токен `gbp` для моста задаётся явно (`--map ID=gbp`).
+  После появления типа добавить его в таблицу соответствия по умолчанию.
+- Результаты движка (`state.json`, `posted.jsonl`) мост в `Delivery` не возвращает: фабрика не видит, что вышло через мост,
+  и лимиты её `history()` их не считают. Импорт состояния: T8.3.
+- Слот, у которого часть каналов под фабрикой, а часть под легаси, получает в плане движка только легаси-каналы. Хеш
+  в `cf.hash` относится ко всему слоту, отпечаток движка к экспортированной части.
