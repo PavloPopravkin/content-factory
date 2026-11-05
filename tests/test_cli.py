@@ -33,7 +33,10 @@ def test_quick_start_cli(tmp_path, monkeypatch):
     slot_id = added.output.strip()
     blocked = invoke(tmp_path, "tick", "--tenant", "demo")
     assert blocked.exit_code == 0 and "blocked=1" in blocked.output
-    assert invoke(tmp_path, "slot", "approve", slot_id).exit_code == 0
+    assert invoke(tmp_path, "slot", "approve", slot_id, "--actor", "cli:operator").exit_code == 1
+    assert invoke(tmp_path, "approver", "add", "--tenant", "demo", "--actor", "cli:operator").exit_code == 0
+    assert invoke(tmp_path, "approver", "list", "--tenant", "demo").output.split() == ["cli:operator"]
+    assert invoke(tmp_path, "slot", "approve", slot_id, "--actor", "cli:operator").exit_code == 0
     result = invoke(tmp_path, "tick", "--tenant", "demo")
     assert result.exit_code == 0 and "published=1" in result.output
     repeat = invoke(tmp_path, "tick", "--tenant", "demo")

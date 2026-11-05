@@ -28,15 +28,15 @@ def test_dry_tick_idempotent(store, tenant, slot, now, client):
     assert store.deliveries(tenant.slug)[0].attempts == 1
 
 
-def test_unapproved_revision_then_approval(store, tenant, slot, now, client):
+def test_unapproved_revision_then_approval(store, tenant, slot, now, client, approver):
     tenant.approval.mode = "manual"
     store.add_slot(slot)
     assert tick(store, tenant, clock=lambda: now, client=client).blocked == 1
     assert store.deliveries(tenant.slug) == []
-    store.approve(tenant.slug, slot.id)
+    store.approve(tenant.slug, slot.id, actor=approver, via="cli")
     revised = store.revise(tenant.slug, slot.id, caption="changed", at=now)
     assert tick(store, tenant, clock=lambda: now, client=client).blocked == 1
-    store.approve(tenant.slug, slot.id)
+    store.approve(tenant.slug, slot.id, actor=approver, via="cli")
     assert tick(store, tenant, clock=lambda: now, client=client).published == 1
     assert store.get_slot(tenant.slug, slot.id).approved_version == revised.version
 

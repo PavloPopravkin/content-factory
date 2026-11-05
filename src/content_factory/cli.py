@@ -11,13 +11,15 @@ import typer
 from .config import Tenant, load_tenant
 from .models import Asset, Kind, Slot
 from .scheduler import tick as run_tick
-from .storage import LockedError, Store
+from .storage import LockedError, Store, Via
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 tenant_app = typer.Typer(no_args_is_help=True)
 db_app = typer.Typer(no_args_is_help=True)
 slot_app = typer.Typer(no_args_is_help=True)
+approver_app = typer.Typer(no_args_is_help=True)
 app.add_typer(tenant_app, name="tenant")
+app.add_typer(approver_app, name="approver")
 app.add_typer(db_app, name="db")
 app.add_typer(slot_app, name="slot")
 
@@ -119,11 +121,42 @@ def slot_tenant(store: Store, slot_id: str, tenant: str | None) -> str:
 
 @slot_app.command("approve")
 @user_errors
-def slot_approve(ctx: typer.Context, slot_id: str, tenant: Annotated[str | None, typer.Option()] = None) -> None:
+def slot_approve(ctx: typer.Context, slot_id: str,
+                 actor: Annotated[str, typer.Option(help="Approver id registered with `cf approver add`")],
+                 tenant: Annotated[str | None, typer.Option()] = None) -> None:
     with Store(ctx.obj.db) as store:
         store.migrate()
-        store.approve(slot_tenant(store, slot_id, tenant), slot_id)
-    typer.echo(f"approved {slot_id}")
+        record = store.approve(slot_tenant(store, slot_id, tenant), slot_id, actor=actor, via=Via.CLI)
+    typer.echo(f"approved {slot_id} v{record.slot_version} hash={record.content_hash[:12]} by {actor}")
+
+
+@approver_app.command("add")
+@user_errors
+def approver_add(ctx: typer.Context, tenant: Annotated[str, typer.Option()], actor: Annotated[str, typer.Option()]) -> None:
+    config = tenant_config(ctx, tenant)
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        store.register(config)
+        store.add_approver(tenant, actor)
+    typer.echo(f"{actor} may approve for {tenant}")
+
+
+@approver_app.command("remove")
+@user_errors
+def approver_remove(ctx: typer.Context, tenant: Annotated[str, typer.Option()], actor: Annotated[str, typer.Option()]) -> None:
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        store.remove_approver(tenant, actor)
+    typer.echo(f"{actor} no longer approves for {tenant}")
+
+
+@approver_app.command("list")
+@user_errors
+def approver_list(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        for actor in store.approvers(tenant):
+            typer.echo(actor)
 
 
 @slot_app.command("cancel")
