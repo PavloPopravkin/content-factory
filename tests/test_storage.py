@@ -22,9 +22,10 @@ MIGRATIONS = Path(__file__).parents[1] / "migrations"
 # tenant. bot_choice names its tenant and so needs no exemption.
 # admin_token_use burns a JWT id before any tenant is known; admin_session.tenant_slug is NULL only for a platform
 # administrator whose Postiz organisation is not a tenant (migration 010).
+# health_state is the watchdog's own state about the platform (migration 011); it lives in the watchdog's database.
 PLATFORM_SCOPED = {"bot_binding", "ingress_update", "policy_nonce", "guard_event",
                    "ingress_raw", "bot_batch", "bot_session", "bot_outbox",
-                   "admin_token_use", "admin_session"}
+                   "admin_token_use", "admin_session", "health_state"}
 
 
 def test_migrations_wal_idempotence_and_tenant_columns(store):

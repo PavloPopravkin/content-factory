@@ -42,6 +42,11 @@ MAX_BODY_BYTES = 256 * 1024
 NONCE = re.compile(r"[A-Za-z0-9_-]{16,64}")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 SCHEME = "cf-policy-v1"
+# The watchdog's probe (health.py, PLAN 7.5 item 6): a fully signed admit call for this organisation id is answered
+# 403 `health_probe` after authentication, parsing and the nonce write, and is neither decided nor journaled. It proves
+# the path the guard depends on (network, shared secret both ways, writable migrated database) without a GuardEvent per
+# minute. It can never be an allow, and no tenant may own this id.
+PROBE_ORG = "cf-health-probe"
 
 
 def sign_request(secret: str, *, timestamp: int, nonce: str, method: str, path: str, body: bytes) -> str:
@@ -69,6 +74,8 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
     for tenant in tenants:
         if tenant.postiz_org_id is None:
             continue  # not served by Postiz: nothing to admit
+        if tenant.postiz_org_id == PROBE_ORG:
+            raise ValueError(f"postiz_org_id {PROBE_ORG!r} is reserved for the health probe")
         if tenant.postiz_org_id in by_org:
             raise ValueError(f"postiz_org_id {tenant.postiz_org_id!r} belongs to two tenants")
         by_org[tenant.postiz_org_id] = tenant
@@ -123,6 +130,8 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
                 except ValidationError as exc:
                     log.warning("policy call malformed: %d errors", exc.error_count())
                     return reply(400, {"code": "bad_request", "reasons": ["malformed request body"]}, nonce)
+                if request.org_id == PROBE_ORG:
+                    return reply(403, {"code": "denied", "reasons": ["health_probe"]}, nonce)
                 decision = decide(store, by_org, request, clock)
         except Unauthorized as exc:
             log.warning("policy call refused: %s", exc)

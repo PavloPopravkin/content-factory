@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 from importlib.resources import files
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -100,6 +101,47 @@ class LockedError(RuntimeError):
     pass
 
 
+def lock_file(db_path: str | Path) -> Path:
+    path = Path(db_path).resolve()
+    return path.with_suffix(path.suffix + ".lock")
+
+
+def lock_is_held(db_path: str | Path) -> bool | None:
+    """Whether a live process holds the database lock (a tick or a migration): True held, False free, None cannot be
+    told (no lock file yet, no permission). Used by the health watchdog to tell a long tick from a dead one: the
+    kernel drops a flock when its process dies. A shared non-blocking probe, released at once; it never waits."""
+    try:
+        fd = os.open(lock_file(db_path), os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return None
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def migration_files(directory: Path | None = None) -> list[tuple[int, str, str, str]]:
+    """(version, file name, sha256, sql) of every migration shipped with this code, in order."""
+    source = directory or files("content_factory").joinpath("migrations")
+    checkout = Path(__file__).resolve().parents[2] / "migrations"
+    if directory is None and checkout.is_dir() and (checkout.parent / "pyproject.toml").is_file():
+        source = checkout
+    migrations = []
+    for path in sorted(source.iterdir(), key=lambda p: p.name):
+        match = re.fullmatch(r"(\d{3})_.+\.sql", path.name)
+        if match:
+            sql = path.read_text()
+            migrations.append((int(match[1]), path.name, hashlib.sha256(sql.encode()).hexdigest(), sql))
+    return migrations
+
+
 class Store:
     def __init__(self, path: str | Path):
         self.path = Path(path).resolve()
@@ -117,7 +159,7 @@ class Store:
 
     @contextmanager
     def lock(self) -> Iterator[None]:
-        with self.path.with_suffix(self.path.suffix + ".lock").open("a") as lock:
+        with lock_file(self.path).open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -128,16 +170,7 @@ class Store:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     def migrate(self, directory: Path | None = None) -> None:
-        source = directory or files("content_factory").joinpath("migrations")
-        checkout = Path(__file__).resolve().parents[2] / "migrations"
-        if directory is None and checkout.is_dir() and (checkout.parent / "pyproject.toml").is_file():
-            source = checkout
-        migrations = []
-        for path in sorted(source.iterdir(), key=lambda p: p.name):
-            match = re.fullmatch(r"(\d{3})_.+\.sql", path.name)
-            if match:
-                sql = path.read_text()
-                migrations.append((int(match[1]), path.name, hashlib.sha256(sql.encode()).hexdigest(), sql))
+        migrations = migration_files(directory)
 
         def pending() -> list:
             exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='schema_migrations'").fetchone()
@@ -559,6 +592,19 @@ class Store:
         with self.db:
             self.db.execute("UPDATE slot SET missed=1 WHERE tenant_slug=? AND id=?", (slot.tenant_slug, slot.id))
             self._event(slot.tenant_slug, "slot_missed", slot_id=slot.id)
+
+    def beat_start(self, tenant: str, service: str, at: datetime) -> None:
+        """A tick took the lock (migration 011). The row reads "running" until `beat_end` clears that."""
+        with self.db:
+            self.db.execute("""INSERT INTO service_beat(tenant_slug,service,started_at) VALUES(?,?,?)
+                ON CONFLICT(tenant_slug,service) DO UPDATE SET started_at=excluded.started_at,
+                finished_at=NULL,error=NULL""", (tenant, service, utc_text(at)))
+
+    def beat_end(self, tenant: str, service: str, at: datetime, error: str | None = None) -> None:
+        """The tick ended. `error` is an exception class name, not a message."""
+        with self.db:
+            self.db.execute("UPDATE service_beat SET finished_at=?,error=? WHERE tenant_slug=? AND service=?",
+                            (utc_text(at), error, tenant, service))
 
     def consume_postiz_token(self, tenant: str, scope: str, limit: int, at: datetime) -> float:
         """Persistent per-org bucket, deliberately limited to one burst token."""

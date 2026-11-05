@@ -1,7 +1,9 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import logging
 import os
+import sqlite3
 
 import httpx
 
@@ -11,6 +13,9 @@ from .planner import admit, blackout_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError
 from .storage import Store
+
+log = logging.getLogger(__name__)
+BEAT_SERVICE = "tick"  # service_beat.service of this loop; health.py reads it (PLAN 7.5 item 6, T5.3)
 
 
 @dataclass
@@ -55,10 +60,27 @@ def tick(store: Store, tenant: Tenant, *, clock: Callable[[], datetime] = lambda
          emit: Callable[[str], None] = lambda text: None) -> TickReport:
     with store.lock():
         store.register(tenant)
-        if client is None:
-            with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as session:
-                return _tick(store, tenant, clock, factory, session, emit)
-        return _tick(store, tenant, clock, factory, client, emit)
+        # The heartbeat is a diagnostic: failing to write it must not stop a publish tick. The watchdog treats a
+        # missing or old beat as "the factory is silent" and says so.
+        _beat(lambda: store.beat_start(tenant.slug, BEAT_SERVICE, clock()))
+        error: str | None = None
+        try:
+            if client is None:
+                with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as session:
+                    return _tick(store, tenant, clock, factory, session, emit)
+            return _tick(store, tenant, clock, factory, client, emit)
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            _beat(lambda: store.beat_end(tenant.slug, BEAT_SERVICE, clock(), error))
+
+
+def _beat(write: Callable[[], None]) -> None:
+    try:
+        write()
+    except sqlite3.Error as exc:
+        log.warning("tick heartbeat not written: %s", type(exc).__name__)
 
 
 def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: Factory,

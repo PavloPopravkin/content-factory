@@ -2,12 +2,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
 import logging
+import os
 from pathlib import Path
 from typing import Annotated, Any, Callable
 from urllib.parse import urlparse
 
+import httpx
 import typer
 
+from .bot.telegram_io import HttpTelegramIO
 from .config import Tenant, load_tenant
 from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
@@ -22,11 +25,13 @@ db_app = typer.Typer(no_args_is_help=True)
 slot_app = typer.Typer(no_args_is_help=True)
 approver_app = typer.Typer(no_args_is_help=True)
 library_app = typer.Typer(no_args_is_help=True)
+health_app = typer.Typer(no_args_is_help=True)
 app.add_typer(tenant_app, name="tenant")
 app.add_typer(approver_app, name="approver")
 app.add_typer(db_app, name="db")
 app.add_typer(slot_app, name="slot")
 app.add_typer(library_app, name="library")
+app.add_typer(health_app, name="health")
 
 
 @dataclass
@@ -255,3 +260,48 @@ def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
                     typer.echo(f"  {delivery.channel_id}: {delivery.error}")
                 if delivery.next_attempt_at:
                     typer.echo(f"  next_attempt_at={delivery.next_attempt_at.isoformat()}")
+
+
+def health_config(ctx: typer.Context) -> Any:
+    from . import health  # the watchdog pulls in the policy API (FastAPI); `cf tick` does not need it
+    tenants = [tenant_config(ctx, path.parent.name) for path in sorted(ctx.obj.tenants_root.glob("*/tenant.yaml"))]
+    return health.HealthConfig.from_env(tenants, factory_db=ctx.obj.db)
+
+
+@health_app.command("run")
+@user_errors
+def health_run(ctx: typer.Context,
+               dry: Annotated[bool, typer.Option("--dry", help="Check and print only: no state, no message")] = False) -> None:
+    """One watchdog pass (PLAN 7.5 item 6). Run it every minute from cron or a systemd timer, as a different user and
+    process than factory-api. Exit 0 when every check passes and the alert path works, 1 otherwise."""
+    from . import health
+    config = health_config(ctx)
+    with httpx.Client(timeout=config.probe_timeout_s, follow_redirects=False, trust_env=False) as probes:
+        if dry:
+            report = health.evaluate(config, client=probes)
+        else:
+            token = os.environ.get(config.alert_token_ref)
+            if not token:
+                raise ValueError(f"environment variable {config.alert_token_ref} (the alert bot token) is not set")
+            with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as telegram:
+                io = HttpTelegramIO(telegram, lambda bot_id: os.environ[config.alert_token_ref])
+                report = health.run(config, io=io, client=probes)
+    for line in report.lines():
+        typer.echo(line)
+    if report.queued:
+        typer.echo(f"queued {len(report.queued)} message(s)")
+    if not report.ok:
+        raise typer.Exit(1)
+
+
+@health_app.command("status")
+@user_errors
+def health_status(ctx: typer.Context) -> None:
+    """Stored state of every check, as the last `cf health run` left it. Probes nothing."""
+    from . import health
+    config = health_config(ctx)
+    state = health.read_status(config.state_db)
+    if not state:
+        typer.echo("no health state yet: `cf health run` has not run")
+    for name, entry in state.items():
+        typer.echo(f"{entry['status']:5} {name:9} since {entry['since']} fails={entry['fails']} {entry.get('detail', '')}".rstrip())
