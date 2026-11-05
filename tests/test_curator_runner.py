@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -486,6 +487,16 @@ def test_timeout_kills_the_whole_process_group(make, tmp_path, photos):
     assert [r["outcome"] for r in runner.runs(job_id)] == ["timeout"]
 
 
+def test_a_curator_stopped_by_its_own_alarm_counts_as_a_timeout(make, tmp_path, photos):
+    """The curator arms an alarm for `timeout_s` before exec; it may fire a hair before the runner's own deadline."""
+    runner = make(script(tmp_path, "time.sleep(60)\n"), timeout_s=1, max_attempts=1)
+    job_id = runner.enqueue("k", [photos[0].id])
+    started = time.monotonic()
+    report = runner.run_next()
+    assert report.outcome == "failed" and "longer than" in report.reason and time.monotonic() - started < 10
+    assert [r["outcome"] for r in runner.runs(job_id)] == ["timeout"]
+
+
 def test_output_flood_is_cut_off(make, tmp_path, photos):
     body = "sys.stdout.write('x' * 50000)\nsys.stdout.flush()\ntime.sleep(60)\n"
     runner = make(script(tmp_path, body), max_output_bytes=2000, max_attempts=1)
@@ -770,6 +781,35 @@ def test_a_runner_killed_in_the_middle_of_a_run_is_recovered_without_duplicate_s
                 pass
 
 
+def test_the_curator_of_a_killed_runner_ends_by_its_own_deadline(make, store, tenant, photos, tmp_path, work):
+    """Nobody supervises the curator after a SIGKILL of the runner, yet it must not outlive `timeout_s` (and with it
+    the room the start gate left before the Shabbat window)."""
+    marker = tmp_path / "started"
+    command = script(tmp_path, f"open({str(marker)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    config = cfg(command, timeout_s=3, lease_s=30, heartbeat_s=5)
+    make(command).enqueue("orphan", [photos[0].id])
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "CF_T_TENANT": str(DEMO_DIR), "CF_T_DB": str(store.path),
+           "CF_T_NOW": WED.isoformat(), "CF_T_CFG": config.model_dump_json(), "CF_T_WORK": str(work)}
+    victim = subprocess.Popen([sys.executable, "-c", RUNNER_PROCESS], env=env, stdout=subprocess.PIPE)
+    orphan = None
+    try:
+        assert wait_until(lambda: marker.exists() and marker.read_text()), "the curator never started"
+        orphan = int(marker.read_text())
+        victim.send_signal(signal.SIGKILL)
+        victim.wait()
+        assert alive(orphan)                                   # no runner is left to stop it ...
+        assert wait_until(lambda: not alive(orphan), 12)       # ... and still it ends, by the alarm armed before exec
+    finally:
+        victim.kill()
+        if orphan is not None:
+            try:
+                os.killpg(orphan, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for leftover in work.glob("cf-curator-*"):             # the dead runner left its read-only sandbox behind
+            cr._remove_tree(leftover)
+
+
 def test_a_crash_in_the_middle_of_the_slots_resumes_from_the_stored_output(
         make, store, other_store, tenant, photos, tmp_path, clock, monkeypatch):
     runner = make(emit(tmp_path, three(photos)), lease_s=30, heartbeat_s=5)
@@ -833,6 +873,58 @@ def test_a_worker_that_wakes_up_after_the_heir_finished_creates_nothing(
     assert a._materialize(zombie).outcome == "lost" and len(slots_of(store, tenant)) == 3
 
 
+def test_a_worker_that_stalls_after_the_check_cannot_make_a_slot_the_heir_rejected(
+        make, store, other_store, tenant, photos, tmp_path, clock, monkeypatch):
+    """The heartbeat before `_judge` is not a fence for the write that comes after it."""
+    payload = out(proposal(photos))
+    a = make(emit(tmp_path, payload))
+    job_id = a.enqueue("fence-gap", [photos[0].id])
+    claim, _ = a._claim(clock.now)
+    assert a._store_output(claim, payload)
+    claim.job = a.get_job(job_id)
+    heir = make(emit(tmp_path, out()), st=other_store)
+    judged = a._judge
+
+    def judge_then_stall(*args):
+        verdict = judged(*args)                       # A has passed its heartbeat and found the proposal fine ...
+        clock.now = WED + timedelta(days=2)           # ... then it stalls: the lease runs out and the heir finishes,
+        report = heir.run_next()                      # by which time the proposal is in the past and is rejected
+        assert report.outcome == "done" and len(report.rejected) == 1 and slots_of(other_store, tenant) == []
+        return verdict
+
+    monkeypatch.setattr(a, "_judge", judge_then_stall)
+    assert a._materialize(claim).outcome == "lost"
+    assert slots_of(store, tenant) == [] and not store.db.in_transaction
+    assert len(a.get_job(job_id).result["rejected"]) == 1
+
+
+def test_recovery_removes_only_the_sandbox_of_the_dead_lease(
+        make, store, other_store, tenant, photos, tmp_path, clock, work, monkeypatch):
+    a = make(emit(tmp_path, out()))
+    job_id = a.enqueue("cleanup-race", [photos[0].id])
+    dead, _ = a._claim(clock.now)
+    old = Path(tempfile.mkdtemp(prefix=f"cf-curator-{job_id}-{dead.token}-", dir=work))
+    clock.now += timedelta(minutes=5)
+    b = make(emit(tmp_path, out()), st=other_store)
+    heir, glob = {}, Path.glob
+
+    def glob_after_the_heir_took_the_job(path, pattern):
+        if path == work and pattern.startswith(f"cf-curator-{job_id}-") and not heir:
+            claim, _ = b._claim(clock.now)            # recovery has committed; the job is claimed again ...
+            root = Path(tempfile.mkdtemp(prefix=f"cf-curator-{job_id}-{claim.token}-", dir=work))
+            b._stage(root, claim.job)                 # ... and its new owner has built its sandbox
+            heir.update(claim=claim, root=root)
+        return glob(path, pattern)
+
+    monkeypatch.setattr(Path, "glob", glob_after_the_heir_took_the_job)
+    assert a.recover() == [job_id]
+    assert not old.exists()                           # the dead worker's directory is gone
+    try:
+        assert heir["root"].exists() and b._heartbeat(heir["claim"])   # the live one is untouched
+    finally:
+        cr._remove_tree(heir["root"])                 # staged inputs are read-only: tmp_path cleanup cannot do it
+
+
 # --- Shabbat ------------------------------------------------------------------------------------------------------
 
 
@@ -858,6 +950,30 @@ def test_a_run_that_could_not_finish_before_the_window_is_not_started(make, tena
     assert (report.reason, report.code) == ("shabbat", "send_deadline") and calls(tmp_path) == 0
     clock.now = window.start - timedelta(minutes=11)
     assert runner.run_next().outcome == "done"
+
+
+def test_a_window_that_opens_while_the_input_is_staged_prevents_the_start(
+        make, store, tenant, photos, tmp_path, clock, monkeypatch):
+    window = friday_window(tenant)
+    runner = make(emit(tmp_path, out()))
+    job_id = runner.enqueue("k", [photos[0].id])
+    clock.now = window.start - timedelta(minutes=10)
+    staged = runner._stage
+
+    def slow_stage(root, job):
+        box = staged(root, job)
+        clock.now = window.start + timedelta(minutes=1)   # copying the files took long enough to cross the boundary
+        return box
+
+    monkeypatch.setattr(runner, "_stage", slow_stage)
+    report = runner.run_next()
+    assert (report.outcome, report.code) == ("shabbat", "in_window") and calls(tmp_path) == 0
+    job = runner.get_job(job_id)
+    assert job.state == "queued" and job.failures == 0 and job.not_before == window.end
+    assert [r["outcome"] for r in runner.runs(job_id)] == ["shabbat"] and list(runner.workdir_root.iterdir()) == []
+    monkeypatch.setattr(runner, "_stage", staged)
+    clock.now = window.end + timedelta(minutes=1)
+    assert runner.run_next().outcome == "done" and calls(tmp_path) == 1 and runner.get_job(job_id).failures == 0
 
 
 def test_a_running_curator_is_killed_at_the_window_and_the_job_waits_without_losing_an_attempt(

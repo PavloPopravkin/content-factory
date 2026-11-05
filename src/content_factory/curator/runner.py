@@ -9,12 +9,15 @@ material and prints proposed slots as JSON. This module owns everything around i
 * Recovery without duplicates. The contract-valid output is stored in the job BEFORE the first slot is made, and
   a slot id is derived from `(tenant, batch_key, index)`. A killed worker is replaced after its lease expires; the
   new worker continues from the stored output (it does not ask the curator again) and skips slots that exist.
-  A crash after the output, in the middle of the slots or just before `done` can never create a second set.
+  A crash after the output, in the middle of the slots or just before `done` can never create a second set. A slot
+  is written in the same transaction that checks the lease, so a stalled worker cannot add one after its heir.
 * Quota. Per tenant: runs per local day and concurrent jobs. Every run is journalled (`curator_run`) before the
   subprocess starts, so a killed run still counts against the day.
-* Shabbat. Nothing starts inside the window nor within `timeout` of its start; a running curator is killed when the
-  window begins and its job goes back to the queue without spending an attempt. Any error while evaluating the
-  window is a stop (fail closed), never a "go".
+* Shabbat. Nothing starts inside the window nor within `timeout` of its start (asked again right before the process
+  is created, because staging the input takes time); a running curator is killed when the window begins and its job
+  goes back to the queue without spending an attempt. A curator whose runner was killed ends itself at `timeout`
+  (alarm armed before exec), which the start gate keeps clear of the window. Any error while evaluating the window
+  is a stop (fail closed), never a "go".
 * Sandbox. The subprocess gets a scrubbed environment (no inherited variables; only `env_allow`, which may never
   name a channel, Postiz or bot secret), its own temp directory as cwd and HOME, read-only COPIES of the inputs of
   this one tenant and batch, its own session (the whole process group dies on stop) and a cap on file size.
@@ -210,9 +213,17 @@ def parse_output(raw: bytes, *, max_bytes: int) -> dict[str, Any]:
     return data
 
 
-def _apply_limits() -> None:  # runs in the child between fork and exec
-    resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT_BYTES, FILE_LIMIT_BYTES))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+def _child_setup(lifetime_s: int) -> Callable[[], None]:
+    """What the curator process does to itself between fork and exec.
+
+    The alarm is the last line of the stop contract: it survives exec, so when the runner is killed with SIGKILL (and
+    nobody is left to enforce `timeout_s`) the curator still ends at its own deadline. The start gate leaves room for
+    a whole `timeout_s` before the Shabbat window, so the orphan is gone before the window opens."""
+    def setup() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT_BYTES, FILE_LIMIT_BYTES))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        signal.alarm(lifetime_s)
+    return setup
 
 
 def _remove_tree(root: Path) -> None:
@@ -316,13 +327,13 @@ class CuratorRunner:
             return shabbat.Verdict(False, shabbat.Code.IN_WINDOW, "; ".join(held), window=verdict.window)
         return verdict
 
-    def _safe_gate(self) -> tuple[shabbat.Verdict, datetime | None]:
+    def _safe_gate(self, *, lead_min: int = 0) -> tuple[shabbat.Verdict, datetime | None]:
         """The Shabbat verdict for now, with no way to raise: a broken clock or a broken check is a deny."""
         try:
             at = self._now()
         except Exception as exc:
             return shabbat.Verdict(False, shabbat.Code.ERR_INTERNAL, f"clock: {type(exc).__name__}: {exc}"), None
-        return self._gate(at), at
+        return self._gate(at, lead_min=lead_min), at
 
     def _day_start(self, now: datetime) -> datetime:
         zone = ZoneInfo(self.tenant.timezone)
@@ -449,7 +460,9 @@ class CuratorRunner:
                     self._after_failure(row, now, f"lease expired: worker {row['lease_owner']} did not finish")
                     recovered.append(row["id"])
             if row is not None:
-                for leftover in self.workdir_root.glob(f"cf-curator-{row['id']}-*"):
+                # Only the directory of the dead lease: the job may already be claimed again, and its new owner
+                # works in a directory named after ITS token.
+                for leftover in self.workdir_root.glob(f"cf-curator-{row['id']}-{row['lease_token']}-*"):
                     _remove_tree(leftover)
         return recovered
 
@@ -530,7 +543,7 @@ class CuratorRunner:
     def _run_curator(self, claim: _Claim) -> RunReport | None:
         """Run the subprocess once. None = the validated output is stored; otherwise the report that ends this pass."""
         job = claim.job
-        root = Path(tempfile.mkdtemp(prefix=f"cf-curator-{job.id}-", dir=self.workdir_root))
+        root = Path(tempfile.mkdtemp(prefix=f"cf-curator-{job.id}-{claim.token}-", dir=self.workdir_root))
         try:
             try:
                 box = self._stage(root, job)
@@ -538,6 +551,11 @@ class CuratorRunner:
                 return self._fail(claim, "failed", f"input: {exc}")
             if not self._heartbeat(claim):  # staging copies files and can take a while
                 return RunReport("lost", job.id, reason="lease lost while the input was staged")
+            # Staging took time too: the gate of run_next() is stale by now. Ask again, for a whole run, right
+            # before the process exists.
+            verdict, _ = self._safe_gate(lead_min=self._start_lead_min)
+            if not verdict.allowed:
+                return self._suspend(claim, verdict)
             status, verdict, detail = self._spawn(claim, root, box)
             if status == "lease_lost":
                 return RunReport("lost", job.id, reason="lease lost while the curator was running")
@@ -567,13 +585,16 @@ class CuratorRunner:
                 (prompt.open("rb") if prompt.is_file() else nullcontext(subprocess.DEVNULL)) as stdin:
             try:
                 proc = subprocess.Popen(argv, cwd=box, env=self._child_env(claim.job, box), stdin=stdin, stdout=out,
-                                        stderr=err, start_new_session=True, close_fds=True, preexec_fn=_apply_limits)
+                                        stderr=err, start_new_session=True, close_fds=True,
+                                        preexec_fn=_child_setup(math.ceil(self.config.timeout_s)))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 return "spawn_failed", None, f"cannot start the curator command: {exc}"
             try:
                 status, verdict = self._supervise(claim, proc, root / "stdout")
             finally:
                 _kill_group(proc)
+        if status == "exit" and proc.returncode == -signal.SIGALRM:  # its own deadline fired just before ours
+            status = "timeout"
         if status == "exit" and proc.returncode != 0:
             tail = (root / "stderr").read_bytes()[-500:].decode("utf-8", "replace")
             return "failed", None, f"curator exited with code {proc.returncode}: {tail.strip()}"
@@ -748,7 +769,8 @@ class CuratorRunner:
             slot, reasons = self._judge(proposal, slot_id, batch_assets, existing)
             if slot is not None:
                 try:
-                    self.store.add_slot(slot)
+                    if not self._add_slot(claim, slot):
+                        return RunReport("lost", job.id, reason="lease lost before a slot was made")
                 except (ValueError, sqlite3.IntegrityError) as exc:
                     if self.store.db.execute("SELECT 1 FROM slot WHERE tenant_slug=? AND id=?",
                                              (self.tenant.slug, slot_id)).fetchone() is None:
@@ -760,6 +782,25 @@ class CuratorRunner:
             known.add(slot_id)
             made.append({"index": index, "slot_id": slot_id})
         return self._complete(claim, made, rejected)
+
+    def _add_slot(self, claim: _Claim, slot: Slot) -> bool:
+        """Make the slot only while this worker still holds the lease, in the same transaction as that check. The
+        heartbeat before `_judge` is not enough: a worker can stall after it, lose the lease, and the heir may have
+        finished the job (and rejected this very proposal) by the time the stale worker writes."""
+        db = self.store.db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            held = db.execute("SELECT 1 FROM curator_job WHERE id=? AND lease_token=? AND state='running'",
+                              (claim.job.id, claim.token)).fetchone()
+            if held is None:
+                db.rollback()
+                return False
+            self.store.add_slot(slot)  # commits on success, rolls back on its own failure
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
+        return True
 
     def _judge(self, proposal: dict[str, Any], slot_id: str, batch_assets: set[str],
                existing: list[Slot]) -> tuple[Slot | None, list[str]]:
