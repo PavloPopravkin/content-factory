@@ -1,0 +1,9 @@
+{% from '_icons.html' import icon %}
+{% macro badge(state, label=none) -%}<span class="badge {{ state|state_class }}">{{ label if label is not none else state|replace('_', ' ') }}</span>{%- endmacro %}
+{% macro link(url, label, glyph=none, quiet=false) -%}
+<a class="btn{% if quiet %} btn-quiet{% endif %}" href="{{ url }}" hx-get="{{ url }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{% if glyph %}{{ icon(glyph) }}{% endif %}{{ label }}</a>
+{%- endmacro %}
+{% macro empty(glyph, text) -%}<div class="empty">{{ icon(glyph) }}<p>{{ text }}</p></div>{%- endmacro %}
+{% macro pager(url, page, has_next) -%}
+<nav class="pager" aria-label="Pagination"><span>Page {{ page }}</span><div class="page-actions">{% if page > 1 %}{{ link(url ~ '&page=' ~ (page-1), 'Previous', 'arrow-left') }}{% endif %}{% if has_next %}{{ link(url ~ '&page=' ~ (page+1), 'Next', 'arrow-right') }}{% endif %}</div></nav>
+{%- endmacro %}

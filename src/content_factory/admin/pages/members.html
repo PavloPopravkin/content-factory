@@ -1,0 +1,10 @@
+{% extends layout %}
+{% from '_icons.html' import icon %}
+{% from '_ui.html' import badge, empty with context %}
+{% block content %}
+<header class="page-head"><div><h1>Members</h1><p>Read-only member access and approval roles.</p></div></header>
+{% if members %}<div class="table-wrap"><table class="data"><caption class="visually-hidden">Tenant members and linked Postiz user counts</caption><thead><tr>{% for label in ['Name','Role','Language','Telegram ID','Approver','Postiz users','Created'] %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead><tbody>
+{% for member in members %}<tr><td data-label="Name" class="wrap">{{ member.display_name }}</td><td data-label="Role">{{ badge(member.role, member.role|role_label) }}</td><td data-label="Language">{{ member.language }}</td><td data-label="Telegram ID" class="mono">{{ member.tg_user_id }}</td><td data-label="Approver">{{ badge('ok' if member.approver else 'info', 'Yes' if member.approver else 'No') }}</td><td data-label="Postiz users" class="num">{{ member.postiz_users }}</td><td data-label="Created">{{ member.created_at|local }}</td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty('users', 'No members are registered. Members with factory access appear here.') }}{% endif %}
+<section class="stack"><h2>Approvers without a member</h2>{% if orphans %}<div class="alert alert-warn" role="alert">{{ icon('warning') }}<div><p>These designated approvers are not linked to a member.</p><ul>{% for actor in orphans %}<li>{{ actor.name }}</li>{% endfor %}</ul></div></div>{% else %}<p class="muted">None</p>{% endif %}</section>
+{% endblock %}

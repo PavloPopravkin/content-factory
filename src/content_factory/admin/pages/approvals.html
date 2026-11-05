@@ -1,0 +1,14 @@
+{% extends layout %}
+{% from '_icons.html' import icon %}
+{% from '_ui.html' import badge, link, empty with context %}
+{% block content %}
+<header class="page-head"><div><h1>Approvals</h1><p>Review the current version before approving a post.</p></div></header>
+<section class="stack"><h2>Waiting for you</h2>
+{% if waiting %}<div class="card-list">{% for slot in waiting %}<article class="card"><header class="card-top"><h3>{{ slot.kind|capitalize }} {{ slot.at|local }}</h3>{{ badge(slot.approval) }}</header><p class="card-text">{{ slot.caption|excerpt(90) }}</p><div class="chips">{% for channel in slot.channel_ids %}<span class="badge">{{ channel }}</span>{% endfor %}<span class="muted">{{ slot.media_count }} media</span></div><p class="hash" title="{{ slot.hash or 'unavailable' }}">{{ slot.hash|short if slot.hash else 'Hash unavailable' }}</p>{% if slot.hash_error %}<p class="alert alert-bad" role="alert">{{ slot.hash_error }}</p>{% endif %}{{ link('/cf/approvals/' ~ slot.id|urlencode, 'Review and approve', 'check-circle', quiet=true) }}</article>{% endfor %}</div>{% else %}{{ empty('check-circle', 'No posts waiting. Posts that require your approval appear here.') }}{% endif %}
+</section>
+<section class="stack"><h2>Decisions</h2>
+{% if decisions %}<div class="table-wrap"><table class="data"><caption class="visually-hidden">Previous approval decisions and content changes</caption><thead><tr>{% for label in ['Time','Slot','Actor','Via','Version','Hash and previous hash','Current'] %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead><tbody>
+{% for record in decisions %}<tr><td data-label="Time">{{ record.ts|local }}</td><td data-label="Slot"><a href="/cf/approvals/{{ record.slot_id|urlencode }}" hx-get="/cf/approvals/{{ record.slot_id|urlencode }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{{ record.at|local }}</a></td><td data-label="Actor" class="wrap">{{ record.actor_name }}</td><td data-label="Via"><div class="chips">{{ badge(record.via) }}{% if record.via == 'import' %}{{ badge('import', 'history only') }}{% endif %}</div></td><td data-label="Version" class="num">{{ record.slot_version }}</td><td data-label="Hash and previous hash"><p><span class="muted">Previous </span><span class="hash" title="{{ record.previous_hash or 'none' }}">{{ record.previous_hash|short or 'none' }}</span></p><p><span class="muted">Hash </span><span class="hash" title="{{ record.content_hash }}">{{ record.content_hash|short }}</span></p>{% if record.hash_changed %}{{ badge('stale', 'content changed') }}{% endif %}</td><td data-label="Current">{{ badge('ok' if record.current else 'info', 'Yes' if record.current else 'No') }}</td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty('notebook', 'Approval decisions will appear here after a post is reviewed.') }}{% endif %}
+</section>
+{% endblock %}

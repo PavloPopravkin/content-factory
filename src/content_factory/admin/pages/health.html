@@ -1,0 +1,6 @@
+{% extends layout %}
+{% from '_ui.html' import badge, empty with context %}
+{% block content %}
+<header class="page-head"><div><h1>Health</h1><p>Current factory checks for this tenant.</p></div></header>
+{% if checks %}<div class="table-wrap"><table class="data"><caption class="visually-hidden">Factory health checks</caption><thead><tr><th scope="col">Check</th><th scope="col">Status</th><th scope="col">Detail</th></tr></thead><tbody>{% for check in checks %}<tr><td data-label="Check">{{ check.name }}</td><td data-label="Status">{{ badge(check.status) }}</td><td data-label="Detail" class="wrap">{{ check.detail }}</td></tr>{% endfor %}</tbody></table></div>{% else %}{{ empty('heartbeat', 'No checks are available. Factory health results appear here.') }}{% endif %}
+{% endblock %}

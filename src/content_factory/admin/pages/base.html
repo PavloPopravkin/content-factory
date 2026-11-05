@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="{{ screen|title }} for the content factory{% if tenant %} of {{ tenant.name }}{% endif %}.">
+  <meta name="cf-csrf" content="{{ session.csrf if session else '' }}">
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}'>
+  <title>{{ screen|title }} | Content factory{% if tenant %} | {{ tenant.name }}{% endif %}</title>
+  <link rel="stylesheet" href="/cf/static/admin.css">
+  <script src="/cf/static/htmx.min.js" defer></script>
+  <script src="/cf/static/admin.js" defer></script>
+</head>
+<body>
+{% from '_icons.html' import icon %}
+<div class="shell">
+  <aside class="rail">
+    <a class="brand" href="/cf/plan" aria-label="Content factory, home">{{ icon('queue') }}<span>Content factory</span></a>
+    {% if tenant %}<div class="rail-tenant"><strong data-tenant="{{ tenant.slug }}">{{ tenant.name }}</strong><span>{{ tenant.kind }}, {{ tenant.timezone }}</span></div>{% endif %}
+    <nav class="nav" aria-label="Main"><ul>{% for item in nav %}<li><a href="{{ item.href }}"{% if item.active %} aria-current="page"{% endif %}>{{ icon(item.icon) }}<span>{{ item.label }}</span></a></li>{% endfor %}</ul></nav>
+    {% if session %}<div class="rail-foot">{% if session.member %}<span>{{ session.member.display_name }}</span><span>{{ session.role|role_label }}</span>{% endif %}{% if session.platform_admin %}<span class="badge st-info">Platform admin</span>{% endif %}</div>{% endif %}
+  </aside>
+  <div class="workspace"><main id="main" tabindex="-1">
+    {% include '_banner.html' %}
+    {% block content %}{% endblock %}
+  </main>
+  <div id="net-error" class="alert alert-bad" role="alert" hidden></div></div>
+</div>
+</body>
+</html>

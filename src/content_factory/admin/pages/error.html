@@ -1,0 +1,5 @@
+{% extends layout %}
+{% from '_icons.html' import icon %}
+{% block content %}
+<section class="error-page">{{ icon('lock-key' if status in [401,403] else 'warning') }}<h1>{{ status }} {{ {401:'Authentication required',403:'Access denied',404:'Page not found'}.get(status,'Request failed') }}</h1><p>{{ message }}</p></section>
+{% endblock %}

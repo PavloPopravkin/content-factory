@@ -1,0 +1,19 @@
+{% extends layout %}
+{% from '_icons.html' import icon %}
+{% from '_ui.html' import badge, empty, pager with context %}
+{% block content %}
+<header class="page-head"><div><h1>Journal</h1><p>Delivery attempts, guard decisions and factory events.</p></div></header>
+<nav class="tabs" aria-label="Journal tabs">{% for value,glyph in [('deliveries','broadcast'),('unknown','warning'),('guard','shield-check'),('events','notebook')] %}<a href="/cf/journal?tab={{ value }}" hx-get="/cf/journal?tab={{ value }}" hx-target="#main" hx-push-url="true" hx-indicator="#main"{% if tab == value %} aria-current="page"{% endif %}>{{ icon(glyph) }}{{ value|title }}</a>{% endfor %}</nav>
+{% if tab == 'deliveries' %}<form class="filters" action="/cf/journal" method="get" hx-get="/cf/journal" hx-target="#main" hx-push-url="true" hx-indicator="#main"><input type="hidden" name="tab" value="deliveries"><div class="field"><label for="journal-state">State</label><select id="journal-state" name="state"><option value="">All</option>{% for value in ['submitting','accepted','published','failed','unknown','deferred'] %}<option value="{{ value }}"{% if state == value %} selected{% endif %}>{{ value|capitalize }}</option>{% endfor %}</select></div><button class="btn" type="submit">{{ icon('funnel') }}Apply</button></form>{% endif %}
+{% if tab == 'unknown' %}<div class="page-actions"><p class="muted">Read-only. This re-reads the journal and does not call Postiz.</p><form action="/cf/journal" method="get" hx-get="/cf/journal" hx-target="#main" hx-push-url="true" hx-indicator="#main"><input type="hidden" name="tab" value="unknown"><input type="hidden" name="page" value="{{ page }}"><button class="btn" id="reconcile" type="submit">{{ icon('arrows-clockwise') }}Re-read journal</button></form></div>{% endif %}
+<div id="journal-body">
+{% if rows %}<div class="table-wrap"><table class="data"><caption class="visually-hidden">{{ tab|title }} journal entries</caption><thead><tr><th scope="col">Time</th><th scope="col">Slot</th><th scope="col">Details</th></tr></thead><tbody>
+{% for row in rows %}<tr><td data-label="Time">{% if tab == 'guard' %}{{ row.ts|local }}{% elif tab == 'events' %}{{ row.at|local }}{% else %}{{ row.created_at|local }}{% endif %}</td><td data-label="Slot">{% if row.slot_id %}<a class="mono" href="/cf/plan/{{ row.slot_id|urlencode }}" hx-get="/cf/plan/{{ row.slot_id|urlencode }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{{ row.slot_id|short }}</a>{% else %}None{% endif %}</td><td data-label="Details" class="wrap">
+{% if tab == 'guard' %}<div class="chips"><span>{{ row.path }}</span><span>{{ row.step }}</span>{{ badge(row.verdict) }}<span class="mono">{{ row.postiz_post_id or 'none' }}</span></div><p>{{ row.reasons|join(', ') }}</p>
+{% elif tab == 'events' %}<p>{{ row.event }}</p><p class="mono">{{ row.details }}</p>
+{% elif row.row_type == 'attempt' %}<p>Attempt <span class="mono">{{ row.attempt_id }}</span></p><div class="chips"><span>{{ row.channel_id }}</span><span>{{ row.step }}</span>{{ badge(row.state) }}<span class="mono">{{ row.postiz_post_id or 'none' }}</span></div>
+{% else %}<p>Scheduled {{ row.at|local }}</p><div class="chips"><span>{{ row.channel_id }}</span>{{ badge(row.state) }}<span>Attempts {{ row.attempts }}</span></div>{% if row.error %}<p class="alert alert-bad" role="alert">{{ row.error|excerpt(160) }}</p>{% endif %}{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty('notebook', 'No entries match this view. Factory activity is recorded here.') }}{% endif %}
+</div>
+{{ pager('/cf/journal?tab=' ~ tab ~ '&state=' ~ state, page, has_next) }}
+{% endblock %}
