@@ -1,0 +1,88 @@
+# WWG WOW Cleaning: the closed set of statements about the company (plan 7.3, task T1.4).
+#
+# Source of every value: wwgwow/.planning/facebook-pilot/approved-business-facts.json (approved by Yevhen
+# Vechkanov, 2026-09-11). A claim here is a wording plus a path into that file. Numbers, prices and contact
+# data are never typed in this file: a literal digit in a text is a load error. The facts version is the digest
+# of the facts file, so editing the file voids every approval given before the edit.
+#
+# Adding a claim means adding a fact to the approved file first. A claim that is not here cannot be published.
+schema_version: 1
+tenant: wwg
+facts_schema_version: 1
+
+claims:
+  rating:
+    texts: ["{rating} rating"]
+    slots: {rating: approvedClaims.rating}
+
+  # Open question (plan 5.1, Q to Yevhen): the file says "100+", the site says 200, Google shows 45.
+  # No review count goes into a text until Yevhen picks one. Lift the hold only after that answer.
+  reviews:
+    texts: ["{reviews}"]
+    slots: {reviews: approvedClaims.reviews}
+    hold: "review count is undecided (file: 100+, site: 200, GBP: 45), wait for Yevhen's number"
+
+  service_area_count:
+    texts: ["{count} service areas"]
+    slots: {count: approvedClaims.serviceAreaCount}
+
+  fully_insured:
+    texts: ["fully insured"]
+    requires: {path: approvedClaims.fullyInsured, equals: true}
+
+  background_checked:
+    texts: ["background-checked"]
+    requires: {path: approvedClaims.backgroundChecked, equals: true}
+
+  id_verified:
+    texts: ["ID-verified"]
+    requires: {path: approvedClaims.idVerified, equals: true}
+
+  pay_after_clean:
+    texts: ["you pay after the clean", "pay after the clean"]
+    requires: {path: approvedClaims.payAfterClean, equals: true}
+
+  free_reclean:
+    texts: ["free re-clean within {hours} hours", "we re-clean for free within {hours} hours"]
+    slots: {hours: approvedClaims.freeRecleanWindowHours}
+
+  # A price is bound to its service: "from $175" is only ever the standard clean.
+  price_standard:
+    texts: ["standard cleaning from ${price}"]
+    slots: {price: approvedStartingPricesUsd.standard}
+
+  price_deep:
+    texts: ["deep cleaning from ${price}"]
+    slots: {price: approvedStartingPricesUsd.deep}
+
+  price_move_in_out:
+    texts: ["move-in/move-out cleaning from ${price}"]
+    slots: {price: approvedStartingPricesUsd.moveInMoveOut}
+
+  price_recurring:
+    texts: ["recurring cleaning from ${price}"]
+    slots: {price: approvedStartingPricesUsd.recurring}
+
+  phone:
+    texts: ["{phone}"]
+    slots: {phone: contact.phone}
+
+  website:
+    kind: url
+    texts: ["{url}"]
+    slots: {url: contact.website}
+
+  estimate_url:
+    kind: url
+    texts: ["{url}"]
+    slots: {url: contact.estimateUrl}
+
+  # publicLocation is "Highland Park, IL | Chicago's North Shore": the whole value or one side of the bar.
+  public_location:
+    texts: ["based in {place}", "{place}"]
+    slots:
+      place: {path: contact.publicLocation, split: " | "}
+
+# Prohibitions on top of prohibitedPublicClaims in the facts file.
+blocked_phrases:
+  - "99.99% bacteria"   # wwgwow/DEBT.md: 1256948.mp4 was stopped for this unconfirmed claim
