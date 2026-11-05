@@ -1,7 +1,8 @@
 """Sign-in for the admin pages that Postiz embeds in an iframe (PLAN-PLATFORM 6.1 п.3, changelog H12).
 
-The Postiz fork mints a 60 second HS256 token for the logged-in user and organisation. This module trades it once
-for a server-side session bound to the tenant that owns that organisation. Postiz proves only WHO the user is and
+The Postiz fork mints a 60 second HS256 token for the logged-in user and organisation and posts it to `POST /cf/sso`
+(form fields `token` and `next`, never the URL: contract in postiz-cf FACTORY-P2-SSO.md section 3). This module
+trades it once for a server-side session bound to the tenant that owns that organisation. Postiz proves only WHO the user is and
 WHICH organisation they are in; what they may do comes from our own Member row, re-read on every request, so
 removing a link, changing a role or moving an organisation takes effect on the next click.
 
@@ -13,15 +14,18 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import logging
+import math
 import os
 import re
 import secrets
 import sqlite3
 from pathlib import Path
 from typing import Mapping
+from urllib.parse import parse_qs
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from ..models import Member, Role
@@ -39,8 +43,12 @@ LEEWAY = 5  # seconds of clock skew tolerated between the Postiz host and this o
 MAX_TOKEN_CHARS = 4096
 MIN_SECRET_BYTES = 32
 IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}")
-NEXT_PATH = re.compile(r"/cf/[A-Za-z0-9_/-]*")
-DEFAULT_NEXT = "/cf/plan"
+# `next` as the fork sends it: a path inside the mount ("/", "/plan", "/approvals/<id>"), one leading slash, no
+# "//", no scheme, no dot segments. Anything else falls back to "/" (the contract), never to an error page.
+NEXT_PATH = re.compile(r"/(?:[A-Za-z0-9][A-Za-z0-9._~-]*(?:/[A-Za-z0-9][A-Za-z0-9._~-]*)*)?")
+HOME = "/plan"
+MAX_FORM_BYTES = MAX_TOKEN_CHARS + 1024
+MAX_COOKIE_CHARS = 256
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 REQUIRED_CLAIMS = ("exp", "iat", "sub", "org", "jti", "aud", "iss")
 
@@ -130,8 +138,8 @@ def _text(claim: str, value: object) -> str:
 
 
 def _seconds(claim: str, value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise AuthError(401, f"claim {claim} is not a number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise AuthError(401, f"claim {claim} is not a number")  # NaN and infinity would slip through every comparison
     return float(value)
 
 
@@ -195,9 +203,13 @@ def link_postiz_user(store: Store, tenant: str, member_id: str, postiz_user_id: 
 
 
 def unlink_postiz_user(store: Store, tenant: str, postiz_user_id: str) -> None:
+    """Remove the link and end this person's open sessions in the same transaction, so that linking the Postiz
+    user to someone else a moment later cannot hand the old cookie to the new owner."""
     with store.db:
         removed = store.db.execute("DELETE FROM member_postiz_user WHERE tenant_slug=? AND postiz_user_id=?",
                                    (tenant, postiz_user_id)).rowcount
+        store.db.execute("UPDATE admin_session SET revoked_at=? WHERE tenant_slug=? AND postiz_user_id=? "
+                         "AND revoked_at IS NULL", (utc_text(utc_now()), tenant, postiz_user_id))
         if removed:
             store._event(tenant, "postiz_user_unlinked", details={"postiz_user_id": postiz_user_id})
 
@@ -220,8 +232,10 @@ def _revoke(store: Store, digest: str, now: datetime) -> None:
                          (utc_text(now), digest))
 
 
-def sign_in(store: Store, settings: AuthSettings, token: str, now: datetime) -> tuple[str, Session]:
-    """Exchange a Postiz token for a session cookie value and the session it opens."""
+def sign_in(store: Store, settings: AuthSettings, token: str, now: datetime,
+            previous_cookie: str | None = None) -> tuple[str, Session]:
+    """Exchange a Postiz token for a session cookie value and the session it opens. The session the browser
+    held before (`previous_cookie`) ends in the same transaction: a new confirmed identity replaces the old one."""
     claims = verify_token(settings, token, now)
     _burn(store, claims, now)
     tenant = tenant_for_org(store, claims.org)
@@ -238,8 +252,13 @@ def sign_in(store: Store, settings: AuthSettings, token: str, now: datetime) -> 
     with store.db:
         store.db.execute("BEGIN IMMEDIATE")
         store.db.execute("DELETE FROM admin_session WHERE expires_at < ?", (utc_text(now - timedelta(days=1)),))
-        store.db.execute("INSERT INTO admin_session VALUES(?,?,?,?,?,?,?,NULL)",
-                         (session_hash(cookie), tenant, claims.org, claims.user, csrf, utc_text(now), utc_text(expires)))
+        store.db.execute("""INSERT INTO admin_session(session_hash,tenant_slug,postiz_org_id,postiz_user_id,member_id,
+                csrf,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)""",
+                         (session_hash(cookie), tenant, claims.org, claims.user, member.id if member else None, csrf,
+                          utc_text(now), utc_text(expires)))
+        if previous_cookie and len(previous_cookie) <= MAX_COOKIE_CHARS:
+            store.db.execute("UPDATE admin_session SET revoked_at=? WHERE session_hash=? AND revoked_at IS NULL",
+                             (utc_text(now), session_hash(previous_cookie)))
         if tenant:
             store._event(tenant, "admin_login",
                          details={"postiz_user_id": claims.user, "member_id": member.id if member else None,
@@ -249,7 +268,7 @@ def sign_in(store: Store, settings: AuthSettings, token: str, now: datetime) -> 
 
 def load_session(store: Store, settings: AuthSettings, cookie: str | None, now: datetime) -> Session:
     """Rebuild the caller's rights from current data. A session whose basis is gone is revoked, not just refused."""
-    if not cookie or len(cookie) > 256:
+    if not cookie or len(cookie) > MAX_COOKIE_CHARS:
         raise AuthError(401, "no session")
     digest = session_hash(cookie)
     row = store.db.execute("SELECT * FROM admin_session WHERE session_hash=?", (digest,)).fetchone()
@@ -258,7 +277,8 @@ def load_session(store: Store, settings: AuthSettings, cookie: str | None, now: 
     tenant = tenant_for_org(store, row["postiz_org_id"])
     member = member_for(store, tenant, row["postiz_user_id"]) if tenant else None
     platform_admin = row["postiz_user_id"] in settings.platform_admins
-    if tenant != row["tenant_slug"] or (member is None and not platform_admin):
+    if (tenant != row["tenant_slug"] or (member.id if member else None) != row["member_id"]
+            or (member is None and not platform_admin)):
         _revoke(store, digest, now)
         raise AuthError(401, "organisation or membership changed since sign-in")
     return Session(tenant, row["postiz_org_id"], row["postiz_user_id"], member, platform_admin, row["csrf"],
@@ -311,25 +331,86 @@ def require_platform_admin(session: Session = Depends(require_session)) -> Sessi
 router = APIRouter(prefix=COOKIE_PATH)
 
 
-@router.get("/auth")
-def auth(request: Request, token: str = "", next: str = DEFAULT_NEXT) -> Response:
-    """Entry point of the iframe: `/cf/auth?token=<jwt>&next=/cf/plan`. One use per token."""
-    if not NEXT_PATH.fullmatch(next):
-        raise HTTPException(400, "next must be a path under /cf/")
-    ctx = _context(request)
+def _cookie_attrs(ctx: AdminContext) -> dict:
+    return {"path": COOKIE_PATH, "secure": ctx.settings.cookie_secure, "httponly": True, "samesite": "lax"}
+
+
+async def _form(request: Request) -> dict[str, list[str]]:
+    """The urlencoded body the Postiz page posts. Bounded while it arrives: nothing is authenticated yet."""
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
+        raise AuthError(415, "form body expected")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_FORM_BYTES:
+            raise AuthError(413, "body too large")
+    try:
+        return parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=8)
+    except ValueError as exc:  # not ASCII, or too many fields
+        raise AuthError(400, "malformed form body") from exc
+
+
+def _single(form: dict[str, list[str]], name: str) -> str | None:
+    values = form.get(name, [])
+    return values[0] if len(values) == 1 else None  # a repeated field is ambiguous, so it counts as absent
+
+
+def _exchange(ctx: AdminContext, token: str, previous_cookie: str | None) -> tuple[str, Session]:
+    with Store(ctx.db_path) as store:
+        return sign_in(store, ctx.settings, token, ctx.clock(), previous_cookie)
+
+
+def _end_previous(ctx: AdminContext, cookie: str | None) -> None:
+    """Best effort: a failed sign-in must not leave the browser with whoever was signed in before."""
+    if not cookie or len(cookie) > MAX_COOKIE_CHARS:
+        return
     try:
         with Store(ctx.db_path) as store:
-            cookie, session = sign_in(store, ctx.settings, token, ctx.clock())
+            _revoke(store, session_hash(cookie), ctx.clock())
+    except Exception:
+        LOG.exception("could not revoke the previous admin session")
+
+
+async def _refusal(ctx: AdminContext, status: int, previous_cookie: str | None) -> JSONResponse:
+    """Answer a failed sign-in and drop the previous session with it. Postiz logout and a change of Postiz user do
+    not reach this process, so the only moment to notice that the browser's identity changed is the failed
+    exchange: keeping the old cookie would show the previous person's tenant to the new one."""
+    await run_in_threadpool(_end_previous, ctx, previous_cookie)
+    detail = {401: "authentication required", 403: "access denied"}.get(status, "bad request")
+    response = JSONResponse({"detail": detail}, status_code=status)
+    response.delete_cookie(COOKIE, **_cookie_attrs(ctx))
+    return response
+
+
+@router.post("/sso")
+async def sso(request: Request) -> Response:
+    """Entry point of the iframe: the Postiz page posts `token` and `next` here. One use per token."""
+    ctx = _context(request)
+    previous = request.cookies.get(COOKIE)
+    try:
+        form = await _form(request)
+        token = _single(form, "token")
+        if token is None:
+            raise AuthError(401, "token missing or repeated")
+        cookie, _ = await run_in_threadpool(_exchange, ctx, token, previous)
     except AuthError as exc:
         LOG.info("admin sign-in refused: %s", exc.reason)
-        raise HTTPException(exc.status, "authentication required" if exc.status == 401 else "access denied") from exc
-    except Exception as exc:
+        return await _refusal(ctx, exc.status, previous)
+    except Exception:
         LOG.exception("admin sign-in failed")
-        raise HTTPException(503, "authorization unavailable") from exc
-    response = RedirectResponse(next, status_code=303)
-    response.set_cookie(COOKIE, cookie, max_age=int(ctx.settings.session_ttl.total_seconds()), path=COOKIE_PATH,
-                        secure=ctx.settings.cookie_secure, httponly=True, samesite="lax")
+        return await _refusal(ctx, 503, previous)
+    wanted = _single(form, "next")
+    target = wanted if wanted is not None and NEXT_PATH.fullmatch(wanted) else "/"
+    response = RedirectResponse(COOKIE_PATH + target, status_code=303)
+    response.set_cookie(COOKIE, cookie, max_age=int(ctx.settings.session_ttl.total_seconds()), **_cookie_attrs(ctx))
     return response
+
+
+@router.get("")
+@router.get("/")
+def home() -> RedirectResponse:
+    """`next=/` from the Postiz menu item lands here; the session check happens on the page it leads to."""
+    return RedirectResponse(COOKIE_PATH + HOME, status_code=303)
 
 
 @router.get("/session")

@@ -55,10 +55,12 @@ def screen_router() -> APIRouter:
     return router
 
 
-def create_app(db_path: str | Path, settings: AuthSettings, *, policy_router: APIRouter | None = None,
+def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastAPI | None = None,
                clock: Callable[[], datetime] = utc_now) -> FastAPI:
-    """Build the app. `policy_router` is T1.5's router (it defines `/policy/admit`); without it nothing answers
-    on `/policy/*`, which the Postiz guard reads as deny (7.5 item 6)."""
+    """Build the app. `policy_app` is T1.5's own application (`content_factory.api.policy.create_app`; it serves
+    `POST /policy/admit` with its own request signature). It is mounted whole, after every admin route, so its
+    configuration, errors and responses stay its own. Without it nothing answers on `/policy/*`, which the Postiz
+    guard reads as deny (7.5 item 6)."""
     path = Path(db_path)
     # Fail at start, not on the first click: the admin tables come from migration 010.
     if not path.is_file():
@@ -84,14 +86,14 @@ def create_app(db_path: str | Path, settings: AuthSettings, *, policy_router: AP
 
     app.include_router(auth_router)
     app.include_router(screen_router())
-    if policy_router is not None:
-        app.include_router(policy_router)
+    if policy_app is not None:
+        app.mount("/", policy_app)
     return app
 
 
 def app_from_env() -> FastAPI:
     """Entrypoint for `uvicorn content_factory.admin.app:app_from_env --factory`."""
-    policy_router = None
+    policy_app = None
     try:
         policy = importlib.import_module("content_factory.api.policy")
     except ModuleNotFoundError as exc:
@@ -99,6 +101,7 @@ def app_from_env() -> FastAPI:
             raise
         LOG.warning("content_factory.api.policy is not installed: /policy/* will not answer")
     else:
-        policy_router = policy.router
+        # Its own entrypoint reads its own settings (secret, tenants) and refuses a bad configuration at start.
+        policy_app = policy.app_from_env()
     return create_app(os.environ.get("CF_DB", ".cf/content_factory.sqlite3"), AuthSettings.from_env(),
-                      policy_router=policy_router)
+                      policy_app=policy_app)

@@ -26,12 +26,16 @@ CREATE TABLE admin_token_use (
 -- Server-side sessions. Only the SHA-256 of the cookie value is stored, so a copy of the database cannot be
 -- replayed as a login. tenant_slug is NULL for the platform admin whose Postiz organisation is not a tenant
 -- (the only nullable tenant column besides ingress_update); every other session is bound to one tenant, and the
--- binding is re-checked against tenant.postiz_org_id on each request.
+-- binding is re-checked against tenant.postiz_org_id on each request. member_id is the Member the session was
+-- opened for (NULL for a platform admin who is not a member): if the link is later moved to another Member the
+-- session ends instead of inheriting that person's role. Deliberately not a foreign key, so that removing a
+-- Member is never blocked by a leftover session row.
 CREATE TABLE admin_session (
     session_hash TEXT PRIMARY KEY NOT NULL CHECK(length(session_hash) = 64),
     tenant_slug TEXT REFERENCES tenant(tenant_slug),
     postiz_org_id TEXT NOT NULL CHECK(length(postiz_org_id) BETWEEN 1 AND 128),
     postiz_user_id TEXT NOT NULL CHECK(length(postiz_user_id) BETWEEN 1 AND 128),
+    member_id TEXT,
     csrf TEXT NOT NULL CHECK(length(csrf) >= 16),
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,

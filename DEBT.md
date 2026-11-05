@@ -27,7 +27,9 @@ Fixed in round 2: findings 1-4, 10, 12, 13, 14. Still open, P2:
   у тенанта два источника места шабата.
 - `approval_mode` выводится из блока `approval`, класс для `required_for` пока только `Kind` (post, reel, story).
   Классы `donation` и `offer` требуют расширить `Slot.kind` (пересборка CHECK в `slot`), отдельным шагом.
-- `member` без `postiz_user_id`: сопоставление пользователя Postiz из JWT добавит T5.1 через ALTER.
+- Сопоставление пользователя Postiz с `Member` сделано в T5.1 отдельной таблицей `member_postiz_user` (миграция 010), а не
+  колонкой через ALTER. Открыто: CLI-команды для `link_postiz_user` нет (вызывает оператор), а выход из Postiz не закрывает
+  сессию фабрики (форк T4.5 должен стереть `cf_session` с `path=/cf`); подробности в `docs/admin-auth.md`, раздел "Границы".
 - `active_publisher`: значение в YAML только seed, расхождение YAML и базы молча игнорируется и не видно в `cf status`.
   Передача канала от legacy к фабрике слоты не дренирует: публикации legacy не попадают в `history()`, лимиты их не
   видят, а слоты, накопленные за теневой режим, могут уйти сразу после cutover. Закрывает T8.1 (generation/lease, drain).

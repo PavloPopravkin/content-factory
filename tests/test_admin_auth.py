@@ -7,9 +7,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sys
 import time
+import types
 
-from fastapi import APIRouter
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 import jwt
 import pytest
@@ -88,8 +90,15 @@ def mint(user="u-admin-a", org=ORG_A, *, secret=SECRET, ttl=MAX_TOKEN_AGE, issue
     return jwt.encode(claims, secret, algorithm=alg)
 
 
-def sign_in(http, token, **params):
-    return http.get("/cf/auth", params={"token": token, **params}, follow_redirects=False)
+def opens_session(response) -> bool:
+    """True when the response hands out a session cookie (a refusal may instead clear one, which is not a session)."""
+    header = response.headers.get("set-cookie", "").lower()
+    return f"{COOKIE}=" in header and "max-age=0" not in header
+
+
+def sign_in(http, token, **fields):
+    """The way the Postiz page does it (FACTORY-P2-SSO.md section 3): a urlencoded form POST, never the URL."""
+    return http.post("/cf/sso", data={"token": token, **fields}, follow_redirects=False)
 
 
 def login(http, user="u-admin-a", org=ORG_A, **kw):
@@ -113,7 +122,7 @@ def sessions(db_path):
 
 def test_token_opens_a_session_bound_to_the_organisations_tenant(http, db_path):
     response = login(http)
-    assert response.headers["location"] == "/cf/plan"
+    assert response.headers["location"] == "/cf/"
     me = http.get("/cf/session").json()
     assert (me["tenant"], me["role"], me["platform_admin"], me["display_name"]) == ("demo", "admin", False, "admin demo")
     assert http.get("/cf/plan").json() == {"screen": "plan", "tenant": "demo", "role": "admin"}
@@ -142,11 +151,46 @@ def test_pages_are_not_cacheable_and_only_our_origin_may_frame_them(http):
         assert response.headers["referrer-policy"] == "no-referrer"
 
 
-def test_next_must_stay_under_cf(http):
-    for bad in ("https://evil.test/cf/plan", "//evil.test", "/cf/../x", "/other", "/cf/x?y=1", "\\\\evil.test"):
+def test_next_is_a_path_inside_the_mount_and_anything_else_means_home(http):
+    # The sender's own values: the menu item sends "/", a deep link "/plan" or "/approvals/<id>".
+    for sent, expected in (("/", "/cf/"), ("/plan", "/cf/plan"), ("/approvals/9f2c-41", "/cf/approvals/9f2c-41")):
+        assert sign_in(http, mint(), next=sent).headers["location"] == expected, sent
+    assert sign_in(http, mint()).headers["location"] == "/cf/"  # no next at all
+    for bad in ("https://evil.test/plan", "//evil.test", "/../x", "/a/../b", "/./x", "/x?y=1", "/.hidden", "\\\\evil.test",
+                "plan", "/%2e%2e/x", "/x y", "/x\n/cf/y"):
         response = sign_in(http, mint(), next=bad)
-        assert response.status_code == 400 and "set-cookie" not in response.headers, bad
-    assert sign_in(http, mint(), next="/cf/approvals").headers["location"] == "/cf/approvals"
+        assert response.status_code == 303, bad
+        assert response.headers["location"] == "/cf/", bad  # never an off-site or off-mount redirect
+
+
+def test_the_menu_entry_lands_on_the_plan(http):
+    assert sign_in(http, mint(), next="/").headers["location"] == "/cf/"
+    assert http.get("/cf/", follow_redirects=False).headers["location"] == "/cf/plan"
+    assert http.get("/cf", follow_redirects=False).headers["location"] == "/cf/plan"
+    assert http.get("/cf/").json() == {"screen": "plan", "tenant": "demo", "role": "admin"}  # followed to the page
+
+
+def test_the_token_is_never_taken_from_the_url(http, db_path):
+    token = mint()
+    # The retired GET entry is gone, and a token in the query string of the POST is ignored.
+    assert http.get("/cf/auth", params={"token": token}, follow_redirects=False).status_code == 404
+    assert http.get("/cf/sso", params={"token": token}, follow_redirects=False).status_code == 405
+    query_only = http.post("/cf/sso", params={"token": token}, data={"next": "/plan"}, follow_redirects=False)
+    assert query_only.status_code == 401 and not sessions(db_path)
+    assert sign_in(http, token).status_code == 303  # the token itself was not spent by the attempts above
+
+
+def test_the_form_must_be_one_small_urlencoded_body(http, db_path):
+    token = mint()
+    assert http.post("/cf/sso", json={"token": token}, follow_redirects=False).status_code == 415
+    assert http.post("/cf/sso", content=f"token={token}", headers={"content-type": "text/plain"},
+                     follow_redirects=False).status_code == 415
+    assert http.post("/cf/sso", data={"token": "x" * 200_000}, follow_redirects=False).status_code == 413
+    assert http.post("/cf/sso", content="token=\xe9", headers={"content-type": "application/x-www-form-urlencoded"},
+                     follow_redirects=False).status_code == 400
+    assert http.post("/cf/sso", data={"token": [token, token]}, follow_redirects=False).status_code == 401  # ambiguous
+    assert not sessions(db_path)
+    assert sign_in(http, token).status_code == 303
 
 
 # --- the token ---------------------------------------------------------------------------------------------
@@ -155,7 +199,7 @@ def test_token_works_once(http):
     token = mint(jti="once")
     assert sign_in(http, token).status_code == 303
     again = sign_in(http, token)
-    assert again.status_code == 401 and "set-cookie" not in again.headers
+    assert again.status_code == 401 and not opens_session(again)
 
 
 def test_a_refused_token_is_still_spent(http):
@@ -362,6 +406,80 @@ def test_unlinking_the_postiz_user_ends_the_session(http, db_path):
     assert events(db_path, "demo", "postiz_user_unlinked")
 
 
+def test_unlink_and_relink_to_someone_else_before_the_next_click_does_not_hand_over_the_cookie(http, db_path):
+    login(http, "u-admin-a")
+    with Store(db_path) as store:
+        unlink_postiz_user(store, "demo", "u-admin-a")
+        # An operator moves the same Postiz user to another Member (here the approver) straight away.
+        store.db.execute("DELETE FROM member_postiz_user WHERE tenant_slug='demo' AND postiz_user_id='u-approver-a'")
+        approver = store.db.execute("SELECT id FROM member WHERE tenant_slug='demo' AND role='approver'").fetchone()[0]
+        link_postiz_user(store, "demo", approver, "u-admin-a")
+    assert http.get("/cf/session").status_code == 401
+    assert all(row["revoked_at"] is not None for row in sessions(db_path))
+
+
+def test_a_session_is_bound_to_the_member_it_was_opened_for(http, db_path):
+    """Even without `unlink_postiz_user` (a direct repoint of the link), another Member never inherits the cookie."""
+    login(http, "u-admin-a")
+    with Store(db_path) as store, store.db:
+        approver = store.db.execute("SELECT id FROM member WHERE tenant_slug='demo' AND role='approver'").fetchone()[0]
+        store.db.execute("DELETE FROM member_postiz_user WHERE tenant_slug='demo' AND postiz_user_id='u-approver-a'")
+        store.db.execute("UPDATE member_postiz_user SET member_id=? WHERE tenant_slug='demo' AND postiz_user_id='u-admin-a'",
+                         (approver,))
+    assert http.get("/cf/session").status_code == 401
+    assert sessions(db_path)[0]["revoked_at"] is not None
+
+
+def test_a_refused_sign_in_ends_the_session_the_browser_held(http, db_path):
+    """Postiz logout and a change of Postiz user never reach us: the failed exchange is the only signal."""
+    login(http, "u-admin-a")
+    assert http.get("/cf/plan").status_code == 200
+    old_cookie = http.cookies[COOKIE]
+    response = sign_in(http, mint("u-stranger"))  # B signs in to Postiz in the same browser and is not a member
+    assert response.status_code == 403
+    assert f"{COOKIE}=" in response.headers["set-cookie"] and "max-age=0" in response.headers["set-cookie"].lower()
+    assert http.get("/cf/session").status_code == 401 and http.get("/cf/plan").status_code == 401
+    http.cookies.set(COOKIE, old_cookie, path="/cf")  # even a copy of the old cookie is dead
+    assert http.get("/cf/session").status_code == 401
+    assert all(row["revoked_at"] is not None for row in sessions(db_path))
+
+
+@pytest.mark.parametrize("failure", ["expired", "replayed", "garbage", "no-token", "unknown-org"])
+def test_every_kind_of_failed_sign_in_ends_the_previous_session(http, clock, failure):
+    login(http, "u-admin-a")
+    token = {"expired": lambda: mint(issued=NOW - timedelta(hours=1)), "replayed": lambda: mint(jti="used-before"),
+             "garbage": lambda: "garbage", "no-token": lambda: "", "unknown-org": lambda: mint(org="org-unknown")}[failure]()
+    if failure == "replayed":
+        assert sign_in(http, token).status_code == 303
+        http.cookies.clear()
+        login(http, "u-admin-a")
+    assert sign_in(http, token).status_code in (401, 403)
+    assert http.get("/cf/session").status_code == 401
+
+
+def test_a_successful_sign_in_replaces_the_session_the_browser_held(http, app, db_path):
+    login(http, "u-admin-a")
+    first = http.cookies[COOKIE]
+    login(http, "u-approver-a")  # same browser, another confirmed person
+    second = http.cookies[COOKIE]
+    assert first != second and http.get("/cf/session").json()["role"] == "approver"
+    stale = TestClient(app, raise_server_exceptions=False)
+    stale.cookies.set(COOKIE, first, path="/cf")
+    assert stale.get("/cf/session").status_code == 401  # the first person's cookie no longer opens anything
+    assert sorted(row["revoked_at"] is None for row in sessions(db_path)) == [False, True]
+
+
+def test_a_failed_sign_in_without_any_session_is_just_a_refusal(http, db_path):
+    response = sign_in(http, mint("u-stranger"))
+    assert response.status_code == 403 and not sessions(db_path)
+
+
+@pytest.mark.parametrize("claims", [{"iat": float("nan"), "exp": float("nan")}, {"exp": float("inf")},
+                                    {"iat": float("-inf"), "exp": float("inf")}, {"iat": float("nan")}])
+def test_non_finite_times_are_refused(http, claims):
+    assert sign_in(http, mint(**claims)).status_code == 401
+
+
 def test_moving_the_organisation_to_another_tenant_ends_the_session(http, db_path, tenant):
     login(http, "u-admin-a")
     with Store(db_path) as store, store.db:
@@ -449,7 +567,7 @@ def test_a_broken_database_denies_instead_of_opening(db_path, settings, clock, t
         with Store(db_path) as store, store.db:
             store.db.execute("DROP TABLE admin_token_use")
         response = sign_in(http, mint())
-        assert response.status_code == 503 and "set-cookie" not in response.headers
+        assert response.status_code == 503 and not opens_session(response)
         assert http.get("/cf/plan").status_code == 401
 
 
@@ -483,19 +601,53 @@ def test_settings_from_env():
         AuthSettings.from_env({"CF_ADMIN_JWT_SECRET": SECRET, "CF_PLATFORM_ADMINS": "bad id"})
 
 
+def policy_stub() -> FastAPI:
+    """Shaped like T1.5's `content_factory.api.policy.create_app`: a whole application with its own route."""
+    policy = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @policy.post("/policy/admit")
+    async def admit(request: Request):
+        return {"allow": False, "saw": (await request.body()).decode()}
+
+    return policy
+
+
 def test_policy_api_is_mounted_beside_the_admin_pages_and_has_its_own_auth(db_path, settings, clock):
-    policy = APIRouter(prefix="/policy")
-
-    @policy.get("/ping")
-    def ping():
-        return {"ok": True}
-
-    with TestClient(create_app(db_path, settings, policy_router=policy, clock=clock),
+    with TestClient(create_app(db_path, settings, policy_app=policy_stub(), clock=clock),
                     raise_server_exceptions=False) as http:
-        assert http.get("/policy/ping").json() == {"ok": True}  # no admin session needed or consulted
-        assert http.get("/cf/plan").status_code == 401  # and mounting it opened nothing of the admin side
+        # no admin session needed or consulted, and the body reaches the policy app untouched
+        assert http.post("/policy/admit", content=b'{"x":1}').json() == {"allow": False, "saw": '{"x":1}'}
+        assert http.get("/cf/plan").status_code == 401  # mounting it opened nothing of the admin side
+        assert http.get("/cf/nothing-here").status_code == 404
+        assert http.post("/cf/sso", data={"token": "garbage"}, follow_redirects=False).status_code == 401
     with TestClient(create_app(db_path, settings, clock=clock), raise_server_exceptions=False) as http:
-        assert http.get("/policy/ping").status_code == 404  # no router, no answer: the guard reads that as deny
+        assert http.post("/policy/admit").status_code == 404  # no app, no answer: the guard reads that as deny
+
+
+def test_the_real_policy_app_mounts_beside_the_admin_pages(db_path, settings, clock, tenant):
+    """Runs once T1.5 is in the tree. Its app is whole (own signature check), so the admin side adds nothing to it."""
+    policy = pytest.importorskip("content_factory.api.policy")
+    app = policy.create_app(db_path=db_path, tenants=[tenant], secret="k" * 40)
+    with TestClient(create_app(db_path, settings, policy_app=app, clock=clock), raise_server_exceptions=False) as http:
+        refused = http.post("/policy/admit", content=b"{}")
+        assert refused.status_code == 401 and refused.json()["allow"] is False  # unsigned: the policy app's own answer
+        assert http.get("/cf/plan").status_code == 401
+        assert sign_in(http, mint()).status_code == 303
+
+
+def test_entrypoint_mounts_what_the_policy_module_builds(db_path, monkeypatch):
+    """The seam with T1.5: the module exposes `app_from_env()` and no `router`."""
+    api = types.ModuleType("content_factory.api")
+    api.__path__ = []
+    module = types.ModuleType("content_factory.api.policy")
+    module.app_from_env = policy_stub
+    monkeypatch.setitem(sys.modules, "content_factory.api", api)
+    monkeypatch.setitem(sys.modules, "content_factory.api.policy", module)
+    monkeypatch.setenv("CF_DB", str(db_path))
+    monkeypatch.setenv("CF_ADMIN_JWT_SECRET", SECRET)
+    with TestClient(app_from_env(), raise_server_exceptions=False) as http:
+        assert http.post("/policy/admit", content=b"{}").json()["allow"] is False
+        assert http.get("/cf/plan").status_code == 401
 
 
 def test_entrypoint_builds_the_app_from_the_environment(db_path, monkeypatch):
