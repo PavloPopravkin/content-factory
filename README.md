@@ -163,7 +163,7 @@ URLs. Inject an `httpx.Client`, gate and checkpoint callback for tests or embedd
 | `dry` | Log and record a deterministic fake published part | No credentials or network |
 | `telegram` | Text, photo, video, mixed albums, deletion of each message | `tg_channel`; bot token in `secret_ref`; `external_id` is chat ID |
 | `meta` | FB text/photos/carousel, feed video, three-phase Reels and video Stories, photo Stories; IG image/carousel/Reel/Story with bounded status polling; reconcile and delete | `fb_page` or FB-linked `ig`; Page token in `secret_ref`; `CF_META_GRAPH_VERSION` defaults to `v25.0` |
-| `postiz` | File/URL upload, create `type: now` for one integration, read state and release IDs | `CF_POSTIZ_URL=https://your-host`; org key in `secret_ref`; `external_id` is integration ID |
+| `postiz` | File/URL upload, create a DRAFT and promote it with `PUT status` for one integration (date unchanged), read state and release IDs; see `docs/postiz.md` | `CF_POSTIZ_URL=https://your-host`; org key in `secret_ref`; `external_id` is integration ID |
 
 Telegram albums require 2-10 items; one item uses `sendPhoto`/`sendVideo`. Captions over 1024 characters are
 sent first as separate plain-text messages (split at 4096). Every message ID is recorded. Video dimensions and

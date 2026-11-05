@@ -18,9 +18,10 @@ import pytest
 from content_factory.admission import AdmitRequest, decide, link_post, postiz_wire_settings
 from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.models import ActivePublisher, Asset, Result, Slot, State
-from content_factory.publishers.postiz import PostizPublisher
+from content_factory.publishers.postiz import PROVIDERS, PostizPublisher
 from content_factory.shabbat import check as shabbat_check
 from content_factory.storage import Store, Via
+from postiz_fake import FakePostiz
 
 SECRET = "k" * 40
 ORG = "org-1"
@@ -791,13 +792,17 @@ def test_what_the_real_adapter_sends_is_what_admit_expects(store, tenant, tmp_pa
     world = build_world(store, tenant, tmp_path, channel_type=channel_type, kind=kind, settings=settings, delivery=False)
     channel = tenant.channels[0]
     delivery = store.begin_delivery(world.slot, channel.id, at=WED)
-    respx_mock.post(BASE + "/upload").respond(200, json={"id": "u1", "path": "/uploads/p.jpg"})
-    created = respx_mock.post(BASE + "/posts").respond(200, json=[{"postId": POST, "integration": channel.external_id}])
-    PostizPublisher(client, "key", "https://postiz.test").publish(delivery, world.slot, channel, store.media(world.slot))
-    sent = json.loads(created.calls[0].request.content)["posts"][0]
+    fake = FakePostiz(respx_mock, {channel.external_id: PROVIDERS[channel_type]}, WED)
+    PostizPublisher(client, "key", "https://postiz.test", gate=lambda: None, checkpoint=lambda result: None).publish(
+        delivery, world.slot, channel, store.media(world.slot))
+    # Postiz promotes the post exactly as the last state-neutral update left it: that is what its guard will read.
+    sent = fake.requests("POST", "/posts")[-1].body["posts"][0]
     assert sent["settings"] == postiz_wire_settings(channel_type, settings, kind)
+    paths = [i["path"] for i in sent["value"][0]["image"]]
+    # Until the adapter links the post itself (DEBT), the test links what the adapter uploaded.
+    link_post(store, tenant.slug, world.slot.id, channel.id, POST, paths)
     response = world.admit(settings=sent["settings"], text=sent["value"][0]["content"], integration_id=sent["integration"]["id"],
-                           media=[{"path": i["path"], "sha256": PHOTO_SHA} for i in sent["value"][0]["image"]])
+                           media=[{"path": path, "sha256": PHOTO_SHA} for path in paths])
     assert response.status_code == 200, response.text
 
 

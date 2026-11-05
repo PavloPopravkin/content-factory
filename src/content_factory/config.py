@@ -108,7 +108,7 @@ class Approval(Model):
 
 class Channel(Model):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
-    type: Literal["fb_page", "ig", "tg_channel", "yt", "tiktok", "linkedin"]
+    type: Literal["fb_page", "ig", "tg_channel", "yt", "tiktok", "linkedin", "gmb"]
     publisher: Literal["meta", "telegram", "postiz", "dry"]
     external_id: str = Field(min_length=1)
     secret_ref: str = Field(pattern=SECRET_REF)
