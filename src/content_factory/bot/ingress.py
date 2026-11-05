@@ -11,7 +11,9 @@ Joining a batch (the rules that make an album, a late note and a late voice one 
 * an album part (same `media_group_id`) follows the batch of the first part, even if the person has since switched
   tenant or the batch is already `ready` (unless the curator took it);
 * anything else joins the person's current batch while the silence (45 min, Shabbat shifted) has not ended,
-  otherwise it opens a new batch, which asks for the tenant again if the person has several.
+  otherwise it opens a new batch, which asks for the tenant again if the person has several;
+* never a batch of a tenant the person may no longer send to (role lowered to viewer, membership removed): such a
+  batch is closed for the current item and a late album part starts a batch of its own.
 
 Media download is a third, later step (`materialize`): it needs the network, so it never runs inside the Shabbat
 window, and one update produces at most one Asset (the Asset id is derived from bot_id + update_id).
@@ -31,7 +33,7 @@ from ..shabbat import Verdict
 from ..storage import Store
 from .dbutil import immediate, parse_stamp, stamp
 from .sessions import OPEN, Batch, BatchState, Choice, Sessions
-from .telegram_io import MAX_DOWNLOAD_BYTES, FileTooLarge, Rejected, TelegramIO
+from .telegram_io import MAX_DOWNLOAD_BYTES, FileTooLarge, Rejected, TelegramIO, WindowClosed
 
 log = logging.getLogger(__name__)
 
@@ -220,13 +222,17 @@ class Ingress:
         s = self.sessions
         with immediate(self.db):
             s.touch_chat(bot_id, user, parsed.chat_id, at)
+            allowed = {m.tenant_slug for m in eligible}
             current = s.current(bot_id, user)
-            if current is not None and at >= current.expires_at:  # the silence ended before this item arrived
+            if current is not None and (at >= current.expires_at  # the silence ended before this item arrived
+                                        or (current.tenant_slug is not None and current.tenant_slug not in allowed)):
                 s.close(current, at)
                 current = None
             batch = None
             if parsed.media_group_id:
                 group = s.batch_of_group(bot_id, user, parsed.media_group_id)
+                if group is not None and group.tenant_slug is not None and group.tenant_slug not in allowed:
+                    group = None
                 if group is not None and group.state in OPEN:
                     batch = group
                 elif group is not None and group.state == BatchState.READY:
@@ -266,7 +272,9 @@ class Ingress:
             if not self._allowed(gate, bot_id, now):
                 report.blocked = True
                 break
-            self._fetch(row, io, media_dir, report, now)
+            self._fetch(row, io, media_dir, report, now, allow=lambda: self._allowed(gate, bot_id, clock()))
+            if report.blocked:
+                break
         return report
 
     @staticmethod
@@ -276,7 +284,8 @@ class Ingress:
         except Exception:  # fail closed
             return False
 
-    def _fetch(self, row: IngressRow, io: TelegramIO, media_dir: Path, report: MaterializeReport, now: datetime) -> None:
+    def _fetch(self, row: IngressRow, io: TelegramIO, media_dir: Path, report: MaterializeReport, now: datetime,
+               *, allow: Callable[[], bool]) -> None:
         parsed = parse_update(self.raw(row))
         file = parsed.file if parsed else None
         if file is None or row.tenant_slug is None:
@@ -288,11 +297,17 @@ class Ingress:
         suffix = EXTENSIONS.get(file.mime or "", ".jpg" if file.kind == "photo" else ".mp4")
         dest = media_dir / row.tenant_slug / f"{row.bot_id}-{row.update_id}{suffix}"
         try:
-            io.download(row.bot_id, file.file_id, dest)
+            io.download(row.bot_id, file.file_id, dest, allow=allow)
+        except WindowClosed:  # the window opened during the download: the file waits, nothing is wrong with it
+            report.blocked = True
+            return
         except FileTooLarge:
             self._reject(row, "too_large", report)
             return
         except Rejected as exc:
+            if exc.retry_after is not None or exc.code == 429:  # rate limited: the file is fine, ask again later
+                self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=(exc.retry_after or RETRY_AFTER_S) + 1)
+                return
             self._reject(row, f"rejected: {exc}"[:200], report)
             return
         except Exception as exc:  # unknown: try again later, not in a tight loop

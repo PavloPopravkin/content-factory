@@ -219,11 +219,12 @@ class Sessions:
         return self.db.execute("SELECT COUNT(*) FROM bot_choice WHERE batch_id=? AND consumed_at IS NULL AND expires_at>?",
                                (batch.batch_id, stamp(at))).fetchone()[0]
 
-    def redeem(self, nonce: str, tg_user_id: int, at: datetime, eligible: Mapping[str, Member]) -> Redeemed:
-        """A tap on a tenant button. Works once; a second tap, a stale card or somebody else's tap changes nothing."""
+    def redeem(self, bot_id: str, nonce: str, tg_user_id: int, at: datetime, eligible: Mapping[str, Member]) -> Redeemed:
+        """A tap on a tenant button. Works once; a second tap, a stale card, somebody else's tap or a tap that came
+        through another bot than the one that asked changes nothing."""
         with immediate(self.db):
             row = self.db.execute("SELECT * FROM bot_choice WHERE nonce=?", (nonce,)).fetchone()
-            if row is None or row["tg_user_id"] != tg_user_id:
+            if row is None or row["tg_user_id"] != tg_user_id or row["bot_id"] != bot_id:
                 return Redeemed(outcome="unknown")
             batch = self.batch(row["batch_id"])
             if row["consumed_at"] is not None or batch.state != BatchState.CHOOSING:
@@ -247,8 +248,9 @@ class Sessions:
                             (counts["media"], counts["text"], counts["voice"], batch_id))
 
     def to_acknowledge(self, bot_id: str, at: datetime) -> list[Batch]:
-        """Collecting batches that went quiet for ACK_QUIET and hold items the person was not told about."""
+        """Batches (still collecting, or closed but not yet taken by the curator) that went quiet for ACK_QUIET and
+        hold items the person was not told about."""
         return [b for b in (_batch(r) for r in self.db.execute(
-            "SELECT * FROM bot_batch WHERE bot_id=? AND state='collecting' AND last_at<=?",
+            "SELECT * FROM bot_batch WHERE bot_id=? AND state IN ('collecting','ready') AND claimed_at IS NULL AND last_at<=?",
             (bot_id, stamp(at - ACK_QUIET))))
                 if any(n > getattr(b, f"acked_{kind}") for kind, n in self.counts(b.batch_id).items())]

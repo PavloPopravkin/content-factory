@@ -12,6 +12,7 @@ import httpx
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # getFile limit of the hosted Bot API (PLAN 5.3; bigger files are T3.6)
 MAX_TEXT = 4096                        # Telegram sendMessage limit
+RECHECK_BYTES = 1024 * 1024            # a running download asks `allow()` again after every this many bytes
 ALLOWED_UPDATES = ("message", "callback_query")  # what setWebhook must ask for; nothing else is ever handled
 
 
@@ -42,6 +43,11 @@ class Uncertain(TelegramError):
     """Timeout, reset, 5xx or an unreadable answer: the call may or may not have taken effect."""
 
 
+class WindowClosed(TelegramError):
+    """The caller's `allow()` said no (Shabbat window): the request was not made, or the stream was cut and its
+    partial file removed. Nothing is wrong with the file; it is fetched again after the window."""
+
+
 class TelegramIO(Protocol):
     def send_message(self, bot_id: str, chat_id: int, text: str,
                      buttons: Sequence[Sequence[Button]] = ()) -> int:
@@ -49,8 +55,12 @@ class TelegramIO(Protocol):
 
     def answer_callback(self, bot_id: str, callback_query_id: str, text: str = "") -> None: ...
 
-    def download(self, bot_id: str, file_id: str, dest: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> int:
-        """Fetch a file into `dest` (written whole or not at all). Returns its size."""
+    def download(self, bot_id: str, file_id: str, dest: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES,
+                 allow: Callable[[], bool] | None = None) -> int:
+        """Fetch a file into `dest` (written whole or not at all). Returns its size.
+
+        `allow` is asked right before the file request and again every `RECHECK_BYTES` while it streams; False ends
+        the download with `WindowClosed`. (`getFile`, the call before it, is covered by the caller's own check.)"""
 
 
 class HttpTelegramIO:
@@ -99,7 +109,8 @@ class HttpTelegramIO:
             payload["text"] = text
         self._call(bot_id, "answerCallbackQuery", payload)
 
-    def download(self, bot_id: str, file_id: str, dest: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> int:
+    def download(self, bot_id: str, file_id: str, dest: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES,
+                 allow: Callable[[], bool] | None = None) -> int:
         try:
             info = self._call(bot_id, "getFile", {"file_id": file_id})
         except Rejected as exc:
@@ -114,8 +125,10 @@ class HttpTelegramIO:
             raise FileTooLarge(f"file is {size} bytes, limit {max_bytes}")
         part = dest.with_name(dest.name + ".part")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        written = 0
+        written, next_check = 0, RECHECK_BYTES
         try:
+            if allow is not None and not allow():
+                raise WindowClosed("download: not allowed now")
             with self.client.stream("GET", f"{self.base_url}/file/bot{self.tokens(bot_id)}/{path}") as response:
                 if response.status_code != 200:
                     raise Uncertain(f"download: HTTP {response.status_code}")
@@ -124,6 +137,10 @@ class HttpTelegramIO:
                         written += len(chunk)
                         if written > max_bytes:
                             raise FileTooLarge(f"file is over {max_bytes} bytes")
+                        if allow is not None and written >= next_check:
+                            next_check = written + RECHECK_BYTES
+                            if not allow():
+                                raise WindowClosed("download: cut at the end of the allowed time")
                         out.write(chunk)
             part.replace(dest)
         except httpx.HTTPError as exc:
@@ -166,7 +183,8 @@ class FakeTelegramIO:
         self._enter("answer_callback", bot_id, callback_query_id)
         self.answers.append({"bot_id": bot_id, "callback_query_id": callback_query_id, "text": text})
 
-    def download(self, bot_id: str, file_id: str, dest: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> int:
+    def download(self, bot_id: str, file_id: str, dest: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES,
+                 allow: Callable[[], bool] | None = None) -> int:  # one call, nothing to re-ask: `allow` is not used
         self._enter("download", bot_id, file_id)
         content = self.files.get((bot_id, file_id))
         if content is None:

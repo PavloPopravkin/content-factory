@@ -135,9 +135,15 @@ class Gateway:
 
     def _silence_end(self, bot_id: str, at: datetime) -> datetime:
         """When 45 minutes of quiet that began at `at` are over. Time inside the window does not count: a batch
-        opened on Shabbat has its full silence after the window, so the question is not abandoned before it is asked."""
+        that is opened on Shabbat, or whose 45 minutes would run into the next window, has its full silence after
+        the window, so the question is not abandoned before it could be asked."""
         try:
-            resume = self._verdict(bot_id, at).resume_at
+            verdict = self._verdict(bot_id, at)
+            window = verdict.window  # when allowed: the next window
+            if verdict.allowed and window is not None and window.start < at + SILENCE:
+                resume = window.end
+            else:
+                resume = verdict.resume_at
         except Exception:
             resume = None
         return (resume or at) + SILENCE
@@ -259,7 +265,8 @@ class Gateway:
                             expires_at=row.ts + CALLBACK_TTL)
 
     def _on_tenant_tap(self, row: IngressRow, parsed: Parsed, eligible: list[Member], nonce: str, language: str) -> None:
-        result = self.sessions.redeem(nonce, row.tg_user_id, row.ts, {m.tenant_slug: m for m in eligible})
+        result = self.sessions.redeem(row.bot_id, nonce, row.tg_user_id, row.ts,
+                                      {m.tenant_slug: m for m in eligible})
         if result.outcome == "chosen" and result.batch and result.member:
             counts = self.sessions.counts(result.batch.batch_id)
             said = self._ack(result.member.language, counts, result.batch)
@@ -301,10 +308,10 @@ class Gateway:
             if not self._open(bot_id, now):
                 report.windowed.append(bot_id)
                 continue
+            self._acknowledge(bot_id, now)  # before closing: a pump that ran late still tells the person what arrived
             for closed in self.sessions.close_expired(bot_id, now):
                 if closed.state == BatchState.ABANDONED:  # nobody answered: the question must not arrive later
                     self.outbox.expire(bot_id, self.sessions.card_keys(closed.batch_id))
-            self._acknowledge(bot_id, now)
             made = self.ingress.materialize(bot_id, io=self.io, media_dir=self.media_dir, gate=self._verdict,
                                             clock=self.clock)
             report.assets += len(made.created)
