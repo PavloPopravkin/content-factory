@@ -16,7 +16,9 @@ from content_factory.storage import (ApprovalDenied, ApprovalError, LockedError,
 MIGRATIONS = Path(__file__).parents[1] / "migrations"
 # Bot-scoped tables: one bot serves several tenants, and an ingress row precedes the batch tenant choice.
 # Tenancy is carried by bot_binding_tenant (NOT NULL tenant_slug, FK) and by ingress_update's composite FK.
-PLATFORM_SCOPED = {"bot_binding", "ingress_update"}
+# The bot gateway tables (005) are platform-scoped too: the tenant is unknown until the person chooses it, and the
+# outbox serves a bot, not a tenant. bot_choice names its tenant and so needs no exemption.
+PLATFORM_SCOPED = {"bot_binding", "ingress_update", "ingress_raw", "bot_batch", "bot_session", "bot_outbox"}
 
 
 def test_migrations_wal_idempotence_and_tenant_columns(store):
