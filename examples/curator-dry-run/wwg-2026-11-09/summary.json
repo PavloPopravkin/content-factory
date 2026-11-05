@@ -52,6 +52,7 @@
     }
   ],
   "all_runs_done": true,
+  "all_runs_planned": true,
   "admitted_claims_outside_factclaim": 0,
   "proposed_claims_outside_factclaim": 1
 }

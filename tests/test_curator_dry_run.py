@@ -14,8 +14,11 @@ from PIL import Image
 import pytest
 import yaml
 
+from content_factory import shabbat
+from content_factory.config import load_tenant
 from content_factory.curator import dry_run as dr
 from content_factory.facts import load_facts
+from content_factory.models import Asset
 
 ROOT = Path(__file__).parents[1]
 UTC = timezone.utc
@@ -165,3 +168,61 @@ def test_a_token_that_would_expire_during_the_runs_is_refused(world):
     assert dr.main(argv(world, **{"--runs": "3"}), clock=lambda: late) == dr.EXIT_TOKEN
     (world["profile"] / ".credentials.json").write_text("{}")
     assert dr.main(argv(world), clock=lambda: WED) == dr.EXIT_TOKEN
+
+
+def _window_start(world):
+    tenant = load_tenant(world["tenant_dir"] / "tenant.yaml")
+    return shabbat.check(WED, tenant.shabbat_locations).window.start
+
+
+def test_zero_runs_is_a_configuration_error_not_a_pass(world):
+    assert dr.main(argv(world, **{"--runs": "0"}), clock=lambda: WED) == dr.EXIT_CONFIG
+    assert not world["out"].exists()
+
+
+@needs_jail
+def test_runs_that_plan_nothing_do_not_pass(world, monkeypatch):
+    world["claude"].write_text('#!/usr/bin/python3 -I\nimport sys\nsys.stdout.write(\'{"version":2,"slots":[]}\')\n')
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+    assert dr.main(argv(world, **{"--runs": "1"}), clock=lambda: WED) == dr.EXIT_INCOMPLETE
+    summary = json.loads((world["out"] / "summary.json").read_text())
+    assert summary["all_runs_done"] and not summary["all_runs_planned"] and summary["runs"][0]["slots"] == 0
+
+
+@needs_jail
+def test_no_media_work_starts_when_it_could_not_end_before_the_window(world, monkeypatch):
+    start = _window_start(world)
+    (world["profile"] / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "fake-token", "expiresAt": int((start + timedelta(days=1)).timestamp() * 1000)}}))
+    probed = []
+    monkeypatch.setattr(dr, "video_duration", lambda path: probed.append(path) or 20.0)
+    # Inside the lead of a single probe: the start gate (lead 0) passes, the probe must not run.
+    almost = start - timedelta(minutes=dr.STEP_LEAD_MIN - 1)
+    assert dr.main(argv(world), clock=lambda: almost) == dr.EXIT_WINDOW
+    assert probed == [] and not (world["work"] / "previews").exists()
+    # Room for a probe but not for a whole asset (hashing + three frames): no preview is started.
+    roomy = start - timedelta(minutes=dr.STEP_LEAD_MIN + 1)
+    assert dr.main(argv(world), clock=lambda: roomy) == dr.EXIT_WINDOW
+    assert probed and not list((world["work"] / "previews").glob("*"))
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_a_video_preview_stops_between_frames_when_the_window_opens(tmp_path, monkeypatch):
+    clip = tmp_path / "clip.mov"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=6:size=160x120:rate=10",
+                    "-pix_fmt", "yuv420p", "-f", "mov", str(clip)], check=True, capture_output=True)
+    asset = Asset(tenant_slug="wwg", source=str(clip), kind="video", duration=6.0)
+    frames, real = [], subprocess.run
+
+    def counting_run(command, *args, **kwargs):
+        frames.append(command[0])
+        return real(command, *args, **kwargs)
+
+    def checkpoint():
+        if len(frames) == 1:  # the window opened while the first frame was cut
+            raise dr.Stop(dr.EXIT_WINDOW, "shabbat: in_window")
+
+    monkeypatch.setattr(dr.subprocess, "run", counting_run)
+    with pytest.raises(dr.Stop):
+        dr.make_preview(asset, tmp_path / "p.jpg", checkpoint)
+    assert frames == ["ffmpeg"] and not (tmp_path / "p.jpg").exists()  # one frame was cut, no second process started

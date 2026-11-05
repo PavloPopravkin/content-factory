@@ -24,7 +24,7 @@ from content_factory.curator import runner as cr
 from content_factory.curator.runner import (BatchKeyConflict, ContractError, CuratorConfig, CuratorConfigError,
                                             CuratorRunner, load_curator_config, parse_output, slot_id_for)
 from content_factory.facts import load_facts_policy
-from content_factory.models import Asset, BotBinding
+from content_factory.models import Asset, BotBinding, Kind, Slot, new_id
 from content_factory.storage import Store
 
 ROOT = Path(__file__).parents[1]
@@ -1441,3 +1441,43 @@ def test_the_jailed_curator_dies_with_its_jail_at_the_window(make, store, tenant
     thread.join()
     assert (report.outcome, report.code) == ("shabbat", "in_window") and time.monotonic() - started < 10
     assert wait_until(lambda: subprocess.run(["pgrep", "-f", str(command[-1])], capture_output=True).returncode == 1, 5)
+
+
+@needs_bwrap
+@pytest.mark.parametrize("what", ["database", "tenant_dir", "facts_file"])
+def test_a_protected_path_mounted_by_its_own_name_still_refuses_the_runner(make, store, tenant, photos, tmp_path, what):
+    command, ro = jailed(tmp_path, LOOK)
+    wwg, policy, _ = wwg_tenant(store, tenant, tmp_path, photos)
+    mounted = {"database": store.path, "tenant_dir": DEMO_DIR, "facts_file": policy.facts.path}[what]
+    with pytest.raises(CuratorConfigError, match="shows paths it must hide"):
+        make([*command, "[]"], sandbox="bwrap", sandbox_ro_paths=[*ro, str(mounted)], tn=wwg, facts=policy)
+
+
+def test_the_frame_reservation_is_read_again_under_the_writer_lock(make, store, other_store, tenant, photos, tmp_path):
+    runner = make(emit(tmp_path, out(proposal(photos, 10), proposal(photos, 15, media=[photos[1].id]))))
+    judge = runner._judge
+
+    def judge_then_lose_the_race(proposal_, slot_id, *rest):
+        result = judge(proposal_, slot_id, *rest)
+        if slot_id == slot_id_for(tenant.slug, "k", 0):  # a rival batch plans photo 0 after our snapshot was read
+            other_store.add_slot(Slot(id=new_id(), tenant_slug=tenant.slug, at=datetime(2026, 11, 13, 10, tzinfo=UTC),
+                                      kind=Kind.POST, channel_ids=["demo-feed"], caption="rival",
+                                      media_ids=[photos[0].id]))
+        return result
+
+    runner._judge = judge_then_lose_the_race
+    runner.enqueue("k", [photos[0].id, photos[1].id])
+    report = runner.run_next()
+    assert report.slots == [slot_id_for(tenant.slug, "k", 1)], report.rejected
+    assert "store refused the slot" in reasons_by_index(report)[0] and "media already planned" in reasons_by_index(report)[0]
+    assert [s.caption for s in slots_of(store, tenant) if photos[0].id in s.media_ids] == ["rival"]
+
+
+def test_an_answer_that_carries_the_curators_own_token_is_refused(make, store, tenant, photos, tmp_path, monkeypatch):
+    monkeypatch.setenv("CF_TEST_LLM_TOKEN", "sk-test-0123456789abcdef")
+    payload = out(proposal(photos, 13, rationale="debug: sk-test-0123456789abcdef"))
+    runner = make(emit(tmp_path, payload), env_allow=["CF_TEST_LLM_TOKEN"], max_attempts=1)
+    job_id = runner.enqueue("k", [photos[0].id])
+    report = runner.run_next()
+    assert report.outcome == "failed" and "carries the value of CF_TEST_LLM_TOKEN" in report.reason
+    assert "0123456789abcdef" not in str(report.reason) and runner.get_job(job_id).output is None

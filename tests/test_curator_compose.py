@@ -43,6 +43,8 @@ def test_placeholders_are_rendered_from_the_facts_file(facts):
 def test_plain_prose_without_claims_passes_unchanged(facts):
     text = "A bright kitchen after a long week.\nCome home to calm. #WWGWOW #CleanKitchen"
     assert compose(text, [], facts).text == text
+    emoji = "A bright kitchen \u2728 for a calm week \U0001f3e1 \u2014 or not\u2026"
+    assert compose(emoji, [], facts).text == emoji  # only look-alike LETTERS are refused, not emoji or punctuation
 
 
 @pytest.mark.parametrize("caption, claims, expected", [
@@ -64,6 +66,10 @@ def test_plain_prose_without_claims_passes_unchanged(facts):
     ("Call {{claim:phone}}", [], "the caption uses phone but `claims` does not list it"),
     ("A clean kitchen.", ["phone"], "`claims` lists phone but the caption has no placeholder"),
     ("Call {{claim:phone}}", ["phone", "phone"], "`claims` lists a fact twice"),
+    ("Our team is fully insur\u0435d", [], "prose may use only ASCII letters"),   # Cyrillic e inside "insured"
+    ("Our team is fully \u0131nsured", [], "prose may use only ASCII letters"),   # Latin dotless i
+    ("A caf\u00e9 kitchen, spotless", [], "prose may use only ASCII letters"),
+    ("Hi {{claim:phone}} \u0443es", ["phone"], "prose may use only ASCII letters"),
 ])
 def test_anything_but_placeholder_claims_is_refused(facts, caption, claims, expected):
     composed = compose(caption, claims, facts)

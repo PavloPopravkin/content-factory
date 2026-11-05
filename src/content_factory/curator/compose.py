@@ -5,12 +5,15 @@ A commerce caption carries every statement about the company as a placeholder `{
 rendering of the same claim. The factory replaces the placeholder by that rendering of the compiled FactClaim,
 so the words and the values come from claims.yaml and the approved facts file, and from nowhere else.
 
-Two checks with the tenant's FactsPolicy decide (it never raises; an error inside it is a violation, so a deny):
+Three checks decide, two of them with the tenant's FactsPolicy (it never raises; an error inside it is a
+violation, so a deny):
 1. The prose alone, with the placeholders taken out, holds no claim at all: no claim vocabulary and no number,
    and no approved claim text typed by hand either. A typed claim would be one whose provenance nobody declared,
    so every claim of an admitted caption is a placeholder, traceable to its FactClaim.
 2. The rendered caption passes as a whole (words around a placeholder cannot negate or narrow it, prohibited
    phrases are matched across the joins), and the claims it carries are exactly the declared ones.
+3. The prose is ASCII letters only (emoji and punctuation are free): the vocabulary is English, and a look-alike
+   letter would hide a claim word from it.
 
 A tenant without a facts policy (charity, ministry) has no claim catalogue: placeholders and declared claims are
 refused there, its captions are prose only.
@@ -111,6 +114,11 @@ def compose(caption: str, declared: Sequence[str], facts: FactsPolicy | None) ->
             seen.add(reason)
             reasons.append(reason)
 
+    lookalikes = sorted({ch for ch in prose_text if ch.isalpha() and not ch.isascii()})
+    if lookalikes:
+        # The vocabulary of the facts policy is English: a Cyrillic "e" or a dotless "i" inside "insured" would
+        # slip past it while a reader still sees the word. Prose of a tenant with a claim catalogue is ASCII letters.
+        reasons.append(f"claims: prose may use only ASCII letters (look-alike letters hide claims), found {lookalikes}")
     alone = facts.check_text(prose_text)
     for violation in alone.violations:
         add(f"facts: {violation.code}: {violation.match}")

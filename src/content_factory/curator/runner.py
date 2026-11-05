@@ -344,7 +344,8 @@ class CuratorRunner:
     def _forbidden(self, jail: Bwrap) -> list[Path]:
         """Existing host paths the curator must not see: our database, this tenant's files and facts, and every
         top-level entry of `/` and of the runner's home that is not on the way to a directory the jail binds."""
-        bound = [Path(p) for p in jail.ro_paths] + [self.workdir_root.resolve()]
+        mounted = {Path(p) for p in jail.ro_paths}
+        bound = [*mounted, self.workdir_root.resolve()]
         on_the_way = {a for p in bound for a in (p, *p.parents)}
         candidates = [self.store.path, self.store.path.with_suffix(self.store.path.suffix + ".lock")]
         if self.tenant_dir is not None:
@@ -352,7 +353,9 @@ class CuratorRunner:
         if self.facts is not None:
             candidates += [self.facts.facts.path, self.facts.claims_path]
         out = [Path(p).resolve() for p in candidates]
-        out = [p for p in out if p.exists() and p not in on_the_way]
+        # A protected path is exempt only as a bare parent of a mount (an empty directory inside the jail). One that
+        # is itself mounted is exactly the leak the probe exists to find, so it stays on the list.
+        out = [p for p in out if p.exists() and (p in mounted or p not in on_the_way)]
         # Listed entries that are links into what the jail shows anyway (/lib32 -> usr/lib32) are system, not data.
         shown = [Path("/usr"), *bound]
         own = {"usr", "bin", "lib", "lib64", "sbin", "proc", "dev", "tmp", "etc", "run"}
@@ -636,6 +639,7 @@ class CuratorRunner:
                 with (root / "stdout").open("rb") as out:
                     raw = out.read(self.config.max_output_bytes + 1)
                 output = parse_output(raw, max_bytes=self.config.max_output_bytes)
+                self._refuse_echoed_secrets(raw)
             except ContractError as exc:
                 return self._fail(claim, "invalid", str(exc))
             if not self._store_output(claim, output):
@@ -643,6 +647,15 @@ class CuratorRunner:
             return None
         finally:
             _remove_tree(root)
+
+    def _refuse_echoed_secrets(self, raw: bytes) -> None:
+        """The curator holds its own LLM token in its environment (a file tool can read /proc/self/environ), and its
+        answer goes to the journal and to the approver. An answer that carries the value of an `env_allow`
+        variable is refused before it is stored."""
+        for name in self.config.env_allow:
+            value = os.environ.get(name, "")
+            if len(value) >= 12 and value.encode() in raw:
+                raise ContractError(f"output carries the value of {name}")
 
     def _spawn(self, claim: _Claim, root: Path, box: Path) -> tuple[str, shabbat.Verdict | None, str]:
         """Start the curator and wait for it. Returns (status, shabbat verdict, detail); the process group is dead
@@ -909,7 +922,7 @@ class CuratorRunner:
             slot, reasons = self._judge(proposal, slot_id, batch_assets, existing, own, published)
             if slot is not None:
                 try:
-                    if not self._add_slot(claim, slot):
+                    if not self._add_slot(claim, slot, own):
                         return RunReport("lost", job.id, reason="lease lost before a slot was made")
                 except (ValueError, sqlite3.IntegrityError) as exc:
                     if self.store.db.execute("SELECT 1 FROM slot WHERE tenant_slug=? AND id=?",
@@ -923,10 +936,12 @@ class CuratorRunner:
             made.append({"index": index, "slot_id": slot_id})
         return self._complete(claim, made, rejected)
 
-    def _add_slot(self, claim: _Claim, slot: Slot) -> bool:
+    def _add_slot(self, claim: _Claim, slot: Slot, own: set[str]) -> bool:
         """Make the slot only while this worker still holds the lease, in the same transaction as that check. The
         heartbeat before `_judge` is not enough: a worker can stall after it, lose the lease, and the heir may have
-        finished the job (and rejected this very proposal) by the time the stale worker writes."""
+        finished the job (and rejected this very proposal) by the time the stale worker writes. The reservation of
+        the frames is read again here, under the writer lock: another batch (max_concurrent > 1) may have taken
+        one of them since the snapshot `_judge` worked from. ValueError = refused, the caller records the reason."""
         db = self.store.db
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -935,12 +950,32 @@ class CuratorRunner:
             if held is None:
                 db.rollback()
                 return False
+            taken = self._media_taken(slot, self.store.slots(self.tenant.slug), own,
+                                      published_asset_ids(self.store, self.tenant.slug))
+            if taken:
+                raise ValueError("; ".join(taken))
             self.store.add_slot(slot)  # commits on success, rolls back on its own failure
         except BaseException:
             if db.in_transaction:
                 db.rollback()
             raise
         return True
+
+    @staticmethod
+    def _media_taken(slot: Slot, existing: list[Slot], own: set[str], published: set[str]) -> list[str]:
+        """Why the frames of `slot` are not free: already published, or planned by a slot of ANOTHER batch (library
+        catalog leaves unsent slots to the curator). Reuse inside one batch is the curator's own editorial choice."""
+        reasons = []
+        gone = sorted(m for m in slot.media_ids if m in published)
+        if gone:
+            reasons.append(f"media already published: {gone}")
+        for other in existing:
+            if other.id in own or other.cancelled or other.missed:
+                continue
+            taken = sorted(set(other.media_ids) & set(slot.media_ids))
+            if taken:
+                reasons.append(f"media already planned in slot {other.id}: {taken}")
+        return reasons
 
     def _visual_rules(self) -> dict[str, str]:
         """`visualRules` of the facts file: rule name -> text. A section of the wrong shape raises (fail closed)."""
@@ -1000,17 +1035,7 @@ class CuratorRunner:
         outside = [m for m in slot.media_ids if m not in batch_assets]
         if outside:
             reasons.append(f"media outside the batch: {sorted(outside)}")
-        gone = sorted(m for m in slot.media_ids if m in published)
-        if gone:
-            reasons.append(f"media already published: {gone}")
-        # A frame planned by another batch is that batch's (library catalog leaves unsent slots to the curator).
-        # Reuse inside one batch is the curator's own editorial choice.
-        for other in existing:
-            if other.id in own or other.cancelled or other.missed:
-                continue
-            taken = sorted(set(other.media_ids) & set(slot.media_ids))
-            if taken:
-                reasons.append(f"media already planned in slot {other.id}: {taken}")
+        reasons.extend(self._media_taken(slot, existing, own, published))
         if slot.at <= self._now():
             reasons.append("slot time is not in the future")
         for channel_id in slot.channel_ids:

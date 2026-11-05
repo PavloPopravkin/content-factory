@@ -30,6 +30,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -59,6 +60,10 @@ PREVIEW_SIDE = 1024
 FRAME_HEIGHT = 480
 VIDEO_DEMUXERS = {"mov", "matroska"}  # as library/derivatives.py: no playlist or concat input
 TOOL_TIMEOUT_S = 120
+# No subprocess is started unless it must end (by its own timeout) before the window: the same start gate the
+# runner uses for the curator (PLAN-PLATFORM 7.1). A step is one ffprobe/ffmpeg call; an asset is hashing + three frames.
+STEP_LEAD_MIN = math.ceil(TOOL_TIMEOUT_S / 60) + 1
+ASSET_LEAD_MIN = 4 * STEP_LEAD_MIN
 
 
 class Stop(Exception):
@@ -71,10 +76,11 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def gate(tenant: Tenant, clock: Callable[[], datetime] = _now) -> None:
-    """Media work and LLM calls are silent in the window; an error in the evaluation is a stop."""
+def gate(tenant: Tenant, clock: Callable[[], datetime] = _now, lead_min: int = 0) -> None:
+    """Media work and LLM calls are silent in the window; an error in the evaluation is a stop. `lead_min` keeps
+    the start that far from the window: the work it opens must end (at the latest by its timeout) before it."""
     try:
-        verdict = shabbat.check(clock(), tenant.shabbat_locations)
+        verdict = shabbat.check(clock(), tenant.shabbat_locations, lead_min=lead_min)
     except Exception as exc:  # check() never raises; if it does, that is a stop
         raise Stop(EXIT_SHABBAT_ERROR, f"shabbat check failed: {type(exc).__name__}: {exc}") from exc
     if not verdict.allowed:
@@ -122,9 +128,11 @@ def video_duration(path: Path) -> float | None:
 
 
 def select_assets(store: Store, tenant: str, count: int, *, videos: int,
-                  min_s: float = 5, max_s: float = 90, per_day: int = 3) -> list[Asset]:
+                  min_s: float = 5, max_s: float = 90, per_day: int = 3,
+                  checkpoint: Callable[[], None] = lambda: None) -> list[Asset]:
     """Deterministic pick from what the library may still offer: newest first, at most `per_day` frames of one
-    local day (variety), no PNG (screenshots and banners in this library), videos of a reel's length."""
+    local day (variety), no PNG (screenshots and banners in this library), videos of a reel's length.
+    `checkpoint` runs before every ffprobe and raises Stop when the Shabbat gate says so."""
     pool = [a for a in available_assets(store, tenant)
             if a.captured_at is not None and a.meta.get("manifest", {}).get("type") != "public.png"]
     pool.sort(key=lambda a: (a.captured_at, a.id), reverse=True)
@@ -140,6 +148,7 @@ def select_assets(store: Store, tenant: str, count: int, *, videos: int,
         if days[day] >= per_day:
             continue
         if asset.kind == "video":
+            checkpoint()
             seconds = video_duration(Path(asset.source))
             if seconds is None or not min_s <= seconds <= max_s:
                 continue
@@ -152,9 +161,9 @@ def select_assets(store: Store, tenant: str, count: int, *, videos: int,
     return chosen
 
 
-def make_preview(asset: Asset, target: Path) -> Path:
+def make_preview(asset: Asset, target: Path, checkpoint: Callable[[], None] = lambda: None) -> Path:
     """A JPEG the curator can look at: the photo itself, or three frames of the video side by side. No EXIF (the
-    GPS of a customer's home stays out of the sandbox)."""
+    GPS of a customer's home stays out of the sandbox). `checkpoint` runs before every ffmpeg call."""
     source = Path(asset.source)
     if asset.kind == "photo":
         import pillow_heif  # registered here, as in library/derivatives.py
@@ -169,6 +178,7 @@ def make_preview(asset: Asset, target: Path) -> Path:
         with tempfile.TemporaryDirectory(prefix="cf-frames-") as temp:
             for number, share in enumerate((0.15, 0.5, 0.85)):
                 out = Path(temp) / f"{number}.jpg"
+                checkpoint()
                 subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{asset.duration * share:.3f}", "-i",
                                 str(source), "-frames:v", "1", "-vf", f"scale=-2:{FRAME_HEIGHT}", "-y", str(out)],
                                capture_output=True, timeout=TOOL_TIMEOUT_S, check=True)
@@ -203,7 +213,8 @@ def audit(facts: FactsPolicy | None, proposals: list[dict[str, Any]], captions: 
     proposed = []
     for index, proposal in enumerate(proposals):
         composed = compose(proposal["caption"], proposal["claims"], fresh)
-        outside = [r for r in composed.reasons if r.startswith("facts:") or "typed as prose" in r]
+        outside = [r for r in composed.reasons
+                   if r.startswith("facts:") or "typed as prose" in r or "only ASCII letters" in r]
         proposed += [{"index": index, "reason": r} for r in outside]
     return {
         "facts_version": None if fresh is None else fresh.version,
@@ -333,6 +344,8 @@ def _main(args: argparse.Namespace, clock: Callable[[], datetime]) -> int:
     tenant = load_tenant(tenant_dir / "tenant.yaml")
     if args.week_start.weekday() != 0:
         raise Stop(EXIT_CONFIG, "--week-start must be a Monday")
+    if args.runs < 1:
+        raise Stop(EXIT_CONFIG, "--runs must be at least 1")
     gate(tenant, clock)
     facts = None
     if tenant.facts_ref is not None:
@@ -361,15 +374,17 @@ def _main(args: argparse.Namespace, clock: Callable[[], datetime]) -> int:
         base.register(tenant)
         imported = import_manifest(base, tenant.slug, args.manifest)
         videos = round(args.assets * 0.4) if args.videos is None else args.videos
-        chosen = select_assets(base, tenant.slug, args.assets, videos=videos)
+        chosen = select_assets(base, tenant.slug, args.assets, videos=videos,
+                               checkpoint=lambda: gate(tenant, clock, STEP_LEAD_MIN))
         previews: dict[str, Path] = {}
         for asset in chosen:
-            gate(tenant, clock)
+            gate(tenant, clock, ASSET_LEAD_MIN)
             if asset.duration is not None:
                 base.update_asset(asset)
             pinned = ensure_digest(base, tenant.slug, asset.id)
             asset.sha256 = pinned.sha256
-            previews[asset.id] = make_preview(asset, work / "previews" / f"{asset.id}.jpg")
+            previews[asset.id] = make_preview(asset, work / "previews" / f"{asset.id}.jpg",
+                                              lambda: gate(tenant, clock, STEP_LEAD_MIN))
         assets = [base.get_asset(tenant.slug, a.id) for a in chosen]
     setup = Setup(tenant, tenant_dir, config, facts, assets, previews,
                   _week_notes(args.week_start, tenant.timezone, [c.id for c in tenant.channels]), work)
@@ -408,13 +423,15 @@ def _main(args: argparse.Namespace, clock: Callable[[], datetime]) -> int:
                   "proposed_claims_outside_factclaim": r["audit"]["proposed_claims_outside_factclaim"],
                   "claims_used": sorted({c for s in r["plan"] for c in s["claims"]})} for r in results],
     }
-    summary["all_runs_done"] = all(r["job"]["state"] == "done" for r in results)
+    summary["all_runs_done"] = bool(results) and all(r["job"]["state"] == "done" for r in results)
+    # A run that finished with no slot (empty answer, every proposal rejected) proves nothing about the gate.
+    summary["all_runs_planned"] = summary["all_runs_done"] and all(r["plan"] for r in results)
     summary["admitted_claims_outside_factclaim"] = sum(r["audit"]["admitted_claims_outside_factclaim"] for r in results)
     summary["proposed_claims_outside_factclaim"] = sum(r["audit"]["proposed_claims_outside_factclaim"] for r in results)
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({k: summary[k] for k in ("all_runs_done", "admitted_claims_outside_factclaim",
+    print(json.dumps({k: summary[k] for k in ("all_runs_done", "all_runs_planned", "admitted_claims_outside_factclaim",
                                               "proposed_claims_outside_factclaim")}))
-    if not summary["all_runs_done"]:
+    if not summary["all_runs_planned"]:
         return EXIT_INCOMPLETE
     return 0 if summary["admitted_claims_outside_factclaim"] == 0 else 1
 
