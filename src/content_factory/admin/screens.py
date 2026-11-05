@@ -8,8 +8,9 @@ from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import http_exception_handler
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, pass_context, select_autoescape
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -19,6 +20,7 @@ from . import views
 from .auth import COOKIE, Session, load_session, require_platform_admin, require_roles
 
 LOG = logging.getLogger(__name__)
+MAX_APPROVE_BODY = 4096
 ICONS = {"inbox": "tray", "library": "images", "plan": "calendar-blank", "approvals": "check-circle",
          "policy": "shield-check", "channels": "broadcast", "journal": "notebook", "members": "users",
          "health": "heartbeat", "bots": "robot", "tenants": "buildings"}
@@ -173,64 +175,99 @@ def screen_router() -> APIRouter:
     detail_route("/plan/{slot_id}", "plan", (Role.ADMIN, Role.APPROVER))
     detail_route("/approvals/{slot_id}", "approvals", (Role.APPROVER,))
 
+    @router.get("/media/{slot_id}/{asset_id}")
+    def media(request: Request, slot_id: str, asset_id: str,
+              session: Session = Depends(require_roles(Role.ADMIN, Role.APPROVER))) -> Response:
+        """A local media file of one of this tenant's slots, so an approver can look at what is being approved.
+        The slot comes from the session's tenant; a file that is not in that slot answers 404 like a missing one."""
+        request.state.admin_session = session
+        with Store(request.app.state.admin.db_path) as store:
+            slot = get_slot(store, session, slot_id)
+            try:
+                asset = store.get_asset(session.tenant_slug, asset_id) if asset_id in slot.media_ids else None
+            except ValueError:
+                asset = None
+        mime = views.preview_type(asset) if asset else None
+        if mime is None or not Path(asset.source).is_file():
+            raise HTTPException(404, "Page not found")
+        return FileResponse(asset.source, media_type=mime, headers={"Content-Disposition": "inline"})
+
     @router.post("/approvals/{slot_id}/approve")
     async def approve(request: Request, slot_id: str, session: Session = Depends(require_roles(Role.APPROVER))) -> HTMLResponse:
         request.state.admin_session = session
-        ctx = request.app.state.admin
-        with Store(ctx.db_path) as store:
-            slot = get_slot(store, session, slot_id)
-            context = common(request, session, "approvals", store)
-            row = views.slot_row(store, session.tenant_slug, slot, context["tenant_data"])
-            panel = views.approve_panel(store, session, row)
-            context["approve"] = panel
-
-            def refuse(status: int, message: str) -> HTMLResponse:
-                panel.update(can_approve=False, reason_not=message)
-                return render("_approve_panel.html", context, status, panel=True)
-
-            try:
-                if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
-                    return refuse(415, "A URL-encoded form is required.")
-                body = await request.body()
-                if len(body) > 4096:
-                    return refuse(413, "The approval form is too large.")
-                try:
-                    fields = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=8,
-                                      encoding="ascii", errors="strict")
-                    if set(fields) != {"slot_version", "content_hash"} or any(len(v) != 1 for v in fields.values()):
-                        raise ValueError("invalid fields")
-                    version = int(fields["slot_version"][0])
-                    fingerprint = fields["content_hash"][0]
-                    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
-                        raise ValueError("invalid hash")
-                except ValueError:
-                    return refuse(409, "The approval form is invalid; review the post again.")
-                if version != slot.version or fingerprint != row["hash"]:
-                    return refuse(409, "The post changed after you opened it; review it again")
-                if slot.cancelled or slot.missed or row["approved"] or not row["required"] or row["hash"] is None:
-                    return refuse(409, panel["reason_not"] or "This post cannot be approved.")
-                actor = f"tg:{session.member.tg_user_id}"
-                challenge = store.issue_approval_nonce(session.tenant_slug, slot_id,
-                                                       expires_at=context["now"]+timedelta(minutes=10), at=context["now"])
-                if challenge.slot_version != version or challenge.content_hash != fingerprint:
-                    return refuse(409, "The post changed after you opened it; review it again")
-                store.approve(session.tenant_slug, slot_id, actor=actor, via=Via.ADMIN, nonce=challenge.nonce, clock=ctx.clock)
-                refreshed = views.slot_detail(store, session, store.get_slot(session.tenant_slug, slot_id),
-                                              context["tenant_data"], context["now"])
-                panel.update(refreshed["approve"])
-                panel.update(message=f"Approved by {session.member.display_name}", history=refreshed["approvals"][:1])
-                return render("_approve_panel.html", context, panel=True, trigger="cf:approved")
-            except ApprovalDenied as exc:
-                return refuse(403, f"Approval denied: {exc}")
-            except ApprovalError as exc:
-                return refuse(409, f"Approval could not be saved: {exc}")
-            except ValueError:
-                return refuse(409, "Approval could not be saved; review the post again.")
-            except Exception:
-                LOG.exception("admin approval failed")
-                return refuse(503, "Approval is unavailable; try again later.")
+        # Only the body is read on the event loop. Hashing the media and the SQLite writer lock can take seconds, and
+        # this process also answers the Postiz guard's /policy/admit for every tenant: that work runs in a thread.
+        form_type = request.headers.get("content-type", "").split(";")[0].strip().lower() == "application/x-www-form-urlencoded"
+        body: bytes | None = b""
+        if form_type:
+            received = bytearray()
+            async for chunk in request.stream():
+                received += chunk
+                if len(received) > MAX_APPROVE_BODY:
+                    received = None
+                    break
+            body = bytes(received) if received is not None else None
+        return await run_in_threadpool(decide_approval, request, slot_id, session, form_type, body)
 
     return router
+
+
+def decide_approval(request: Request, slot_id: str, session: Session, form_type: bool, body: bytes | None) -> HTMLResponse:
+    """Everything after the body is read: the checks, the nonce and the one write. Runs in a worker thread, so the
+    Store is opened and closed here."""
+    ctx = request.app.state.admin
+    with Store(ctx.db_path) as store:
+        slot = get_slot(store, session, slot_id)
+        context = common(request, session, "approvals", store)
+        row = views.slot_row(store, session.tenant_slug, slot, context["tenant_data"], verify=True)
+        panel = views.approve_panel(store, session, row)
+        context["approve"] = panel
+
+        def refuse(status: int, message: str) -> HTMLResponse:
+            panel.update(can_approve=False, reason_not=message)
+            return render("_approve_panel.html", context, status, panel=True)
+
+        try:
+            if not form_type:
+                return refuse(415, "A URL-encoded form is required.")
+            if body is None:
+                return refuse(413, "The approval form is too large.")
+            try:
+                fields = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=8,
+                                  encoding="ascii", errors="strict")
+                if set(fields) != {"slot_version", "content_hash"} or any(len(v) != 1 for v in fields.values()):
+                    raise ValueError("invalid fields")
+                version = int(fields["slot_version"][0])
+                fingerprint = fields["content_hash"][0]
+                if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+                    raise ValueError("invalid hash")
+            except ValueError:
+                return refuse(409, "The approval form is invalid; review the post again.")
+            if version != slot.version or fingerprint != row["hash"]:
+                return refuse(409, "The post changed after you opened it; review it again")
+            if (slot.cancelled or slot.missed or row["approved"] or not row["required"] or row["hash"] is None
+                    or not row["preview_ok"]):
+                return refuse(409, panel["reason_not"] or "This post cannot be approved.")
+            actor = f"tg:{session.member.tg_user_id}"
+            challenge = store.issue_approval_nonce(session.tenant_slug, slot_id,
+                                                   expires_at=context["now"]+timedelta(minutes=10), at=context["now"])
+            if challenge.slot_version != version or challenge.content_hash != fingerprint:
+                return refuse(409, "The post changed after you opened it; review it again")
+            store.approve(session.tenant_slug, slot_id, actor=actor, via=Via.ADMIN, nonce=challenge.nonce, clock=ctx.clock)
+            refreshed = views.slot_detail(store, session, store.get_slot(session.tenant_slug, slot_id),
+                                          context["tenant_data"], context["now"])
+            panel.update(refreshed["approve"])
+            panel.update(message=f"Approved by {session.member.display_name}", history=refreshed["approvals"][:1])
+            return render("_approve_panel.html", context, panel=True, trigger="cf:approved")
+        except ApprovalDenied as exc:
+            return refuse(403, f"Approval denied: {exc}")
+        except ApprovalError as exc:
+            return refuse(409, f"Approval could not be saved: {exc}")
+        except ValueError:
+            return refuse(409, "Approval could not be saved; review the post again.")
+        except Exception:
+            LOG.exception("admin approval failed")
+            return refuse(503, "Approval is unavailable; try again later.")
 
 
 def get_slot(store: Store, session: Session, slot_id: str) -> Slot:

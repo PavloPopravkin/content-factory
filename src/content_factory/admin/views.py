@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
+from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -20,6 +21,10 @@ from ..storage import Store, utc_text
 from .auth import Session
 
 PAGE_SIZE = 50
+# Local files the preview route may serve: images and video only, never SVG or anything that could carry script.
+MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+               ".gif": "image/gif", ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+               ".webm": "video/webm"}
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,14 @@ def human_size(size: int | None) -> str:
     return f"{size} B"
 
 
+def preview_type(asset: Asset) -> str | None:
+    """Content type of a local file the preview route may serve, else None (remote sources are linked, not served)."""
+    if asset.source.startswith(("http://", "https://")):
+        return None
+    mime = MEDIA_TYPES.get(Path(asset.source).suffix.lower())
+    return mime if mime and mime.startswith("image/" if asset.kind == "photo" else "video/") else None
+
+
 def asset_row(asset: Asset) -> dict[str, Any]:
     def strings(key: str) -> list[str]:
         value = asset.meta.get(key)
@@ -146,6 +159,7 @@ def asset_row(asset: Asset) -> dict[str, Any]:
             "width": asset.width, "height": asset.height, "duration": asset.duration,
             "captured_at": asset.captured_at, "hashed": asset.sha256 is not None,
             "tags": strings("tags"), "derivatives": strings("derivatives"), "source_url": public_url(asset.source),
+            "previewable": preview_type(asset) is not None,
             "platform": post.get("platform") if isinstance(post.get("platform"), str) else None,
             "permalink": public_url(post.get("permalink")), "slot_count": 0, "next_slot_at": None,
             "published": False}
@@ -165,11 +179,18 @@ def slots_between(store: Store, slug: str, start: datetime | None, end: datetime
     return [store.get_slot(slug, r[0]) for r in store.db.execute(query + " ORDER BY at,id", params)]
 
 
-def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any]) -> dict[str, Any]:
+def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verify: bool = False) -> dict[str, Any]:
+    """`verify` hashes the bytes on disk, in memory only, the way `Store.approve` does. Lists keep the stored digests
+    (cheap); the slot sheet and the approve POST verify, so the hash an approver is shown is the hash the card gets."""
     current_hash, hash_error, media = None, None, []
     try:
         media = store.media(slot)
-        current_hash = store.content_hash(slot, media=media)
+        hashed = media
+        if verify:
+            hashed = [a.model_copy(deep=True) for a in media]
+            for asset in hashed:
+                store.pin_asset(asset)
+        current_hash = store.content_hash(slot, media=hashed)
     except Exception:
         hash_error = "Current content hash could not be computed."
     required = (data["config"]["approval"]["mode"] == "manual"
@@ -185,19 +206,24 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any]) -> dict[
         AND verdict='deny' ORDER BY ts DESC,rowid DESC LIMIT 1""", (slug, slot.id)).fetchone()
     preview_ids = [r[0] for r in store.db.execute(
         "SELECT postiz_post_id FROM postiz_post WHERE tenant_slug=? AND slot_id=? ORDER BY postiz_post_id", (slug, slot.id))]
-    media_kind = "video" if any(a.kind == "video" for a in media) else "photo" if media else None
+    # Media that could not be read counts as video: the longer lead is the safe side of an unknown (7.1 fail closed).
+    media_kind = "video" if hash_error or any(a.kind == "video" for a in media) else "photo" if media else None
+    shown = [asset_row(a) for a in media]
     return {"id": slot.id, "at": slot.at, "kind": slot.kind, "channel_ids": slot.channel_ids,
             "caption": slot.caption, "media_count": len(slot.media_ids), "version": slot.version,
             "approved_hash": slot.approved_hash, "approval": approval, "approved": approved, "required": required,
             "cancelled": slot.cancelled, "missed": slot.missed, "delivery": delivery_state,
             "hash": current_hash, "hash_error": hash_error, "preview_ids": preview_ids,
             "refusal": {"ts": moment(refusal["ts"]), "reasons": json.loads(refusal["reasons"])} if refusal else None,
-            "shabbat": verdict(slot.at, data, media_kind), "media": [asset_row(a) for a in media]}
+            "shabbat": verdict(slot.at, data, media_kind), "media": shown,
+            # An approver must be able to look at every file: served here, or a link to its public source.
+            "preview_ok": all(a["previewable"] or a["source_url"] for a in shown)}
 
 
-def approval_rows(store: Store, slug: str, rows: list[dict[str, Any]], data: dict[str, Any]) -> list[dict[str, Any]]:
+def approval_rows(store: Store, slug: str, rows: list[dict[str, Any]], data: dict[str, Any],
+                  known: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     result = []
-    slots: dict[str, dict[str, Any]] = {}
+    slots: dict[str, dict[str, Any]] = dict(known or {})
     for record in rows:
         sid = record["slot_id"]
         if sid not in slots:
@@ -232,13 +258,15 @@ def approve_panel(store: Store, session: Session, slot: dict[str, Any]) -> dict[
         reason = "This post is already approved."
     elif not slot["required"]:
         reason = "Approval is not required for this post."
+    elif not slot["preview_ok"]:
+        reason = "A media file of this post cannot be shown on this page, so it cannot be approved here."
     return {"can_approve": reason is None, "reason_not": reason, "slot_version": slot["version"],
             "content_hash": slot["hash"], "slot_id": slot["id"], "message": None, "history": []}
 
 
 def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime) -> dict[str, Any]:
     slug = session.tenant_slug
-    row = slot_row(store, slug, slot, data)
+    row = slot_row(store, slug, slot, data, verify=True)
     channels = channels_view(store, slug, data, now)["channels"]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? AND slot_id=? ORDER BY ts DESC,rowid DESC""", (slug, slot.id))]
@@ -249,7 +277,7 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
             for p in store.parts(slug, delivery.id)]})
     guards = guard_rows(store, slug, slot_id=slot.id)
     return {"slot": row, "channels": [c for c in channels if c["id"] in slot.channel_ids],
-            "approvals": approval_rows(store, slug, records, data), "deliveries": deliveries, "guards": guards,
+            "approvals": approval_rows(store, slug, records, data, {slot.id: row}), "deliveries": deliveries, "guards": guards,
             "approve": approve_panel(store, session, row)}
 
 
@@ -404,14 +432,20 @@ def journal_view(store: Store, slug: str, query: Mapping[str, str]) -> dict[str,
     window = (PAGE_SIZE + 1, (page-1)*PAGE_SIZE)
     rows: list[dict[str, Any]] = []
     if tab == "unknown":
+        # Two tables merge into one list, so each is read down to the end of the requested page and the merge is
+        # sliced afterwards; an OFFSET per table would skip rows that the other table pushed off the page.
+        depth = page*PAGE_SIZE + 1
         for row in store.db.execute("""SELECT d.*,s.at AS slot_at FROM delivery d JOIN slot s
             ON s.tenant_slug=d.tenant_slug AND s.id=d.slot_id WHERE d.tenant_slug=? AND d.state='unknown'
-            ORDER BY d.created_at DESC,d.id LIMIT ? OFFSET ?""", (slug, *window)):
-            rows.append({**dict(row), "row_type": "delivery", "at": moment(row["slot_at"]), "created_at": moment(row["created_at"])})
-        for row in store.db.execute("""SELECT * FROM attempt WHERE tenant_slug=? AND state IN ('sent','unknown')
-            ORDER BY updated_at DESC LIMIT ? OFFSET ?""", (slug, *window)):
-            rows.append({**dict(row), "row_type": "attempt", "created_at": moment(row["updated_at"])})
-        rows.sort(key=lambda r: r["created_at"], reverse=True)
+            ORDER BY d.created_at DESC,d.id DESC LIMIT ?""", (slug, depth)):
+            rows.append({**dict(row), "row_type": "delivery", "at": moment(row["slot_at"]), "created_at": moment(row["created_at"]),
+                         "order": (moment(row["created_at"]), "delivery", row["id"])})
+        for row in store.db.execute("""SELECT rowid AS rid,* FROM attempt WHERE tenant_slug=? AND state IN ('sent','unknown')
+            ORDER BY updated_at DESC,rowid DESC LIMIT ?""", (slug, depth)):
+            rows.append({**dict(row), "row_type": "attempt", "created_at": moment(row["updated_at"]),
+                         "order": (moment(row["updated_at"]), "attempt", f"{row['rid']:020d}")})
+        rows.sort(key=lambda r: r["order"], reverse=True)
+        rows = rows[(page-1)*PAGE_SIZE:page*PAGE_SIZE + 1]
     elif tab == "deliveries":
         for row in store.db.execute("""SELECT d.*,s.at AS slot_at FROM delivery d JOIN slot s
             ON s.tenant_slug=d.tenant_slug AND s.id=d.slot_id WHERE d.tenant_slug=? AND (?='' OR d.state=?)

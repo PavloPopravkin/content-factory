@@ -1,6 +1,8 @@
 """Page behavior, isolation, read-only rendering, CSP and the sole approval write path."""
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+import asyncio
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -11,14 +13,15 @@ from jinja2 import StrictUndefined
 import pytest
 
 from adminkit import Clock, FOREIGN, NOW, XSS, login, seed, settings, snapshot
+from content_factory import shabbat
 from content_factory.admin import screens, views
 from content_factory.admin.app import PLATFORM_SCREENS, TENANT_SCREENS, create_app
 from content_factory.config import load_tenant
-from content_factory.models import ActivePublisher, Role
+from content_factory.models import ActivePublisher, Result, Role, Slot
 from content_factory.storage import ApprovalDenied, ApprovalError, Store
 
 CSP = ("frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
-       "img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+       "img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
 
 
 @pytest.fixture(scope='module')
@@ -124,7 +127,9 @@ def test_all_gets_are_read_only_even_for_stale_and_unpinned_media(kit, monkeypat
     def forbidden(*args, **kwargs):
         raise AssertionError('GET called a mutating Store method')
 
-    for method in ('check_approval', 'pin_asset', 'register', 'migrate', 'issue_approval_nonce'):
+    # pin_asset stays allowed: the slot sheet hashes copies of the assets in memory; the snapshots below prove that
+    # no digest, row or event is stored by a GET.
+    for method in ('check_approval', 'register', 'migrate', 'issue_approval_nonce'):
         monkeypatch.setattr(Store, method, forbidden)
     original_hash = Store.content_hash
 
@@ -139,6 +144,7 @@ def test_all_gets_are_read_only_even_for_stale_and_unpinned_media(kit, monkeypat
         for url in paths(ids, role):
             response = http.get(url)
             assert response.status_code == 200, (url, response.text)
+            assert 'could not be computed' not in response.text, url  # the hash helpers must not fail silently here
             assert str(path.parent) not in response.text and ids['seed-dir'] not in response.text
         assert snapshot(path) == before
     login(http, clock, 'root', 'platform')
@@ -491,3 +497,191 @@ class TemplateHygiene(HTMLParser):
         for name in attributes:
             if name.startswith('on') or name == 'style':
                 self.errors.append(name)
+
+
+# --- review of T5.2 (cross-family): history cache, media preview, verified hash, event loop, unknown paging ----------
+
+def test_htmx_history_cache_is_off_so_private_pages_never_reach_local_storage(kit):
+    http, _, clock, _ = kit
+    login(http, clock, 'demo-admin')
+    page = http.get('/cf/plan').text
+    config = json.loads(re.search(r"<meta name=\"htmx-config\" content='([^']+)'", page).group(1))
+    assert config['historyCacheSize'] == 0 and config['allowEval'] is False
+    script = (Path(screens.__file__).parent / 'static' / 'admin.js').read_text()
+    assert 'localStorage.removeItem("htmx-history-cache")' in script  # a cache left by an earlier build is dropped
+    htmx = (Path(screens.__file__).parent / 'static' / 'htmx.min.js').read_text()
+    assert 'historyCacheSize<=0){localStorage.removeItem("htmx-history-cache")' in htmx  # size 0 means: nothing is saved
+
+
+def local_media(path, tmp_path, asset_id, name, data, tenant='demo'):
+    """Point an asset of the test copy at a file of its own, so a test can change the bytes."""
+    target = tmp_path / name
+    target.write_bytes(data)
+    with Store(path) as store:
+        asset = store.get_asset(tenant, asset_id)
+        asset.source = str(target)
+        asset.sha256 = None
+        store.update_asset(asset)
+    return target
+
+
+def form_values(html):
+    return {name: value for name, value in re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', html)}
+
+
+def test_media_without_stored_digest_is_approved_from_the_hash_the_sheet_showed(kit, tmp_path):
+    http, path, clock, ids = kit
+    sid, asset_id = ids['demo-unpinned'], ids['demo-unhashed']
+    target = local_media(path, tmp_path, asset_id, 'frame.jpg', b'first frame')
+    csrf = login(http, clock, 'demo-approver')
+    sheet = http.get(f'/cf/approvals/{sid}')
+    form = form_values(sheet.text)
+    with Store(path) as store:
+        expected = store.content_hash(store.get_slot('demo', sid))  # approval's own view: the bytes on disk
+    assert form['content_hash'] == expected
+    assert f'src="/cf/media/{sid}/{asset_id}"' in sheet.text and 'alt="Photo attached to this post"' in sheet.text
+    with Store(path) as store:
+        assert store.approvals('demo', sid) == []  # the GET stored nothing
+    result = http.post(f'/cf/approvals/{sid}/approve', data=form, headers=csrf)
+    assert result.status_code == 200 and 'Approved by' in result.text
+    with Store(path) as store:
+        [record] = store.approvals('demo', sid)
+        assert record.content_hash == expected and store.get_asset('demo', asset_id).sha256 == hashlib.sha256(b'first frame').hexdigest()
+    # The file is replaced after approval: the sheet shows the approval is gone and offers the new hash.
+    target.write_bytes(b'second frame')
+    again = http.get(f'/cf/approvals/{sid}')
+    assert 'data-cf="approve-form"' in again.text and form_values(again.text)['content_hash'] != expected
+    assert http.post(f'/cf/approvals/{sid}/approve', data=form, headers=csrf).status_code == 409  # old card
+    assert http.post(f'/cf/approvals/{sid}/approve', data=form_values(again.text), headers=csrf).status_code == 200
+    with Store(path) as store:
+        assert len(store.approvals('demo', sid)) == 2
+
+
+def test_media_route_serves_only_own_slot_files_of_allowed_types(kit, tmp_path):
+    http, path, clock, ids = kit
+    sid, asset_id = ids['demo-unpinned'], ids['demo-unhashed']
+    local_media(path, tmp_path, asset_id, 'frame.jpg', b'PIXELS')
+    local_media(path, tmp_path, ids['other-unhashed'], 'foreign.jpg', b'FOREIGN-PIXELS', tenant='other')
+    url = f'/cf/media/{sid}/{asset_id}'
+    assert http.get(url).status_code == 401
+    login(http, clock, 'demo-viewer')
+    assert http.get(url).status_code == 403
+    login(http, clock, 'demo-contributor')
+    assert http.get(url).status_code == 403
+    for role in ('admin', 'approver'):
+        login(http, clock, f'demo-{role}')
+        response = http.get(url)
+        assert response.status_code == 200 and response.content == b'PIXELS'
+        assert response.headers['content-type'] == 'image/jpeg' and response.headers['content-disposition'] == 'inline'
+        assert response.headers['cache-control'] == 'no-store' and response.headers['x-content-type-options'] == 'nosniff'
+    missing = http.get(f'/cf/media/{sid}/nope')
+    cases = {'asset of another slot': f'/cf/media/{ids["demo-awaiting"]}/{asset_id}',
+             'foreign slot': f'/cf/media/{ids["other-unpinned"]}/{ids["other-unhashed"]}',
+             'foreign asset in own slot': f'/cf/media/{sid}/{ids["other-unhashed"]}',
+             'remote source': f'/cf/media/{ids["demo-awaiting"]}/{ids["demo-photo"]}'}
+    for label, case in cases.items():
+        response = http.get(case)
+        assert response.status_code == 404 and response.text == missing.text, label
+        assert 'FOREIGN-PIXELS' not in response.text
+    # An extension outside the allow-list is never served, whatever the asset says it is.
+    for name in ('page.svg', 'note.html', 'noext'):
+        local_media(path, tmp_path, asset_id, name, b'<svg onload=alert(1)>')
+        assert http.get(url).status_code == 404, name
+    local_media(path, tmp_path, asset_id, 'clip.mp4', b'not an image')  # a photo asset must not serve a video type
+    assert http.get(url).status_code == 404
+
+
+def test_approval_is_refused_while_a_media_file_cannot_be_shown(kit, tmp_path):
+    http, path, clock, ids = kit
+    sid, asset_id = ids['demo-unpinned'], ids['demo-unhashed']
+    local_media(path, tmp_path, asset_id, 'frame.heic', b'heic')
+    csrf = login(http, clock, 'demo-approver')
+    sheet = http.get(f'/cf/approvals/{sid}')
+    assert 'cannot be shown on this page' in sheet.text and 'data-cf="approve-form"' not in sheet.text
+    assert 'This file cannot be shown here.' in sheet.text
+    before = snapshot(path)
+    fields = {'slot_version': '1', 'content_hash': form_for(path, sid)['content_hash']}
+    with Store(path) as store:
+        fields['content_hash'] = store.content_hash(store.get_slot('demo', sid))
+    response = http.post(f'/cf/approvals/{sid}/approve', data=fields, headers=csrf)
+    assert response.status_code == 409 and 'cannot be shown on this page' in response.text
+    assert snapshot(path) == before
+
+
+def test_remote_media_is_linked_not_embedded(kit):
+    http, _, clock, ids = kit
+    login(http, clock, 'demo-approver')
+    sheet = http.get(f'/cf/approvals/{ids["demo-awaiting"]}').text
+    assert 'href="https://media.test/demo/photo"' in sheet and 'rel="noopener noreferrer"' in sheet
+    assert '<img' not in sheet and 'data-cf="approve-form"' in sheet
+
+
+def test_approval_work_runs_off_the_event_loop(kit, monkeypatch):
+    http, path, clock, ids = kit
+    csrf = login(http, clock, 'demo-approver')
+    seen = {}
+    for name in ('issue_approval_nonce', 'approve'):
+        original = getattr(Store, name)
+
+        def wrapped(self, *args, _original=original, _name=name, **kwargs):
+            try:
+                asyncio.get_running_loop()
+                seen[_name] = 'event loop'
+            except RuntimeError:
+                seen[_name] = 'worker thread'
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Store, name, wrapped)
+    assert post_approval(http, path, ids['demo-awaiting'], csrf).status_code == 200
+    assert seen == {'issue_approval_nonce': 'worker thread', 'approve': 'worker thread'}
+
+
+def test_unknown_tab_pages_cover_every_row_of_both_tables(kit, monkeypatch):
+    _, path, _, ids = kit
+    monkeypatch.setattr(views, 'PAGE_SIZE', 3)
+    with Store(path) as store:
+        channel = store.get_slot('demo', ids['demo-awaiting']).channel_ids[0]
+        for number in range(7):  # more rows than a page in each table, times interleaved and one tie
+            slot = Slot(id=f'page-slot-{number}', tenant_slug='demo', at=NOW+timedelta(days=3+number), kind='post', channel_ids=[channel])
+            store.add_slot(slot)
+            delivery = store.begin_delivery(slot, channel, at=NOW+timedelta(minutes=10*number))
+            store.checkpoint(delivery, Result(state='unknown'))
+            moment = NOW+timedelta(minutes=10*number if number != 3 else 30+0)  # number 3 ties with the delivery above
+            with store.db:
+                store.db.execute('INSERT INTO attempt VALUES(?,?,?,?,?,?,?,?,?)',
+                                 ('demo', slot.id, channel, f'page-attempt-{number}', f'page-post-{number}', 'send', 'unknown',
+                                  moment.isoformat(), (moment+timedelta(minutes=5)).isoformat()))
+        everything = {('delivery', r[0]) for r in store.db.execute("SELECT id FROM delivery WHERE tenant_slug='demo' AND state='unknown'")}
+        everything |= {('attempt', r[0]) for r in store.db.execute(
+            "SELECT postiz_post_id FROM attempt WHERE tenant_slug='demo' AND state IN ('sent','unknown')")}
+        seen, page, times = [], 1, []
+        while True:
+            view = views.journal_view(store, 'demo', {'tab': 'unknown', 'page': str(page)})
+            assert len(view['rows']) <= 3
+            seen += [(r['row_type'], r['id'] if r['row_type'] == 'delivery' else r['postiz_post_id']) for r in view['rows']]
+            times += [r['created_at'] for r in view['rows']]
+            if not view['has_next']:
+                break
+            page += 1
+        assert len(everything) >= 15 and len(seen) == len(set(seen)) == len(everything) and set(seen) == everything
+        assert times == sorted(times, reverse=True)
+
+
+def test_unreadable_media_is_judged_with_the_longer_video_lead(kit, monkeypatch):
+    """When the media cannot be read the kind is unknown; the sheet must not call a post safe on a photo's 15 minutes."""
+    _, path, _, ids = kit
+    with Store(path) as store:
+        data = views.tenant_data(store, 'demo')
+        start = shabbat.check(NOW, data['config']['shabbat_locations']).window.start
+        channel = store.get_slot('demo', ids['demo-awaiting']).channel_ids[0]
+        slot = Slot(id='edge-slot', tenant_slug='demo', at=start-timedelta(minutes=30), kind='post', channel_ids=[channel],
+                    media_ids=[ids['demo-photo']])
+        store.add_slot(slot)
+        assert views.slot_row(store, 'demo', slot, data)['shabbat']['allowed']  # a photo needs a 15 minute lead
+
+        def broken(*args, **kwargs):
+            raise OSError('disk gone')
+
+        monkeypatch.setattr(Store, 'content_hash', broken)
+        row = views.slot_row(store, 'demo', slot, data)
+        assert row['hash_error'] and row['shabbat']['code'] == 'send_deadline' and not row['shabbat']['allowed']

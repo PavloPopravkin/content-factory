@@ -153,7 +153,7 @@ def test_pages_are_not_cacheable_and_only_our_origin_may_frame_them(http):
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["content-security-policy"] == (
             "frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+            "img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
         assert response.headers["referrer-policy"] == "no-referrer"
 
 

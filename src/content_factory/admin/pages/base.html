@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="{{ screen|title }} for the content factory{% if tenant %} of {{ tenant.name }}{% endif %}.">
   <meta name="cf-csrf" content="{{ session.csrf if session else '' }}">
-  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}'>
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0}'>
   <title>{{ screen|title }} | Content factory{% if tenant %} | {{ tenant.name }}{% endif %}</title>
   <link rel="stylesheet" href="/cf/static/admin.css">
   <script src="/cf/static/htmx.min.js" defer></script>

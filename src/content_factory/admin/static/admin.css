@@ -236,6 +236,7 @@ table.data a { font-weight: 500; white-space: nowrap; }
 /* The slot sheet: caption and facts, with the approve panel beside it. */
 .sheet { display: grid; grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem); gap: var(--space-lg); align-items: start; }
 @media (max-width: 60rem) { .sheet { grid-template-columns: minmax(0, 1fr); } }
+.media-preview { display: block; max-width: 100%; max-height: 28rem; border-radius: var(--radius); background: var(--color-paper-3); }
 .caption { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; max-width: 70ch; }
 .approve { display: grid; gap: var(--space-sm); }
 .chips { display: flex; flex-wrap: wrap; gap: var(--space-2xs); }

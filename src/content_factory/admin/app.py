@@ -39,7 +39,7 @@ PLATFORM_SCREENS = ("bots", "tenants")
 
 
 CSP = ("frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
-       "img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+       "img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
 
 
 def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastAPI | None = None,

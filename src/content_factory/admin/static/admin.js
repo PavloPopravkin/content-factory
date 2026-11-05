@@ -3,6 +3,15 @@
 (function () {
   "use strict";
 
+  // htmx keeps snapshots of visited pages in localStorage (one origin for every Postiz user of this browser). A page
+  // of this admin is private to one session, so the cache is off (historyCacheSize 0 in base.html: Back asks the
+  // server again, with the current cookie) and a cache left by an earlier build is dropped here.
+  try {
+    localStorage.removeItem("htmx-history-cache");
+  } catch (error) {
+    // Storage may be blocked; there is then nothing to clear.
+  }
+
   var meta = document.querySelector('meta[name="cf-csrf"]');
   var csrf = meta ? meta.getAttribute("content") : "";
 
