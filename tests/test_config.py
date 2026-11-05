@@ -223,6 +223,31 @@ def test_paired_optional_fields(tenant, extra):
     assert Tenant.model_validate({**dump(tenant), **paired}).postiz_org_id == "org-1"
 
 
+def postiz_tenant(tenant, **changes):
+    data = dump(tenant)
+    data["channels"][0].update(publisher="postiz", secret_ref="DEMO_POSTIZ_KEY")
+    data.update(changes)
+    return data
+
+
+def test_postiz_channels_use_the_tenants_own_organisation_key(tenant):
+    own = {"postiz_org_id": "org-1", "postiz_api_key_ref": "DEMO_POSTIZ_KEY"}
+    assert Tenant.model_validate(postiz_tenant(tenant, **own)).postiz_org_id == "org-1"
+    # No organisation declared: the channel would publish with whatever key its secret_ref names.
+    with pytest.raises(ValueError, match="require postiz_org_id"):
+        Tenant.model_validate(postiz_tenant(tenant))
+    # Another tenant's key on this tenant's channel is refused before any request is built.
+    with pytest.raises(ValueError, match=r"\['demo-feed'\] must use secret_ref OTHER_ORG_KEY"):
+        Tenant.model_validate(postiz_tenant(tenant, postiz_org_id="org-1", postiz_api_key_ref="OTHER_ORG_KEY"))
+    # Channels of other publishers are not bound to the Postiz key.
+    data = postiz_tenant(tenant, **own)
+    data["channels"].append({**data["channels"][0], "id": "tg", "publisher": "dry", "secret_ref": "TG_TOKEN"})
+    assert len(Tenant.model_validate(data).channels) == 2
+    data["channels"].append({**data["channels"][0], "id": "second-postiz", "secret_ref": "OTHER_ORG_KEY"})
+    with pytest.raises(ValueError, match=r"\['second-postiz'\] must use secret_ref DEMO_POSTIZ_KEY"):
+        Tenant.model_validate(data)
+
+
 def test_postiz_key_is_a_secret_name_not_a_value(tenant):
     with pytest.raises(ValueError):
         Tenant.model_validate({**dump(tenant), "postiz_org_id": "org-1", "postiz_api_key_ref": "abc123-actual-key"})

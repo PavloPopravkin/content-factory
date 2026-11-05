@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from content_factory.models import (ActivePublisher, Attempt, AttemptState, AttemptStep, BotBinding, BotMode,
-                                    IngressKind, IngressUpdate, Kind, Member, Role, State)
+                                    IngressKind, IngressUpdate, Kind, Member, Role, Slot, State)
 from content_factory.planner import admit
 from content_factory.scheduler import tick
 from content_factory.storage import LockedError, Store
@@ -153,6 +153,17 @@ def test_failed_bind_leaves_nothing_behind(store, tenant):
         store.bind_bot(binding([tenant], tenant_slugs=[tenant.slug, "ghost"]))
     assert store.db.execute("SELECT COUNT(*) FROM bot_binding").fetchone()[0] == 0
     assert store.db.execute("SELECT COUNT(*) FROM bot_binding_tenant").fetchone()[0] == 0
+
+
+def test_two_bots_cannot_share_a_webhook_secret(store, tenant):
+    store.bind_bot(binding([tenant]))
+    with pytest.raises(ValueError, match="cannot bind bot"):
+        store.bind_bot(binding([tenant], bot_id="7002", token_ref="OTHER_BOT_TOKEN"))
+    # Steward bots carry no secret, so any number of them coexist.
+    for index in (3, 4):
+        store.bind_bot(binding([tenant], bot_id=f"700{index}", token_ref=f"BOT_{index}", mode=BotMode.STEWARD,
+                               secret_token_ref=None))
+    assert store.db.execute("SELECT COUNT(*) FROM bot_binding").fetchone()[0] == 3
 
 
 @pytest.mark.parametrize("patch,expected", [
@@ -308,22 +319,55 @@ def test_per_channel_cap_blocks_the_second_send(store, tenant, slot, client):
     assert tick(store, tenant, clock=lambda: NOW, client=client).blocked == 1
 
 
+def test_per_channel_cap_counts_each_channels_own_attempt_time(store, tenant, client):
+    """history() dates a multi-channel slot by its first delivery; the cap must date each channel by its own."""
+    tenant.timezone = "UTC"
+    tenant.channels.append(tenant.channels[0].model_copy(update={"id": "second"}))
+    tenant.schedule.per_channel_caps = {"second": 0}
+    store.register(tenant)
+    before_midnight = datetime(2026, 10, 25, 23, 59, tzinfo=timezone.utc)
+    after_midnight = datetime(2026, 10, 26, 0, 1, tzinfo=timezone.utc)
+    store.add_slot(Slot(id="old", tenant_slug=tenant.slug, at=before_midnight, kind=Kind.POST,
+                        channel_ids=["demo-feed", "second"], caption="old"))
+    first = tick(store, tenant, clock=lambda: before_midnight, client=client)
+    assert (first.published, first.blocked) == (1, 1)            # second is held back by its cap of 0
+    tenant.schedule.per_channel_caps = {"second": 1}
+    assert tick(store, tenant, clock=lambda: after_midnight, client=client).published == 1   # second, new day
+    store.add_slot(Slot(id="new", tenant_slug=tenant.slug, at=after_midnight, kind=Kind.STORY,
+                        channel_ids=["second"], caption="new"))
+    again = tick(store, tenant, clock=lambda: after_midnight, client=client)
+    assert (again.published, again.blocked) == (0, 1)            # the cap of 1 for 26 Oct is already used
+    # The same through admit(): the slot-level history alone would date old/second to 25 Oct and miss it.
+    candidate = store.get_slot(tenant.slug, "new").model_copy(update={"at": after_midnight})
+    assert admit(candidate, tenant, store.history(tenant.slug)) == []
+    assert admit(candidate, tenant, store.history(tenant.slug),
+                 channel_attempts=store.channel_attempts(tenant.slug)) == ["daily cap: channel second"]
+
+
 # --- postiz organisation 1:1 -----------------------------------------------------------------------------
 
 def test_one_postiz_org_per_tenant(store, tenant):
-    pair = {"postiz_org_id": "org-1", "postiz_api_key_ref": "DEMO_POSTIZ_KEY"}
-    second_tenant(store, tenant, "alpha", **pair)
-    store.register(store_copy := tenant.model_copy(deep=True))  # the demo tenant, no org: NULLs never collide
+    store.register(store_copy := tenant.model_copy(deep=True))
+    second_tenant(store, tenant, "alpha", postiz_org_id="org-1", postiz_api_key_ref="ALPHA_POSTIZ_KEY")
+    # The demo tenant has no org: NULLs never collide. Another tenant on the same org is refused, whatever its key.
     with pytest.raises(ValueError, match="already bound to another tenant"):
-        second_tenant(store, tenant, "beta", **pair)
+        second_tenant(store, tenant, "beta", postiz_org_id="org-1", postiz_api_key_ref="BETA_POSTIZ_KEY")
     assert store.db.execute("SELECT tenant_slug FROM tenant WHERE postiz_org_id='org-1'").fetchall()[0][0] == "alpha"
     # Re-registering the owner, and moving it to a new org, is fine.
     alpha = store_copy.model_copy(deep=True)
     alpha.slug, alpha.channels[0].id = "alpha", "alpha-feed"
-    alpha.postiz_org_id, alpha.postiz_api_key_ref = "org-2", "DEMO_POSTIZ_KEY"
+    alpha.postiz_org_id, alpha.postiz_api_key_ref = "org-2", "ALPHA_POSTIZ_KEY"
     store.register(alpha)
     assert store.db.execute("SELECT postiz_org_id FROM tenant WHERE tenant_slug='alpha'").fetchone()[0] == "org-2"
     rejected(store, "UPDATE tenant SET postiz_org_id='org-2' WHERE tenant_slug='demo'")
+
+
+def test_two_tenants_cannot_share_one_postiz_key(store, tenant):
+    second_tenant(store, tenant, "alpha", postiz_org_id="org-A", postiz_api_key_ref="SHARED_POSTIZ_KEY")
+    with pytest.raises(ValueError, match="postiz_api_key_ref 'SHARED_POSTIZ_KEY' is already used"):
+        second_tenant(store, tenant, "beta", postiz_org_id="org-B", postiz_api_key_ref="SHARED_POSTIZ_KEY")
+    assert store.db.execute("SELECT COUNT(*) FROM tenant WHERE tenant_slug='beta'").fetchone()[0] == 0
+    second_tenant(store, tenant, "gamma", postiz_org_id="org-C", postiz_api_key_ref="GAMMA_POSTIZ_KEY")
 
 
 # --- ingress_update --------------------------------------------------------------------------------------
@@ -436,6 +480,37 @@ def test_proven_no_effect_frees_the_step(store, known_slot):
         reserve(store, known_slot, attempt_id="a2")
         move(store, "post-1", "a1", "denied")
         move(store, "post-1", "a2", "sent")
+
+
+def test_the_attempt_journal_cannot_be_rewritten_to_free_a_step(store, known_slot):
+    with store.db:
+        reserve(store, known_slot, attempt_id="a1", state=AttemptState.UNKNOWN)
+        reserve(store, known_slot, attempt_id="a2")
+    for sql in (
+        "UPDATE attempt SET state='denied' WHERE attempt_id='a1'",      # unknown is not proven: it cannot be denied
+        "UPDATE attempt SET state='reserved' WHERE attempt_id='a1'",
+        "UPDATE attempt SET state='sent' WHERE attempt_id='a1'",
+        "UPDATE attempt SET postiz_post_id='post-2' WHERE attempt_id='a1'",   # re-keying onto another post
+        "UPDATE attempt SET step='comment' WHERE attempt_id='a1'",
+        "UPDATE attempt SET slot_id='other' WHERE attempt_id='a1'",
+        "UPDATE attempt SET tenant_slug='other' WHERE attempt_id='a1'",
+        "UPDATE attempt SET channel_id='other' WHERE attempt_id='a1'",
+        "UPDATE attempt SET attempt_id='a9' WHERE attempt_id='a1'",
+        "DELETE FROM attempt WHERE attempt_id='a1'",
+        "DELETE FROM attempt WHERE attempt_id='a2'",
+        "UPDATE attempt SET state='done' WHERE attempt_id='a2'",        # reserved never jumps over sent
+    ):
+        rejected(store, sql)
+    assert store.db.execute("SELECT attempt_id,state FROM attempt ORDER BY attempt_id").fetchall()[0][1] == "unknown"
+    with store.db:
+        move(store, "post-1", "a1", "done")                              # the only way out of unknown
+    for state in ("reserved", "sent", "unknown", "denied"):
+        rejected(store, f"UPDATE attempt SET state='{state}' WHERE attempt_id='a1'")
+    with store.db:
+        store.db.execute("UPDATE attempt SET updated_at='later' WHERE attempt_id='a1'")   # bookkeeping stays editable
+        move(store, "post-1", "a2", "denied")
+    for state in ("reserved", "sent", "unknown", "done"):
+        rejected(store, f"UPDATE attempt SET state='{state}' WHERE attempt_id='a2'")
 
 
 def test_other_steps_and_posts_are_independent(store, known_slot):

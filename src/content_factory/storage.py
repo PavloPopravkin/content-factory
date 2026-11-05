@@ -91,19 +91,24 @@ class Store:
         snapshot = {"channels": {"__all__": {"active_publisher"}}}
         try:
             with self.db:
-                self.db.execute("""INSERT INTO tenant(tenant_slug,name,config,postiz_org_id) VALUES(?,?,?,?)
-                    ON CONFLICT(tenant_slug) DO UPDATE SET name=excluded.name,config=excluded.config,
-                    postiz_org_id=excluded.postiz_org_id""",
+                self.db.execute("""INSERT INTO tenant(tenant_slug,name,config,postiz_org_id,postiz_api_key_ref)
+                    VALUES(?,?,?,?,?) ON CONFLICT(tenant_slug) DO UPDATE SET name=excluded.name,
+                    config=excluded.config,postiz_org_id=excluded.postiz_org_id,
+                    postiz_api_key_ref=excluded.postiz_api_key_ref""",
                     (tenant.slug, tenant.name, tenant.model_dump_json(by_alias=True, exclude=snapshot),
-                     tenant.postiz_org_id))
+                     tenant.postiz_org_id, tenant.postiz_api_key_ref))
                 for channel in tenant.channels:
                     self.db.execute("""INSERT INTO channel(tenant_slug,id,config,active_publisher) VALUES(?,?,?,?)
                         ON CONFLICT(tenant_slug,id) DO UPDATE SET config=excluded.config""",
                                     (tenant.slug, channel.id, channel.model_dump_json(exclude={"active_publisher"}),
                                      channel.active_publisher))
         except sqlite3.IntegrityError as exc:
-            if tenant.postiz_org_id and "postiz_org" in str(exc):  # column or index name, by SQLite version
+            message = str(exc)  # SQLite names the column or the index, by version
+            if tenant.postiz_org_id and "postiz_org" in message:
                 raise ValueError(f"postiz_org_id {tenant.postiz_org_id!r} is already bound to another tenant") from exc
+            if tenant.postiz_api_key_ref and ("postiz_api_key_ref" in message or "postiz_key" in message):
+                raise ValueError(
+                    f"postiz_api_key_ref {tenant.postiz_api_key_ref!r} is already used by another tenant") from exc
             raise
 
     def active_publisher(self, tenant: str, channel_id: str) -> ActivePublisher:
@@ -427,6 +432,12 @@ class Store:
     def parts(self, tenant: str, delivery_id: str) -> list[Part]:
         return [Part.model_validate(dict(r)) for r in self.db.execute(
             "SELECT * FROM part WHERE tenant_slug=? AND delivery_id=? ORDER BY rowid", (tenant, delivery_id))]
+
+    def channel_attempts(self, tenant: str) -> list[tuple[str, str, datetime]]:
+        """(slot_id, channel_id, attempted_at) per delivery: a channel's day is its own attempt time, which
+        history() hides by collapsing a slot's deliveries to the earliest one."""
+        return [(r["slot_id"], r["channel_id"], datetime.fromisoformat(r["created_at"])) for r in self.db.execute(
+            "SELECT slot_id,channel_id,created_at FROM delivery WHERE tenant_slug=?", (tenant,))]
 
     def history(self, tenant: str) -> list[Slot]:
         """One slot per attempted publication, at its real attempt time, including uncertain sends."""

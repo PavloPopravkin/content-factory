@@ -121,7 +121,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 if clock() - fresh.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
                     raise PolicyBlocked("maximum lateness exceeded")
                 candidate = fresh.model_copy(update={"at": clock(), "channel_ids": [channel_id]})
-                violations = admit(candidate, tenant, store.history(tenant.slug))
+                violations = admit(candidate, tenant, store.history(tenant.slug),
+                                   channel_attempts=store.channel_attempts(tenant.slug))
                 if violations:
                     raise PolicyBlocked(", ".join(violations))
 

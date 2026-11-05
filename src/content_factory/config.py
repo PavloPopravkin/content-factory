@@ -186,6 +186,15 @@ class Tenant(Model):
             raise ValueError("facts_ref and facts_version go together")
         if (self.postiz_org_id is None) != (self.postiz_api_key_ref is None):
             raise ValueError("postiz_org_id and postiz_api_key_ref go together")
+        # One Postiz organisation per tenant (PLAN section 4 rule 3). The publisher reads only channel.secret_ref,
+        # so it must be the tenant's own organisation key: any other secret could publish into another tenant's org.
+        postiz = [c.id for c in self.channels if c.publisher == "postiz"]
+        if postiz and self.postiz_org_id is None:
+            raise ValueError(f"postiz channels {postiz} require postiz_org_id and postiz_api_key_ref")
+        foreign = [c.id for c in self.channels if c.publisher == "postiz" and c.secret_ref != self.postiz_api_key_ref]
+        if foreign:
+            raise ValueError(f"postiz channels {foreign} must use secret_ref {self.postiz_api_key_ref} "
+                             "(the tenant's organisation key)")
         if self.kind == TenantKind.COMMERCE:
             # A paying client's brand claims are published only after its owner approved every post.
             if self.approval_mode != ApprovalMode.REQUIRED:
