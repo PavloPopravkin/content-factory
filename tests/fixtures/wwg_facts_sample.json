@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "approvedAtUtc": "2026-09-11T13:56:37.000Z",
+  "approvedBy": {"name": "Test Owner"},
+  "contact": {
+    "phone": "(555) 010-0199",
+    "email": "owner@example.test",
+    "website": "https://cleaning.example.test/",
+    "estimateUrl": "https://cleaning.example.test/book/",
+    "publicLocation": "Springfield, IL | The River Valley"
+  },
+  "approvedClaims": {
+    "rating": "5.0",
+    "reviews": "100+ reviews across platforms",
+    "serviceAreaCount": 33,
+    "fullyInsured": true,
+    "backgroundChecked": true,
+    "payAfterClean": true,
+    "freeRecleanWindowHours": 24,
+    "idVerified": true
+  },
+  "approvedStartingPricesUsd": {"standard": 175, "deep": 255, "moveInMoveOut": 255, "recurring": 125},
+  "prohibitedPublicClaims": ["200+ reviews", "bonded", "31 cities", "deep cleaning from $175", "recurring cleaning from $123"],
+  "visualRules": {"caps": "Avoid"},
+  "notes": ["Synthetic sample with the shape of a real approved-business-facts.json."]
+}
