@@ -1,7 +1,7 @@
 """Machine check of docs/automation-inventory.md (PLAN T1.10, 7.1, H10).
 
-It checks the form of the inventory, that its references resolve, and that the scope listed in PLAN 7.1
-is present. It does not prove that any automation stops in the Shabbat window: the tests and manual
+It checks the form of the inventory, that its references resolve, that every row has a test or a manual
+check that names it, and that the scope listed in PLAN 7.1 is present. It does not prove that any automation stops in the Shabbat window: the tests and manual
 checks named in the file's "Проверка" column do that.
 """
 import re
@@ -37,6 +37,12 @@ SCOPE = [
     ("legacy autopost crons", "AP-1", "cron pavel"),
     ("backups", "OPS-1", "pg_dump"),
     ("CI", "OPS-2", "Cron"),
+    # Review findings (cross-family review of T1.10): paths the first draft missed or described wrongly.
+    ("publish gate keeps send_deadline", "CF-1", "send_deadline"),
+    ("Postiz media API and upload-from-url", "PZ-10", "upload-from-url"),
+    ("shutter is an allowlist, not a denylist", "OPS-3", "allowlist"),
+    ("OAuth refresh stays denied until the owner's word", "PZ-5", "До записанного слова"),
+    ("receiver makes Telegram control-plane calls", "ST-1", "setWebhook"),
 ]
 
 
@@ -72,6 +78,12 @@ def test_row_is_complete(row):
         assert "plan:" in check, f"{ident}: a known hole needs a task that closes it"
 
 
+def manual_sections() -> dict[str, str]:
+    text = DOC.read_text(encoding="utf-8")
+    return {m.group(1): m.group(2)
+            for m in re.finditer(r"^\*\*(M\d+)\.(.*?)(?=^\*\*M\d+\.|^## )", text, re.M | re.S)}
+
+
 def plan_task_ids() -> set[str]:
     return set(re.findall(r"^\| (T\d+\.\d+) \|", PLAN.read_text(encoding="utf-8"), re.M))
 
@@ -103,7 +115,45 @@ def test_verification_tokens_resolve(row):
 
 def test_manual_checks_are_all_used_and_defined():
     used = {t[len("manual:"):] for r in ROWS for t in r["cells"][6].split("; ") if t.startswith("manual:")}
-    assert used == manual_ids() == {"M1", "M2", "M3", "M4", "M5"}
+    assert used == manual_ids() == {"M1", "M2", "M3", "M4", "M5", "M6"}
+
+
+def test_every_table_row_of_section_4_is_parsed():
+    text = DOC.read_text(encoding="utf-8")
+    section = text.split("\n## 4. ", 1)[1].split("\n## 5. ", 1)[0]
+    stray = [line[:60] for line in section.splitlines()
+             if line.startswith("| ") and not line.startswith("| ID ") and not ID.match(line[2:].split(" | ", 1)[0])]
+    assert not stray, f"rows the parser silently skips: {stray}"
+
+
+@pytest.mark.parametrize("row", ROWS, ids=lambda r: r["cells"][0])
+def test_row_has_a_test_or_a_manual_check(row):
+    # PLAN T1.10 done criterion: every item has a test or a manual check with a substituted clock.
+    # A promise of the owner task's future test (plan:) is a dependency, not a check.
+    tokens = row["cells"][6].split("; ")
+    assert any(t.startswith(("test:", "manual:")) for t in tokens), f"{row['cells'][0]}: only plan: promises"
+
+
+@pytest.mark.parametrize("row", ROWS, ids=lambda r: r["cells"][0])
+def test_manual_check_names_the_row(row):
+    ident, sections = row["cells"][0], manual_sections()
+    for token in row["cells"][6].split("; "):
+        if token.startswith("manual:"):
+            body = sections[token[len("manual:"):]]
+            assert re.search(rf"(?<![A-Z0-9-]){re.escape(ident)}(?!\d)", body), \
+                f"{ident} cites {token} but that check never names it"
+
+
+@pytest.mark.parametrize("row", ROWS, ids=lambda r: r["cells"][0])
+def test_status_held_needs_a_real_test(row):
+    # "держит" is defined as "code does it now, there is a test"; a manual-only row cannot claim it.
+    if row["cells"][5].startswith("держит"):
+        assert any(t.startswith("test:") for t in row["cells"][6].split("; ")), row["cells"][0]
+
+
+def test_gate_class_separates_partial_effect_from_clean_deferral():
+    gate = next(line for line in DOC.read_text(encoding="utf-8").splitlines() if line.startswith("| GATE |"))
+    assert "`deferred`" in gate and "`unknown`" in gate and "send_deadline" in gate
 
 
 @pytest.mark.parametrize("what,ident,keyword", SCOPE, ids=[s[0] for s in SCOPE])
