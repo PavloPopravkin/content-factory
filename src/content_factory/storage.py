@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -432,10 +433,12 @@ class Store:
         return challenge
 
     def approve(self, tenant: str, slot_id: str, *, actor: str, via: Via | str, nonce: str | None = None,
-                at: datetime | None = None) -> ApprovalRecord:
+                at: datetime | None = None, clock: Callable[[], datetime] | None = None) -> ApprovalRecord:
         """Approve the slot's current content as `actor`, who must be an approver of the tenant.
 
         bot/admin approvals answer a card and must present its nonce. cli/grant approve what is stored now.
+        `at` fixes the moment; `clock` is read at the atomic step instead, after hashing and the writer lock, so a
+        card that expired while the approval waited is refused (a fixed `at` would keep the old moment).
         """
         try:
             via = Via(via)
@@ -455,7 +458,7 @@ class Store:
                 self.db.execute("BEGIN IMMEDIATE")
                 # Decide on the clock at the atomic step: hashing a large file or waiting for the writer lock can
                 # outlive a card, and the journal must show when the approval was actually given.
-                now = at or datetime.now(timezone.utc)
+                now = at or (clock or (lambda: datetime.now(timezone.utc)))()
                 if (self.get_slot(tenant, slot_id) != slot or self.media(slot) != original_media
                         or self.content_hash(slot, media=media) != fingerprint):
                     raise ApprovalError("slot changed during approval; review and approve again")
@@ -565,10 +568,16 @@ class Store:
             self._event(delivery.tenant_slug, "retry_submitting", slot_id=delivery.slot_id, delivery_id=delivery.id)
         return next(d for d in self.deliveries(delivery.tenant_slug, delivery.slot_id) if d.id == delivery.id)
 
-    def cancel(self, tenant: str, slot_id: str) -> None:
+    def cancel(self, tenant: str, slot_id: str, *, expected_version: int | None = None) -> None:
+        """Cancel the slot. With `expected_version` only that version is cancelled: a decision taken on a card
+        must not hit a newer version the approver has not seen."""
         self.get_slot(tenant, slot_id)
         with self.db:
-            self.db.execute("UPDATE slot SET cancelled=1 WHERE tenant_slug=? AND id=?", (tenant, slot_id))
+            changed = self.db.execute(
+                "UPDATE slot SET cancelled=1 WHERE tenant_slug=? AND id=? AND (? IS NULL OR version=?)",
+                (tenant, slot_id, expected_version, expected_version)).rowcount
+            if not changed:
+                raise ApprovalError(f"slot is no longer at version {expected_version}; review the new version")
             self._event(tenant, "slot_cancelled", slot_id=slot_id)
 
     def revise(self, tenant: str, slot_id: str, *, caption: str, at: datetime) -> Slot:

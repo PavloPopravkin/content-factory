@@ -13,7 +13,7 @@ import pytest
 from content_factory import shabbat
 from content_factory.bot import cards as cards_module
 from content_factory.bot.cards import (Action, CardBot, CardCallback, CardHeld, CardInput, CardSendError,
-                                       Cards, CardState, CuratorRequest, Outcome, render)
+                                       Cards, CardState, CuratorRequest, NotDelivered, Outcome, TickReport, render)
 from content_factory.config import Channel
 from content_factory.models import Asset, BotBinding, BotMode, Member, Role, Slot
 from content_factory.storage import Store
@@ -32,7 +32,8 @@ class FakeBot:
     def __init__(self):
         self.calls: list[tuple] = []
         self.messages: list[dict] = []
-        self.fail: set[str] = set()
+        self.fail: set[str] = set()      # raise RuntimeError: Telegram may or may not have delivered
+        self.proven: set[str] = set()    # raise NotDelivered: the bot can prove nothing left
         self._next = 100
 
     def _id(self) -> int:
@@ -42,6 +43,8 @@ class FakeBot:
     def send_previews(self, chat_id, previews):
         if "send_previews" in self.fail:
             raise RuntimeError("telegram down")
+        if "send_previews" in self.proven:
+            raise NotDelivered("telegram refused the request")
         ids = [self._id() for _ in previews]
         self.calls.append(("previews", chat_id, list(previews), ids))
         return ids
@@ -49,6 +52,8 @@ class FakeBot:
     def send_message(self, chat_id, text, *, keyboard=None, reply_to=None):
         if "send_message" in self.fail:
             raise RuntimeError("telegram down")
+        if "send_message" in self.proven:
+            raise NotDelivered("telegram refused the request")
         message = {"chat": chat_id, "text": text, "keyboard": keyboard, "reply_to": reply_to, "id": self._id()}
         self.messages.append(message)
         self.calls.append(("message", message))
@@ -57,11 +62,15 @@ class FakeBot:
     def clear_keyboard(self, chat_id, message_id):
         if "clear_keyboard" in self.fail:
             raise RuntimeError("telegram down")
+        if "clear_keyboard" in self.proven:
+            raise NotDelivered("telegram refused the request")
         self.calls.append(("clear", chat_id, message_id))
 
     def answer_callback(self, query_id, text, *, alert=False):
         if "answer_callback" in self.fail:
             raise RuntimeError("telegram down")
+        if "answer_callback" in self.proven:
+            raise NotDelivered("telegram refused the request")
         self.calls.append(("answer", query_id, text, alert))
 
     def answers(self) -> list[str]:
@@ -189,20 +198,24 @@ def test_nonce_is_bound_to_the_content_hash_and_expires_at_the_slot_time(world):
     assert row["consumed_at"] is None
 
 
-def test_long_media_list_is_capped_at_ten_previews_and_says_so(world):
+def test_every_media_file_is_shown_in_albums_of_ten_before_the_approver_can_approve(world):
     card = world.send(world.slot(utc(9, 18), photos=12))
-    previews = world.bot.calls[0][2]
-    assert len(previews) == 10
-    assert "Медиа: 12 (показаны первые 10)" in world.bot.texts()[0]
-    assert len(card.preview_message_ids) == 10
+    albums = [c for c in world.bot.calls if c[0] == "previews"]
+    assert [len(c[2]) for c in albums] == [10, 2]
+    assert len(card.preview_message_ids) == 12 and "Медиа: 12" in world.bot.texts()[-1]
+    assert "первые" not in world.bot.texts()[-1]
 
 
-def test_text_is_plain_truncated_to_the_telegram_limit_and_never_cuts_the_identifying_lines(world):
-    caption = "<b>*bold*</b> [x](y) " + "word " * 2000
+def test_a_text_that_does_not_fit_the_card_is_sent_whole_before_it_and_the_card_stays_plain(world):
+    caption = "<b>*bold*</b> [x](y) " + "word " * 1999 + "PRIVATE-TAIL"
     card = world.send(world.slot(utc(9, 18), caption=caption))
-    text = world.bot.texts()[0]
-    assert len(text) <= 4096 and "<b>*bold*</b> [x](y)" in text
-    assert text.rstrip().endswith("ответ нужен до пн 09.11 20:00 Kyiv") and f"#{card.short_id}" in text
+    *before, text = world.bot.texts()
+    assert len(text) <= 4096 and all(len(chunk) <= 4096 for chunk in before) and len(before) == 3
+    assert "".join(before).removeprefix("Текст:\n") == caption          # the approver can read every character
+    assert "<b>*bold*</b> [x](y)" in before[0] and "PRIVATE-TAIL" in before[-1] and "PRIVATE-TAIL" not in text
+    assert "весь текст в сообщениях выше" in text and text.rstrip().endswith("ответ нужен до пн 09.11 20:00 Kyiv")
+    assert f"#{card.short_id}" in text and len(card.preview_message_ids) == 2 + 3   # two photos, three text chunks
+    assert world.bot.messages[-1]["keyboard"] and not any(m["keyboard"] for m in world.bot.messages[:-1])
 
 
 def test_two_pages_of_one_network_are_told_apart_by_channel_id(world):
@@ -664,7 +677,7 @@ def test_text_inside_the_window_is_left_for_the_gateway_to_keep(world):
     assert world.say("change it").outcome == Outcome.REQUESTED
 
 
-def test_the_reminder_waits_for_the_end_of_the_window_and_still_goes_out_once(world):
+def test_a_reminder_due_inside_the_window_is_dropped_not_moved(world):
     verdict = window(world, utc(7, 17, 30))
     slot = world.slot(utc(7, 20))                     # reminder due 17:00Z, inside the window; the slot is after it
     assert verdict.resume_at < slot.at
@@ -674,9 +687,10 @@ def test_the_reminder_waits_for_the_end_of_the_window_and_still_goes_out_once(wo
     world.clock.now = utc(7, 17, 30)
     report = world.cards.tick()
     assert (report.reminded, report.held) == (0, 1) and world.bot.calls == []
-    world.clock.now = verdict.resume_at
-    assert world.cards.tick().reminded == 1
-    assert world.cards.tick().reminded == 0 and f"#{card.short_id}" in world.bot.texts()[-1]
+    world.clock.now = verdict.resume_at               # the window is over and the slot still ahead: no late reminder
+    assert world.cards.tick().reminded == 0 and world.bot.calls == []
+    assert len(world.events("card_reminder_dropped")) == 1 and not world.events("card_reminded")
+    assert world.press(card, Action.APPROVE).outcome == Outcome.APPROVED   # the card itself still works
 
 
 def test_expiry_inside_the_window_is_recorded_now_and_announced_after_it(world):
@@ -750,6 +764,218 @@ def test_the_card_table_refuses_a_bot_that_does_not_serve_the_tenant(world):
     with world.store.db:
         world.store.db.execute(row, (slot.id, challenge.nonce, "7002", utc_text(slot.at), utc_text(world.clock())))
     assert world.store.db.execute("SELECT COUNT(*) FROM approval_card").fetchone()[0] == 1
+
+
+# --- cross-family review of T2.2 -------------------------------------------------------------------------------
+
+def second_bot(world, bot_id: str = "7002"):
+    world.store.bind_bot(BotBinding(bot_id=bot_id, token_ref="CF_BOT_TOKEN_2", mode=BotMode.WEBHOOK,
+                                    tenant_slugs=[world.tenant.slug], secret_token_ref="CF_BOT_SECRET_2"))
+    bot = FakeBot()
+    return bot, Cards(world.store, {world.tenant.slug: world.tenant}, bot, world.curator, bot_id=bot_id, clock=world.clock)
+
+
+def test_a_bot_ticks_only_its_own_cards(world):
+    slot = monday_slot(world)
+    card = world.send(slot)
+    other_bot, other_cards = second_bot(world)
+    world.clock.now = utc(9, 15, 30)             # inside the reminder window
+    assert str(other_cards.tick()) == str(TickReport()) and other_bot.calls == []
+    assert world.cards._get(card.card_id).reminder_claimed_at is None   # not burnt by a bot that cannot reach the chat
+    assert world.cards.tick().reminded == 1
+    world.clock.now = utc(9, 18, 1)
+    assert other_cards.tick().expired == 0 and other_bot.calls == []
+    assert world.state(card) == CardState.OPEN
+    assert world.cards.tick().notified == 1 and world.bot.texts()[-1].startswith("Не вышло")
+
+
+def test_closing_a_card_of_another_bot_writes_nothing_through_this_bot(world):
+    slot = monday_slot(world)
+    other_bot, other_cards = second_bot(world)
+    pavel = Member(tenant_slug="demo", tg_user_id=1002, role=Role.APPROVER, display_name="Pavel", language="ru")
+    world.store.add_member(pavel)
+    world.store.add_approver("demo", "tg:1002")
+    mine = world.send(slot)
+    theirs = other_cards.send_card("demo", slot.id, pavel)
+    world.press(mine, Action.APPROVE)
+    assert world.state(theirs) == CardState.SUPERSEDED      # the decision is shared by all bots ...
+    assert not [c for c in world.bot.calls if 1002 in c[1:2] or c[0] == "message" and c[1]["chat"] == 1002]
+    assert other_cards.handle_callback(CardCallback("q2", 1002, 1002, f"cf1:a:{theirs.nonce}")).outcome == Outcome.STALE
+
+
+def test_a_card_can_approve_again_after_the_earlier_approval_went_stale(world):
+    slot = monday_slot(world)
+    world.store.approve(slot.tenant_slug, slot.id, actor=f"tg:{ZHENYA}", via="cli", at=world.clock())
+    swapped = world.store.media(slot)[0]
+    world.store.db.execute("UPDATE asset SET data=json_set(data,'$.source','https://media.test/other.jpg') WHERE id=?",
+                           (swapped.id,))
+    world.store.db.commit()
+    card = world.send(slot)       # the recorded approval no longer covers what is stored
+    assert world.press(card, Action.APPROVE).outcome == Outcome.APPROVED
+    assert len(world.approvals(slot)) == 2 and world.approvals(slot)[-1].via == "bot"
+
+
+def window_start(world) -> datetime:
+    return window(world, utc(7, 12)).window.start    # Friday 6 Nov, 13:57Z
+
+
+def test_a_window_that_opens_after_the_previews_stops_the_card_before_its_buttons(world):
+    start = window_start(world)
+    slot = world.slot(utc(8, 18))
+    world.clock.now = start - timedelta(minutes=5)
+    real = world.bot.send_previews
+
+    def previews_then_window(chat_id, previews):
+        ids = real(chat_id, previews)
+        world.clock.now = start + timedelta(minutes=1)
+        return ids
+
+    world.bot.send_previews = previews_then_window
+    with pytest.raises(CardHeld):
+        world.send(slot)
+    assert world.bot.messages == []                       # no card text, no buttons
+    [row] = world.store.db.execute("SELECT state,card_message_id FROM approval_card").fetchall()
+    assert tuple(row) == ("send_failed", None) and world.events("card_send_held")
+
+
+def test_a_window_that_opens_while_an_approval_is_recorded_silences_the_confirmation(world):
+    start = window_start(world)
+    slot = world.slot(utc(8, 18))
+    world.clock.now = start - timedelta(minutes=2)
+    card = world.send(slot)
+    world.bot.calls.clear()
+    real = world.store.approve
+
+    def approve_then_window(*args, **kwargs):
+        record = real(*args, **kwargs)
+        world.clock.now = start + timedelta(minutes=1)
+        return record
+
+    world.store.approve = approve_then_window
+    assert world.press(card, Action.APPROVE).outcome == Outcome.APPROVED and len(world.approvals(slot)) == 1
+    assert world.bot.calls == [] and len(world.events("card_ui_held")) == 3   # answer, keyboard, confirmation
+
+
+def test_tick_reads_the_window_again_before_each_card(world):
+    start = window_start(world)
+    world.clock.now = utc(6, 9)
+    cards = [world.send(world.slot(utc(6, 16))) for _ in range(2)]      # reminders due 13:00Z, before the window
+    world.bot.calls.clear()
+    world.clock.now = start - timedelta(minutes=27)
+    real = world.bot.send_message
+
+    def message_then_window(chat_id, text, **kwargs):
+        message_id = real(chat_id, text, **kwargs)
+        world.clock.now = start + timedelta(minutes=3)
+        return message_id
+
+    world.bot.send_message = message_then_window
+    report = world.cards.tick()
+    assert (report.reminded, report.held) == (1, 1)
+    assert sum(t.startswith("Напоминание") for t in world.bot.texts()) == 1
+    assert [world.cards._get(c.card_id).reminder_claimed_at is None for c in cards] == [False, True]
+
+
+def test_the_curator_is_not_called_inside_the_window_and_gets_the_request_after_it(world):
+    verdict = window(world, utc(7, 12))
+    slot = world.slot(utc(8, 18))
+    world.clock.now = verdict.window.start - timedelta(minutes=5)
+    card = world.send(slot)
+    world.press(card, Action.EDIT)
+    real = world.bot.send_message
+
+    def message_then_window(chat_id, text, **kwargs):
+        message_id = real(chat_id, text, **kwargs)
+        if text.startswith("Принял"):
+            world.clock.now = verdict.window.start + timedelta(minutes=1)
+        return message_id
+
+    world.bot.send_message = message_then_window
+    assert world.say("change it").outcome == Outcome.REQUESTED
+    assert world.curator.submits == 0 and world.state(card) == CardState.REQUESTED
+    world.clock.now = verdict.resume_at
+    assert world.cards.tick().resubmitted == 1 and world.curator.submits == 1
+
+
+def test_cancel_on_an_old_card_does_not_cancel_a_newer_version(world):
+    slot = monday_slot(world)
+    card = world.send(slot)
+    real, revised = world.cards._settled, []
+
+    def settled_then_revise(card_, now):
+        result = real(card_, now)
+        if not revised:
+            revised.append(world.store.revise(slot.tenant_slug, slot.id, caption="new words", at=slot.at))
+        return result
+
+    world.cards._settled = settled_then_revise
+    result = world.press(card, Action.CANCEL)
+    assert (result.outcome, world.state(card)) == (Outcome.STALE, CardState.SUPERSEDED)
+    assert not world.store.get_slot(slot.tenant_slug, slot.id).cancelled and revised[0].version == 2
+
+
+def test_a_press_that_waits_past_the_deadline_is_refused_and_the_card_expires(world):
+    slot = monday_slot(world)
+    card = world.send(slot)
+    world.clock.now = slot.at - timedelta(seconds=1)
+    real = world.store.approve
+
+    def late(*args, **kwargs):
+        world.clock.now = slot.at + timedelta(seconds=1)      # hashing or the writer lock took two seconds
+        return real(*args, **kwargs)
+
+    world.store.approve = late
+    result = world.press(card, Action.APPROVE)
+    assert (result.outcome, world.state(card)) == (Outcome.EXPIRED, CardState.EXPIRED) and not world.approvals(slot)
+
+
+def test_an_approval_that_lost_the_race_to_an_edit_request_is_journaled(world):
+    slot = monday_slot(world)
+    card = world.send(slot)
+    world.press(card, Action.EDIT)
+    real = world.store.approve
+
+    def edit_first(*args, **kwargs):
+        assert world.say("change it").outcome == Outcome.REQUESTED
+        return real(*args, **kwargs)
+
+    world.store.approve = edit_first
+    result = world.press(card, Action.APPROVE)
+    assert result.outcome == Outcome.ALREADY_HANDLED and len(world.approvals(slot)) == 1
+    assert world.events("card_approved_after_close")[0]["state"] == "requested"
+
+
+def test_an_expiry_notice_the_bot_proves_undelivered_is_tried_again_and_an_unknown_one_is_not(world):
+    card = world.send(monday_slot(world))
+    world.clock.now = utc(9, 18, 1)
+    world.bot.proven = {"send_message"}
+    assert world.cards.tick().notified == 0 and world.events("card_ui_not_delivered")
+    world.bot.proven = set()
+    assert world.cards.tick().notified == 1 and world.bot.texts()[-1].startswith("Не вышло")
+    assert world.cards.tick().notified == 0 and world.state(card) == CardState.EXPIRED
+    other = world.send(world.slot(utc(9, 23)))
+    world.clock.now = utc(9, 23, 1)
+    world.bot.fail = {"send_message"}
+    assert world.cards.tick().notified == 0              # the count says delivered only when Telegram confirmed
+    world.bot.fail = set()
+    assert world.cards.tick().notified == 0 and sum(t.startswith("Не вышло") for t in world.bot.texts()) == 1
+    assert world.state(other) == CardState.EXPIRED       # an unknown result is never repeated blindly
+
+
+def test_a_reminder_the_bot_proves_undelivered_is_tried_again_and_counted_once(world):
+    card = world.send(monday_slot(world))
+    world.clock.now = utc(9, 15, 30)
+    world.bot.proven = {"send_message"}
+    assert world.cards.tick().reminded == 0
+    world.bot.proven = set()
+    assert world.cards.tick().reminded == 1 and f"#{card.short_id}" in world.bot.texts()[-1]
+    assert world.cards.tick().reminded == 0
+    other = world.send(world.slot(utc(9, 19)))
+    world.clock.now = utc(9, 16, 30)
+    world.bot.fail = {"send_message"}
+    assert world.cards.tick().reminded == 0 and world.cards._get(other.card_id).reminder_claimed_at is not None
+    world.bot.fail = set()
+    assert world.cards.tick().reminded == 0                # unknown result: not repeated
 
 
 def utc_text(moment: datetime) -> str:

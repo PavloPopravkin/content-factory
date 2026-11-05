@@ -12,14 +12,19 @@ buttons (Approve, Edit, Replace, Move, Cancel). The rules, all enforced here and
 * Edit, Replace and Move never change the slot here. The approver's text goes to the curator as a
   `CuratorRequest`; the curator revises the slot and the caller issues a new card with a new nonce, which
   supersedes the old one.
-* One reminder 3 hours before the slot, none if the card itself was sent inside that window. No answer by the
-  slot time: the card is `expired`, its buttons are removed and the approver gets one line.
+* One reminder 3 hours before the slot, none if the card itself was sent inside that window or if the reminder
+  would fall inside Shabbat (it is neither sent nor moved). No answer by the slot time: the card is `expired`,
+  its buttons are removed and the approver gets one line.
+* The approver sees everything the approval covers: every media file (albums of 10) and the whole text (a text
+  that does not fit the card goes out in full before it). The hash covers exactly that.
 * Shabbat (7.1): inside the window the bot says nothing. No card, reminder or notice is sent, and a button press
-  is neither acted on nor answered (the gateway keeps it and may replay it after `resume_at`). An error in the
-  Shabbat check is a deny, never an allow.
+  is neither acted on nor answered (the gateway keeps it and may replay it after `resume_at`). The window is read
+  again right before every outgoing call, not once per handler, so a window that opens halfway stops the next
+  step. An error in the Shabbat check is a deny, never an allow.
 * Journal before the call: the card row, the reminder flag, the expiry-notice flag and the edit request are
   written before the Telegram or curator call, so a crash can lose a message but never repeat one.
   A failed send is never retried blindly: `send_card` fails loudly and the next call issues a fresh nonce.
+  Only a bot that PROVES nothing left (`NotDelivered`) gets its one-shot flag released for another try.
 
 Texts are plain (no parse_mode): a caption full of `<` or `*` cannot change how the card renders.
 The strings below stand in for the i18n files of T2.4.
@@ -44,6 +49,7 @@ REMINDER_BEFORE = timedelta(hours=3)
 MAX_PREVIEWS = 10            # Telegram's album limit
 MAX_INSTRUCTION = 2000       # characters an approver may send to the curator
 TELEGRAM_TEXT_LIMIT = 4096
+SPILL_CHUNK = 4000           # a long text goes out in messages of this size, below the limit
 CALLBACK = re.compile(r"cf1:([aerMc]):([A-Za-z0-9_-]{8,32})")
 
 
@@ -107,6 +113,17 @@ class CardHeld(CardError):
 
 class CardSendError(CardError):
     """Telegram did not confirm the card. It may still be visible; its row is `send_failed` and never reused."""
+
+
+class NotDelivered(Exception):
+    """A CardBot raises this when it can PROVE the message did not leave (refused before the request, 4xx).
+    Any other exception means "unknown": the message may be on the approver's screen and is never repeated."""
+
+
+class Sent(StrEnum):
+    YES = "yes"
+    NO = "no"            # proven: nothing left (held by Shabbat, or the bot said NotDelivered)
+    UNKNOWN = "unknown"  # the call failed in a way that may still have delivered it
 
 
 @dataclass(frozen=True)
@@ -238,8 +255,9 @@ def _card(row: Any) -> Card:
 
 TEXTS: dict[str, dict[str, str]] = {
     "en": {
-        "head": "{tenant} · {kind} · {when}", "channels": "Channels: {names}", "media": "Media: {count}{more}",
-        "more": " (first {shown} shown)", "text": "Text:", "text_for": "Text {names}:", "no_text": "(no text)",
+        "head": "{tenant} · {kind} · {when}", "channels": "Channels: {names}", "media": "Media: {count}",
+        "text": "Text:", "text_for": "Text {names}:", "no_text": "(no text)",
+        "text_above": "(too long for this card, the whole text is in the messages above, {count} characters)",
         "deadline": "#{id} · answer needed before {when}",
         "kind_post": "post", "kind_carousel": "carousel", "kind_reel": "reel", "kind_story": "story",
         "b_approve": "Approve", "b_edit": "Edit text", "b_replace": "Replace media", "b_move": "Move",
@@ -258,8 +276,9 @@ TEXTS: dict[str, dict[str, str]] = {
         "superseded": "Card #{id} is no longer valid.",
     },
     "ru": {
-        "head": "{tenant} · {kind} · {when}", "channels": "Каналы: {names}", "media": "Медиа: {count}{more}",
-        "more": " (показаны первые {shown})", "text": "Текст:", "text_for": "Текст {names}:", "no_text": "(без текста)",
+        "head": "{tenant} · {kind} · {when}", "channels": "Каналы: {names}", "media": "Медиа: {count}",
+        "text": "Текст:", "text_for": "Текст {names}:", "no_text": "(без текста)",
+        "text_above": "(не влезает в карточку, весь текст в сообщениях выше, {count} знаков)",
         "deadline": "#{id} · ответ нужен до {when}",
         "kind_post": "пост", "kind_carousel": "карусель", "kind_reel": "рилс", "kind_story": "сторис",
         "b_approve": "Одобрить", "b_edit": "Поправить текст", "b_replace": "Заменить медиа", "b_move": "Другое время",
@@ -278,8 +297,9 @@ TEXTS: dict[str, dict[str, str]] = {
         "superseded": "Карточка #{id} больше не действует.",
     },
     "uk": {
-        "head": "{tenant} · {kind} · {when}", "channels": "Канали: {names}", "media": "Медіа: {count}{more}",
-        "more": " (показано перші {shown})", "text": "Текст:", "text_for": "Текст {names}:", "no_text": "(без тексту)",
+        "head": "{tenant} · {kind} · {when}", "channels": "Канали: {names}", "media": "Медіа: {count}",
+        "text": "Текст:", "text_for": "Текст {names}:", "no_text": "(без тексту)",
+        "text_above": "(не вміщується в картку, весь текст у повідомленнях вище, {count} знаків)",
         "deadline": "#{id} · відповідь потрібна до {when}",
         "kind_post": "пост", "kind_carousel": "карусель", "kind_reel": "рілс", "kind_story": "сторіс",
         "b_approve": "Схвалити", "b_edit": "Виправити текст", "b_replace": "Замінити медіа", "b_move": "Інший час",
@@ -318,10 +338,6 @@ def _when(moment: datetime, tenant: Tenant, language: str) -> str:
     return f"{WEEKDAYS[_lang(language)][local.weekday()]} {local:%d.%m %H:%M} {city}"
 
 
-def _fit(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
-
-
 def _kind(slot: Slot) -> str:
     return "carousel" if slot.kind == "post" and len(slot.media_ids) > 1 else slot.kind.value
 
@@ -334,10 +350,11 @@ def _keyboard(nonce: str, language: str) -> Keyboard:
             (button(Action.MOVE), button(Action.CANCEL)))
 
 
-def render(tenant: Tenant, slot: Slot, assets: Sequence[Any], card_id_short: str, language: str) -> str:
-    """The card text. One block per distinct channel text (today all channels share the slot caption), so the
-    approver sees exactly which channel carries which words. Telegram's 4096 limit truncates the text, never
-    the identifying lines; a longer text is still fully covered by the hash the approval is bound to."""
+def layout(tenant: Tenant, slot: Slot, assets: Sequence[Any], card_id_short: str, language: str) -> tuple[str, list[str]]:
+    """(card text, messages to send before the card). One block per distinct channel text (today all channels
+    share the slot caption), so the approver sees which channel carries which words. A text that does not fit the
+    4096 limit is sent whole in the messages before the card and the card points to them: the approval covers the
+    whole text and the approver must be able to read all of it."""
     networks = {c.id: NETWORKS.get(c.type, c.id) for c in tenant.channels}
     labels = [networks[c] for c in slot.channel_ids]
     if len(set(labels)) != len(labels):   # two pages of one network: tell them apart by id
@@ -347,19 +364,30 @@ def render(tenant: Tenant, slot: Slot, assets: Sequence[Any], card_id_short: str
                when=_when(slot.at, tenant, language)),
             _t(language, "channels", names=", ".join(by_channel[c] for c in slot.channel_ids))]
     if assets:
-        more = _t(language, "more", shown=MAX_PREVIEWS) if len(assets) > MAX_PREVIEWS else ""
-        head.append(_t(language, "media", count=len(assets), more=more))
+        head.append(_t(language, "media", count=len(assets)))
     foot = _t(language, "deadline", id=card_id_short, when=_when(slot.at, tenant, language))
     groups: dict[str, list[str]] = {}
     for channel_id in slot.channel_ids:
         groups.setdefault(slot.caption, []).append(by_channel[channel_id])
     overhead = len("\n".join([*head, foot])) + 80 * len(groups)
     budget = max(200, (TELEGRAM_TEXT_LIMIT - overhead) // len(groups))
-    body = []
+    body, before = [], []
     for text, names in groups.items():
         title = _t(language, "text") if len(groups) == 1 else _t(language, "text_for", names=", ".join(names))
-        body.append(f"{title}\n{_fit(text, budget) or _t(language, 'no_text')}")
-    return "\n".join([*head, "", *body, "", foot])
+        if len(text) > budget:
+            before += _chunks(f"{title}\n{text}")
+            body.append(f"{title}\n{_t(language, 'text_above', count=len(text))}")
+        else:
+            body.append(f"{title}\n{text or _t(language, 'no_text')}")
+    return "\n".join([*head, "", *body, "", foot]), before
+
+
+def render(tenant: Tenant, slot: Slot, assets: Sequence[Any], card_id_short: str, language: str) -> str:
+    return layout(tenant, slot, assets, card_id_short, language)[0]
+
+
+def _chunks(text: str) -> list[str]:
+    return [text[i:i + SPILL_CHUNK] for i in range(0, len(text), SPILL_CHUNK)]
 
 
 # --- the service ---------------------------------------------------------------------------------------------
@@ -386,7 +414,9 @@ class Cards:
             raise CardError(f"member {to.id} is not an approver of tenant {tenant_slug}")
         if tenant_slug not in self.store.get_bot(self.bot_id).tenant_slugs:
             raise CardError(f"bot {self.bot_id} does not serve tenant {tenant_slug}")
-        slot = self.store.get_slot(tenant_slug, slot_id)
+        # An approval whose content changed silently is dead; reset it now, or the card would be called "approved
+        # elsewhere" at its first press and the approver could never renew it.
+        slot = self.store.check_approval(self.store.get_slot(tenant_slug, slot_id))
         if slot.cancelled or slot.missed:
             raise CardError("slot is cancelled or missed")
         if slot.at <= now:
@@ -406,16 +436,25 @@ class Cards:
                     reminder_claimed_at=None, expiry_notice_claimed_at=None, resolved_at=None, resolved_by=None,
                     instruction=None, attachments=[], curator_submitted_at=None)
         self._insert(card)   # journal before the first Telegram call
-        text = render(tenant, slot, assets, card.short_id, to.language)
-        previews = [MediaPreview(a.kind, a.source) for a in assets[:MAX_PREVIEWS]]
+        text, before = layout(tenant, slot, assets, card.short_id, to.language)
+        previews = [MediaPreview(a.kind, a.source) for a in assets]
         preview_ids: list[int] = []
         try:
-            if previews:
-                preview_ids = list(self.bot.send_previews(card.chat_id, previews))
+            for start in range(0, len(previews), MAX_PREVIEWS):   # every file the approval covers, albums of 10
+                self._gate(tenant)
+                preview_ids += self.bot.send_previews(card.chat_id, previews[start:start + MAX_PREVIEWS])
+            for chunk in before:                                    # the whole text, when the card cannot hold it
+                self._gate(tenant)
+                preview_ids.append(self.bot.send_message(card.chat_id, chunk))
+            self._gate(tenant)
             message_id = self.bot.send_message(card.chat_id, text, keyboard=_keyboard(card.nonce, to.language))
         except Exception as exc:
             self._sql("UPDATE approval_card SET state='send_failed',preview_message_ids=? "
                       "WHERE card_id=? AND state='pending'", json.dumps(preview_ids), card.card_id)
+            if isinstance(exc, CardHeld):   # the window opened halfway: no buttons went out, the caller resumes later
+                self.store.event(tenant_slug, "card_send_held", slot_id=slot_id,
+                                 details={"card_id": card.card_id, "resume_at": utc_text(exc.resume_at) if exc.resume_at else None})
+                raise
             self.store.event(tenant_slug, "card_send_failed", slot_id=slot_id,
                              details={"card_id": card.card_id, "error": repr(exc)})
             raise CardSendError(f"Telegram did not confirm card {card.card_id}: {exc!r}") from exc
@@ -457,7 +496,7 @@ class Cards:
         if action == Action.APPROVE:
             return self._approve(card, tenant, callback, actor, now)
         if action == Action.CANCEL:
-            return self._cancel(card, callback, actor, now)
+            return self._cancel(card, tenant, callback, actor, now)
         return self._await_input(card, action, callback)
 
     def _repeat(self, card: Card, callback: CardCallback) -> Handled:
@@ -499,7 +538,10 @@ class Cards:
 
     def _approve(self, card: Card, tenant: Tenant, callback: CardCallback, actor: str, now: datetime) -> Handled:
         try:
-            self.store.approve(card.tenant_slug, card.slot_id, actor=actor, via=Via.BOT, nonce=card.nonce, at=now)
+            # No fixed `at`: the store reads the clock at its atomic step, after hashing and the writer lock, so a
+            # card that expired while this press waited is refused and the journal shows when it was really given.
+            self.store.approve(card.tenant_slug, card.slot_id, actor=actor, via=Via.BOT, nonce=card.nonce,
+                               clock=self.clock)
         except ApprovalDenied:
             self._answer(card, callback.query_id, "ack_denied", alert=True)
             return Handled(Outcome.NOT_APPROVER, card.card_id, card.state)
@@ -507,9 +549,14 @@ class Cards:
             # Expired, spent by a racing press, or the slot moved under us. Classify from the facts, not the text.
             self.store.event(card.tenant_slug, "card_refused", slot_id=card.slot_id,
                              details={"card_id": card.card_id, "error": str(exc)})
+            now = self.clock()   # the wait may have crossed the deadline; classify on the clock of this moment
             settled = self._settled(card, now) or (CardState.SUPERSEDED, None)
             return self._settle(card, tenant, settled, callback, now)
         if not self._move(card, CardState.APPROVED, frm=LIVE, now=now, actor=actor):
+            # A racing handler closed this card (say, an edit request) between the check and the approval. The
+            # approval stands: this approver pressed Approve on exactly this content. The journal says so.
+            self.store.event(card.tenant_slug, "card_approved_after_close", slot_id=card.slot_id,
+                             details={"card_id": card.card_id, "state": self._get(card.card_id).state.value})
             return self._repeat(self._get(card.card_id), callback)   # a racing press of this card settled it first
         return self._approved(card, tenant, callback)
 
@@ -522,9 +569,14 @@ class Cards:
         self._close_others(card, "AND slot_version=?", (card.slot_version,), reason="approved by another approver")
         return Handled(Outcome.APPROVED, card.card_id, CardState.APPROVED)
 
-    def _cancel(self, card: Card, callback: CardCallback, actor: str, now: datetime) -> Handled:
+    def _cancel(self, card: Card, tenant: Tenant, callback: CardCallback, actor: str, now: datetime) -> Handled:
         # Cancel the slot first: repeating it is harmless, whereas a card marked rejected over a live slot is not.
-        self.store.cancel(card.tenant_slug, card.slot_id)
+        # Only the version this card showed: a revision made meanwhile is not the approver's to cancel.
+        try:
+            self.store.cancel(card.tenant_slug, card.slot_id, expected_version=card.slot_version)
+        except ApprovalError:
+            now = self.clock()
+            return self._settle(card, tenant, self._settled(card, now) or (CardState.SUPERSEDED, None), callback, now)
         if not self._move(card, CardState.REJECTED, frm=LIVE, now=now, actor=actor):
             return self._repeat(self._get(card.card_id), callback)
         self._answer(card, callback.query_id, "ack_rejected")
@@ -598,6 +650,10 @@ class Cards:
         return Handled(Outcome.REQUESTED, card.card_id, CardState.REQUESTED)
 
     def _submit(self, card: Card) -> bool:
+        try:
+            self._gate(self.tenants.get(card.tenant_slug))   # the curator is automation: not inside the window
+        except CardHeld:
+            return False                                      # stays `requested`; tick submits it after the window
         request = CuratorRequest(key=card.nonce, tenant_slug=card.tenant_slug, slot_id=card.slot_id,
                                  slot_version=card.slot_version, content_hash=card.content_hash,
                                  action=card.requested_action, instruction=card.instruction or "",
@@ -618,9 +674,11 @@ class Cards:
         """Run every minute or so. State changes are always recorded; messages go out only outside Shabbat."""
         now = self.clock()
         report = TickReport()
-        rows = self.store.db.execute("""SELECT * FROM approval_card WHERE state IN ('pending','open','awaiting')
+        # Only this bot's cards: another bot's chats are unreachable through this token, and the one-shot flags
+        # below are set before the message, so a foreign tick would burn a reminder that never arrives.
+        rows = self.store.db.execute("""SELECT * FROM approval_card WHERE bot_id=? AND (state IN ('pending','open','awaiting')
             OR (state='expired' AND expiry_notice_claimed_at IS NULL)
-            OR (state='requested' AND curator_submitted_at IS NULL) ORDER BY rowid""").fetchall()
+            OR (state='requested' AND curator_submitted_at IS NULL)) ORDER BY rowid""", (self.bot_id,)).fetchall()
         for row in rows:
             card, tenant = _card(row), self.tenants.get(row["tenant_slug"])
             if tenant is None:
@@ -631,7 +689,7 @@ class Cards:
                     card = self._get(card.card_id)
                     report.expired += card.state == CardState.EXPIRED
                     report.superseded += card.state == CardState.SUPERSEDED
-            if not self._quiet(tenant, now).allowed:
+            if not self._quiet(tenant, self.clock()).allowed:   # fresh: an earlier card of this loop took time
                 report.held += 1
                 continue
             if card.state == CardState.EXPIRED:
@@ -649,25 +707,42 @@ class Cards:
         return self._sql(f"UPDATE approval_card SET {column}=? WHERE card_id=? AND {column} IS NULL",
                          utc_text(now), card.card_id) == 1
 
+    def _release(self, card: Card, column: str, claimed_at: datetime) -> None:
+        """Give a one-shot flag back after PROOF that its message did not leave. Unknown results keep the flag."""
+        self._sql(f"UPDATE approval_card SET {column}=NULL WHERE card_id=? AND {column}=?", card.card_id, utc_text(claimed_at))
+
     def _remind(self, card: Card, tenant: Tenant, now: datetime) -> bool:
         due = card.expires_at - REMINDER_BEFORE
         # A card sent inside the last 3 hours is its own reminder.
-        if card.created_at >= due or now < due or not self._claim(card, "reminder_claimed_at", now):
+        if card.created_at >= due or now < due:
+            return False
+        if not self._quiet(tenant, due).allowed:
+            # PLAN 5.1 / inventory BOT-4: a reminder that falls inside Shabbat is neither sent nor moved.
+            if self._claim(card, "reminder_claimed_at", now):
+                self.store.event(card.tenant_slug, "card_reminder_dropped", slot_id=card.slot_id,
+                                 details={"card_id": card.card_id})
+            return False
+        if not self._claim(card, "reminder_claimed_at", now):
             return False
         self.store.event(card.tenant_slug, "card_reminded", slot_id=card.slot_id, details={"card_id": card.card_id})
         slot = self.store.get_slot(card.tenant_slug, card.slot_id)
-        self._say(card, "reminder", kind=_t(card.language, f"kind_{_kind(slot)}"),
-                  when=_when(slot.at, tenant, card.language), id=card.short_id)
-        return True
+        sent = self._say(card, "reminder", kind=_t(card.language, f"kind_{_kind(slot)}"),
+                         when=_when(slot.at, tenant, card.language), id=card.short_id)
+        if sent == Sent.NO:
+            self._release(card, "reminder_claimed_at", now)
+        return sent == Sent.YES
 
     def _notify_expired(self, card: Card, tenant: Tenant) -> bool:
-        if not self._claim(card, "expiry_notice_claimed_at", self.clock()):
+        claimed_at = self.clock()
+        if not self._claim(card, "expiry_notice_claimed_at", claimed_at):
             return False
         self.store.event(card.tenant_slug, "card_expiry_notified", slot_id=card.slot_id,
                          details={"card_id": card.card_id})
         self._clear(card)
-        self._say(card, "expired", when=_when(card.expires_at, tenant, card.language), id=card.short_id)
-        return True
+        sent = self._say(card, "expired", when=_when(card.expires_at, tenant, card.language), id=card.short_id)
+        if sent == Sent.NO:
+            self._release(card, "expiry_notice_claimed_at", claimed_at)
+        return sent == Sent.YES
 
     # --- internals -----------------------------------------------------------------------------------------
 
@@ -679,11 +754,19 @@ class Cards:
 
     @staticmethod
     def _quiet(tenant: Tenant, now: datetime) -> shabbat.Verdict:
-        """May the bot speak now? Anything but a clean allow is a deny (PLAN 7.1 'Ошибка = запрет')."""
+        """May the bot speak at `now`? Anything but a clean allow is a deny (PLAN 7.1 'Ошибка = запрет')."""
         try:
             return shabbat.check(now, tenant.shabbat_locations)
         except Exception as exc:
             return shabbat.Verdict(False, shabbat.Code.ERR_INTERNAL, f"{type(exc).__name__}: {exc}")
+
+    def _gate(self, tenant: Tenant | None) -> None:
+        """Called right before an outgoing step: the window is read again on the clock of this moment."""
+        if tenant is None:
+            raise CardHeld(shabbat.Verdict(False, shabbat.Code.ERR_INTERNAL, "tenant is not configured here"))
+        verdict = self._quiet(tenant, self.clock())
+        if not verdict.allowed:
+            raise CardHeld(verdict)
 
     def _sql(self, sql: str, *params: Any) -> int:
         with self.store.db:
@@ -726,24 +809,40 @@ class Cards:
         for row in rows:
             other = _card(row)
             if self._move(other, CardState.SUPERSEDED, frm=LIVE, now=self.clock(), actor=reason):
-                self._clear(other)
-                self._say(other, "superseded", id=other.short_id)
+                if other.bot_id == self.bot_id:   # a chat of another bot is not ours to write to; a press there is "stale"
+                    self._clear(other)
+                    self._say(other, "superseded", id=other.short_id)
 
-    def _answer(self, card: Card, query_id: str, key: str, *, alert: bool = False) -> None:
-        self._ui(card, "answer_callback", lambda: self.bot.answer_callback(query_id, _t(card.language, key), alert=alert))
+    def _answer(self, card: Card, query_id: str, key: str, *, alert: bool = False) -> Sent:
+        return self._ui(card, "answer_callback", lambda: self.bot.answer_callback(query_id, _t(card.language, key), alert=alert))
 
-    def _clear(self, card: Card) -> None:
-        if card.card_message_id is not None:
-            self._ui(card, "clear_keyboard", lambda: self.bot.clear_keyboard(card.chat_id, card.card_message_id))
+    def _clear(self, card: Card) -> Sent:
+        if card.card_message_id is None:
+            return Sent.NO
+        return self._ui(card, "clear_keyboard", lambda: self.bot.clear_keyboard(card.chat_id, card.card_message_id))
 
-    def _say(self, card: Card, key: str, **values: Any) -> None:
+    def _say(self, card: Card, key: str, **values: Any) -> Sent:
         text = _t(card.language, key, **values)
-        self._ui(card, "send_message", lambda: self.bot.send_message(card.chat_id, text, reply_to=card.card_message_id))
+        return self._ui(card, "send_message", lambda: self.bot.send_message(card.chat_id, text, reply_to=card.card_message_id))
 
-    def _ui(self, card: Card, what: str, call: Callable[[], Any]) -> None:
-        """A cosmetic call after the decision is recorded: its failure must not undo or repeat the decision."""
+    def _ui(self, card: Card, what: str, call: Callable[[], Any]) -> Sent:
+        """A message to the approver after the decision is recorded: its failure must not undo or repeat the
+        decision. The window is read right before the call; a held call is dropped and journaled, not queued
+        (the durable outbox with HOLD is CF-6, T2.1)."""
+        try:
+            self._gate(self.tenants.get(card.tenant_slug))
+        except CardHeld as held:
+            self.store.event(card.tenant_slug, "card_ui_held", slot_id=card.slot_id,
+                             details={"card_id": card.card_id, "call": what, "code": held.verdict.code.value})
+            return Sent.NO
         try:
             call()
+        except NotDelivered as exc:
+            self.store.event(card.tenant_slug, "card_ui_not_delivered", slot_id=card.slot_id,
+                             details={"card_id": card.card_id, "call": what, "error": repr(exc)})
+            return Sent.NO
         except Exception as exc:
             self.store.event(card.tenant_slug, "card_ui_error", slot_id=card.slot_id,
                              details={"card_id": card.card_id, "call": what, "error": repr(exc)})
+            return Sent.UNKNOWN
+        return Sent.YES
