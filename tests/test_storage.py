@@ -20,8 +20,11 @@ MIGRATIONS = Path(__file__).parents[1] / "migrations"
 # (tenant_slug NULL), and once set it is a composite FK into slot. The bot gateway tables (migration 006) are
 # platform-scoped too: the tenant is unknown until the person chooses it, and the outbox serves a bot, not a
 # tenant. bot_choice names its tenant and so needs no exemption.
+# admin_token_use burns a JWT id before any tenant is known; admin_session.tenant_slug is NULL only for a platform
+# administrator whose Postiz organisation is not a tenant (migration 010).
 PLATFORM_SCOPED = {"bot_binding", "ingress_update", "policy_nonce", "guard_event",
-                   "ingress_raw", "bot_batch", "bot_session", "bot_outbox"}
+                   "ingress_raw", "bot_batch", "bot_session", "bot_outbox",
+                   "admin_token_use", "admin_session"}
 
 
 def test_migrations_wal_idempotence_and_tenant_columns(store):
