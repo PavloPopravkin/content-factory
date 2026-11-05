@@ -75,6 +75,9 @@ def make(store, tenant, tmp_path, approver):
     return create
 
 
+ACCOUNTS = {"page_id": "fb", "ig_id": "ig"}  # what the fixture channels carry as external_id
+
+
 def run(store, tenant, target, now, *, apply=False, **kwargs):
     return bridge.export(store, tenant, target, now=now, apply=apply,
                          channel_map={"wwg-gbp": "gbp"}, **kwargs)
@@ -175,7 +178,8 @@ def test_cli_dry_run_and_apply(store, tenant, target, make, now, tmp_path, capsy
     config.write_text(yaml.safe_dump(tenant.model_dump(mode="json", by_alias=True)))
     (tmp_path / tenant.policy_file).write_text("Only supplied facts.")
     legacy = tmp_path / "legacy.json"
-    write(tmp_path, "legacy.json", {"timezone": tenant.timezone, "channels": ["fb", "ig", "gbp"], "hours": [9, 19]})
+    write(tmp_path, "legacy.json", {"timezone": tenant.timezone, "channels": ["fb", "ig", "gbp"], "hours": [9, 19],
+                                    "facebook": ACCOUNTS})
     real_export = bridge.export
     monkeypatch.setattr(bridge, "export", lambda *a, **kw: real_export(*a, **kw, now=now))
     args = ["--db", str(store.path), "--tenant", str(tmp_path), "--target", str(target),
@@ -193,6 +197,9 @@ def test_cli_dry_run_and_apply(store, tenant, target, make, now, tmp_path, capsy
     assert "no changes" in capsys.readouterr().err
     assert bridge.main(args + ["--map", "broken"]) == 1
     assert "invalid channel map" in capsys.readouterr().err
+    unchecked = [a for a in args if a not in {"--legacy-config", str(legacy)}]
+    assert bridge.main(unchecked + ["--apply"]) == 1
+    assert "--legacy-config" in capsys.readouterr().err
 
 
 def test_channel_ownership_and_mapping(store, tenant, target, make, now):
@@ -209,7 +216,7 @@ def test_channel_ownership_and_mapping(store, tenant, target, make, now):
     plan = bridge.plan_export(store, tenant, target, now=now)
     assert_skip(plan, "yourhelp", "no legacy token")
     assert_skip(bridge.plan_export(store, tenant, target, now=now, channel_map={"wwg-gbp": "bad"}),
-                "yourhelp", "allowed set")
+                "yourhelp", "cannot be exported")
 
 
 @pytest.mark.parametrize("change", ["unapproved", "revise", "bytes", "cancel", "miss", "journal"])
@@ -439,15 +446,21 @@ def test_engine_checks_mirrored(store, tenant, target, make, now, kwargs, reason
 def test_legacy_config_checks(store, tenant, target, make, now, tmp_path):
     make()
     path = tmp_path / "config.json"
-    write(tmp_path, "config.json", {"timezone": tenant.timezone, "channels": ["fb", "ig"], "hours": [11, 19]})
+    write(tmp_path, "config.json", {"timezone": tenant.timezone, "channels": ["fb", "ig"], "hours": [11, 19],
+                                    "facebook": ACCOUNTS})
     conf = bridge.LegacyConfig.load(path)
+    assert (conf.page_id, conf.ig_id) == ("fb", "ig")
     assert_skip(run(store, tenant, target, now, legacy=conf), "one", "legacy hours")
     assert_skip(run(store, tenant, target, now,
-                    legacy=bridge.LegacyConfig(tenant.timezone, ["fb"], (9, 19))), "one", "allowed set")
+                    legacy=bridge.LegacyConfig(tenant.timezone, ["fb"], (9, 19), "fb", "ig")), "one", "allowed set")
     with pytest.raises(ValueError, match="timezone"):
-        run(store, tenant, target, now, legacy=bridge.LegacyConfig("UTC", ["fb", "ig"], (9, 19)))
+        run(store, tenant, target, now, legacy=bridge.LegacyConfig("UTC", ["fb", "ig"], (9, 19), "fb", "ig"))
     path.write_text("{}")
     with pytest.raises(ValueError, match="invalid legacy config"):
+        bridge.LegacyConfig.load(path)
+    write(tmp_path, "config.json", {"timezone": tenant.timezone, "channels": ["fb"], "hours": [9, 19],
+                                    "facebook": {"page_id": 779251798602600}})
+    with pytest.raises(ValueError, match="strings"):
         bridge.LegacyConfig.load(path)
 
 
@@ -583,9 +596,10 @@ def test_reordered_owned_entries_stay_in_place(store, tenant, target, make, now)
 
 
 def test_two_channels_with_one_token_are_skipped(store, tenant, target, make, now):
-    make("double", channels=("wwg-fb", "wwg-ig", "wwg-gbp"))
-    plan = bridge.plan_export(store, tenant, target, now=now, channel_map={"wwg-gbp": "fb"})
-    assert_skip(plan, "double", "one legacy token")
+    tenant.channels.append(tenant.channels[0].model_copy(update={"id": "wwg-fb2"}))
+    store.register(tenant)
+    make("double", channels=("wwg-fb", "wwg-fb2"))
+    assert_skip(run(store, tenant, target, now), "double", "one legacy token")
 
 
 def test_media_needs_a_plain_extension(store, tenant, target, make, now, tmp_path):
@@ -639,3 +653,138 @@ def test_window_opening_during_apply_turns_it_into_withdrawals_only(store, tenan
     assert not plan.additions_allowed and "window changed during apply" in plan.restriction
     assert read(target) == []  # "old" withdrawn, "new" not added although its media was already copied
     assert (target / "media/cf").is_dir()
+
+
+# --- cross-family review of T2.5 (REVIEW-T2.5, findings 1-3 and the clash found while verifying them) ---
+
+def at_lock(monkeypatch, target, action):
+    """Run `action` once, at the moment the bridge takes the engine's plan lock: copying and waiting are over, the
+    bridge is about to write, and another process has just changed the world."""
+    real, done = bridge.fcntl.flock, []
+
+    def hooked(fd, operation):
+        if not done and operation == fcntl.LOCK_EX and Path(getattr(fd, "name", "")) == target / ".plan.lock":
+            done.append(True)
+            action()
+        return real(fd, operation)
+    monkeypatch.setattr(bridge.fcntl, "flock", hooked)
+    return done
+
+
+@pytest.mark.parametrize("change", ["cancel", "revise", "approval_row", "cutover", "bytes_unchanged_new_approval"])
+def test_factory_change_during_apply_is_not_written_back(store, tenant, target, make, now, approver, monkeypatch,
+                                                         change):
+    slot, _ = make("one")
+    steps = {
+        "cancel": lambda: store.cancel(tenant.slug, "one"),
+        "revise": lambda: store.revise(tenant.slug, "one", caption="edited", at=slot.at),
+        "approval_row": lambda: store.db.execute("DELETE FROM approval WHERE tenant_slug=? AND slot_id=?",
+                                                 (tenant.slug, "one")) and store.db.commit(),
+        "cutover": lambda: store.set_active_publisher(tenant.slug, "wwg-fb", ActivePublisher.FACTORY,
+                                                      expected=ActivePublisher.LEGACY_AUTOPOST),
+        "bytes_unchanged_new_approval": lambda: store.approve(tenant.slug, "one", actor=approver, via=Via.CLI),
+    }
+    done = at_lock(monkeypatch, target, steps[change])
+    plan = run(store, tenant, target, now, apply=True)
+    assert done
+    if change == "bytes_unchanged_new_approval":
+        # Re-approving the same version and content changes nothing the plan holds: still exported.
+        assert [s["id"] for s in plan.slots] == ["one"]
+        return
+    # The slot is not written in any form; for a cutover that also means the channel the factory now owns is not
+    # exported (the slot would otherwise narrow to wwg-ig, an entry nobody approved in that shape).
+    assert plan.slots == []
+    assert "one" not in read(target, "approvals.json", {})
+    assert read(target, default=[]) == []
+    assert any(d.slot_id == "one" and d.action == "skip" for d in plan.decisions), plan.decisions
+
+
+def test_stale_entry_already_in_the_plan_is_withdrawn_under_the_lock(store, tenant, target, make, now, monkeypatch):
+    make("one")
+    run(store, tenant, target, now, apply=True)
+    assert len(read(target)) == 1
+    at_lock(monkeypatch, target, lambda: store.cancel(tenant.slug, "one"))
+    plan = run(store, tenant, target, now, apply=True)
+    assert read(target) == [] and read(target, "approvals.json") == {}
+    assert any(d.slot_id == "one" and d.action == "withdraw" and "cancelled" in d.reason for d in plan.decisions)
+
+
+def test_freed_id_without_copied_media_is_not_written(store, tenant, target, make, now, monkeypatch):
+    make("one")
+    foreign = {"id": "one", "caption": "someone else's slot"}
+    write(target, "slots.json", [foreign])
+    # The other writer drops its entry after the bridge planned (and so did not copy media for "one").
+    at_lock(monkeypatch, target, lambda: write(target, "slots.json", []))
+    plan = run(store, tenant, target, now, apply=True)
+    assert read(target) == [] and read(target, "approvals.json", {}) == {}
+    assert not (target / "media/cf").exists()
+    assert any(d.slot_id == "one" and d.action == "skip" and "media not copied" in d.reason for d in plan.decisions)
+    # The next run starts from the freed id, copies the media and exports a complete entry.
+    plan = run(store, tenant, target, now, apply=True)
+    entry = read(target)[0]
+    assert entry["id"] == "one" and all((target / f).is_file() for f in entry["files"])
+
+
+def test_map_cannot_retarget_a_typed_channel(store, tenant, target, make, now):
+    def mapped(**channel_map):
+        return bridge.plan_export(store, tenant, target, now=now, channel_map=channel_map)
+    make("fb-only", channels=("wwg-fb",))
+    assert_skip(mapped(**{"wwg-fb": "ig"}), "fb-only", "cannot be exported")
+    make("ig-only", channels=("wwg-ig",))
+    assert_skip(mapped(**{"wwg-ig": "gbp"}), "ig-only", "cannot be exported")
+    make("tg-as-fb", channels=("wwg-gbp",))
+    assert_skip(mapped(**{"wwg-gbp": "fb"}), "tg-as-fb", "cannot be exported")
+    plan = mapped(**{"wwg-fb": "fb", "wwg-ig": "ig", "wwg-gbp": "gbp"})
+    assert {s["id"]: s["channels"] for s in plan.slots} == {"fb-only": ["fb"], "ig-only": ["ig"], "tg-as-fb": ["gbp"]}
+
+
+@pytest.mark.parametrize("page_id, ig_id, bad", [("other-page", "ig", "wwg-fb"), ("fb", "other-ig", "wwg-ig"),
+                                                  (None, "ig", "wwg-fb"), ("fb", None, "wwg-ig")])
+def test_channel_account_must_be_the_one_the_engine_publishes_to(store, tenant, target, make, now,
+                                                                 page_id, ig_id, bad):
+    make("one", channels=("wwg-fb", "wwg-ig"))
+    legacy = bridge.LegacyConfig(tenant.timezone, ["fb", "ig", "gbp"], (9, 19), page_id, ig_id)
+    plan = run(store, tenant, target, now, legacy=legacy)
+    assert_skip(plan, "one", f"channel {bad} account differs")
+
+
+def test_clashing_slots_do_not_both_lose(store, tenant, target, make, now):
+    tenant.schedule.min_gap_minutes = 120
+    store.register(tenant)
+    make("late", at=datetime(2026, 11, 9, 17, tzinfo=timezone.utc))
+    make("early", at=datetime(2026, 11, 9, 16, tzinfo=timezone.utc))
+    plan = run(store, tenant, target, now, apply=True)
+    assert [s["id"] for s in plan.slots] == ["early"]
+    assert_skip(plan, "late", "minimum gap")
+
+
+def test_daily_cap_keeps_the_first_slot(store, tenant, target, make, now):
+    tenant.schedule.daily_caps = {kind: 1 for kind in Kind}
+    store.register(tenant)
+    make("b", at=datetime(2026, 11, 9, 18, tzinfo=timezone.utc))
+    make("a", at=datetime(2026, 11, 9, 16, tzinfo=timezone.utc))
+    plan = run(store, tenant, target, now)
+    assert [s["id"] for s in plan.slots] == ["a"]
+    assert_skip(plan, "b", "daily cap")
+
+
+def test_exported_slot_is_not_pulled_by_a_new_earlier_clash(store, tenant, target, make, now):
+    tenant.schedule.min_gap_minutes = 120
+    store.register(tenant)
+    make("held", at=datetime(2026, 11, 9, 17, tzinfo=timezone.utc))
+    run(store, tenant, target, now, apply=True)
+    make("newcomer", at=datetime(2026, 11, 9, 16, tzinfo=timezone.utc))
+    plan = run(store, tenant, target, now, apply=True)
+    assert [s["id"] for s in plan.slots] == ["held"]
+    assert_skip(plan, "newcomer", "minimum gap")
+    store.cancel(tenant.slug, "held")
+    plan = run(store, tenant, target, now, apply=True)
+    assert [s["id"] for s in plan.slots] == ["newcomer"]
+
+
+def test_a_slot_that_will_not_go_out_takes_no_room(store, tenant, target, make, now):
+    tenant.schedule.min_gap_minutes = 120
+    store.register(tenant)
+    make("unapproved", at=datetime(2026, 11, 9, 16, tzinfo=timezone.utc), approve=False)
+    make("approved", at=datetime(2026, 11, 9, 17, tzinfo=timezone.utc))
+    assert [s["id"] for s in run(store, tenant, target, now).slots] == ["approved"]

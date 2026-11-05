@@ -10,10 +10,14 @@ Guarantees, each proved by tests/test_bridge_legacy.py:
     included); any exception while evaluating Shabbat or policy denies (fail closed);
   * derivatives are copied to immutable sha256 paths (mode 0444, never overwritten, verified while copying), and
     the entry carries the factory approval hash (`cf.hash`);
+  * the legacy network of a channel follows from its factory type and, with a legacy config, from the account id the
+    channel is configured with (both are inside the approval hash), never from a free-form mapping;
   * dry-run (the default) writes nothing, not even a lock file or a journal row, and prints a diff; an empty diff
     means the engine's plan is already as the factory wants it;
   * apply journals in the factory event log before touching `target`, takes the engine's own `.plan.lock`, re-reads
-    the three files under it and writes `approvals.json` before `slots.json`, only the files that changed;
+    the three files AND the factory facts (cancel, revision, live approval, channel owner) under it, and writes
+    `approvals.json` before `slots.json`, only the files that changed; it never writes an entry whose files are
+    not on disk;
   * inside the Shabbat window, past a deadline, or when the window cannot be computed, apply only WITHDRAWS: a
     factory cancel or edit still reaches the legacy plan, nothing new is added or copied;
   * entries without this tenant's `cf` marker, entries malformed, and ids present in `state.json` are never touched.
@@ -48,6 +52,10 @@ from ..storage import Store
 CONTENT = ("at", "kind", "channels", "files", "caption", "ig_caption", "gbp_summary")
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TOKENS = {"fb", "ig", "gbp"}
+# The factory has a channel type for Facebook and Instagram only. Any other type reaches the engine as Google Business
+# Profile and only through an explicit `--map` (PLAN section 8 adds the type; until then DEBT.md).
+TYPED_TOKEN = {"fb_page": "fb", "ig": "ig"}
+UNTYPED_TOKEN = "gbp"
 Desired = dict[str, tuple[dict, str]]
 
 
@@ -60,12 +68,19 @@ class LegacyConfig:
     timezone: str
     channels: list[str]
     hours: tuple[float, float]
+    # The accounts the engine publishes to (`facebook.page_id`, `facebook.ig_id` of its tenant config).
+    page_id: str | None = None
+    ig_id: str | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> LegacyConfig:
         try:
             value = json.loads(Path(path).read_text(encoding="utf-8"))
-            result = cls(value["timezone"], value["channels"], tuple(value["hours"]))
+            facebook = value.get("facebook") or {}
+            result = cls(value["timezone"], value["channels"], tuple(value["hours"]),
+                         facebook.get("page_id"), facebook.get("ig_id"))
+            if any(i is not None and not isinstance(i, str) for i in (result.page_id, result.ig_id)):
+                raise ValueError("facebook ids must be strings")
             ZoneInfo(result.timezone)
             if (not isinstance(result.channels, list) or not result.channels
                     or any(c not in TOKENS for c in result.channels)
@@ -74,7 +89,7 @@ class LegacyConfig:
                            for h in result.hours) or result.hours[0] > result.hours[1]):
                 raise ValueError("invalid channels or hours")
             return result
-        except (KeyError, TypeError, ValueError) as exc:
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid legacy config {path}: {exc}") from exc
 
 
@@ -227,15 +242,58 @@ def _destination(target: Path, relative: str) -> Path:
     return path
 
 
-def _entry(store: Store, tenant: Tenant, slot: Slot, existing: list[Slot], target: Path,
-           legacy: LegacyConfig | None, channel_map: dict[str, str]) -> tuple[dict, list[MediaCopy]] | None:
-    channels = []
+def _approval_required(tenant: Tenant, slot: Slot) -> bool:
+    return tenant.approval.mode == "manual" or slot.kind in tenant.approval.require_for_kinds
+
+
+def _tokens(store: Store, tenant: Tenant, slot: Slot, channel_map: dict[str, str],
+            legacy: LegacyConfig | None) -> list[str]:
+    """Engine channel tokens of the slot's legacy-owned channels, in channel order.
+
+    The token is a function of the channel type, so the approval hash (which holds the channel config) also covers
+    where the content goes. A `--map` entry can only name the one token its type allows; with a legacy config the
+    account of the channel must be the one the engine publishes to."""
+    tokens = []
     for cid in slot.channel_ids:
-        if store.active_publisher(tenant.slug, cid) == ActivePublisher.LEGACY_AUTOPOST:
-            token = channel_map.get(cid, {"fb_page": "fb", "ig": "ig"}.get(tenant.channel(cid).type))
-            if token is None:
-                raise ValueError(f"no legacy token for channel {cid}")
-            channels.append(token)
+        if store.active_publisher(tenant.slug, cid) != ActivePublisher.LEGACY_AUTOPOST:
+            continue
+        channel = tenant.channel(cid)
+        token = channel_map.get(cid, TYPED_TOKEN.get(channel.type))
+        if token is None:
+            raise ValueError(f"no legacy token for channel {cid}")
+        if token != TYPED_TOKEN.get(channel.type, UNTYPED_TOKEN):
+            raise ValueError(f"channel {cid} of type {channel.type} cannot be exported as {token!r}")
+        if legacy is not None and token in {"fb", "ig"}:
+            account = legacy.page_id if token == "fb" else legacy.ig_id
+            if account is None or account != channel.external_id:
+                raise ValueError(f"channel {cid} account differs from the legacy {token} account")
+        tokens.append(token)
+    return tokens
+
+
+def _stale(store: Store, tenant: Tenant, entry: dict, channel_map: dict[str, str],
+           legacy: LegacyConfig | None) -> str | None:
+    """Factory facts that may have changed since planning, read again under the plan lock (cancel, revision, live
+    approval, channel owner). Database reads only: media bytes were verified when they were copied. Errors deny."""
+    mark = entry["cf"]
+    try:
+        slot = store.get_slot(tenant.slug, entry["id"])
+        if slot.cancelled or slot.missed:
+            return "slot cancelled" if slot.cancelled else "slot missed"
+        if slot.version != mark["version"] or slot.approved_hash != mark["hash"]:
+            return "slot changed since planning"
+        if _approval_required(tenant, slot) and not (slot.approved_version == slot.version and store._journaled(slot)):
+            return "approval is no longer live"
+        if _tokens(store, tenant, slot, channel_map, legacy) != entry["channels"]:
+            return "channel ownership changed since planning"
+    except Exception as exc:  # noqa: BLE001 - the plan must not keep what cannot be re-proved
+        return f"recheck failed: {type(exc).__name__}: {exc}"
+    return None
+
+
+def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], target: Path,
+           legacy: LegacyConfig | None, channel_map: dict[str, str]) -> tuple[dict, list[MediaCopy]] | None:
+    channels = _tokens(store, tenant, slot, channel_map, legacy)
     if not channels:
         return None
     if slot.cancelled or slot.missed:
@@ -244,12 +302,12 @@ def _entry(store: Store, tenant: Tenant, slot: Slot, existing: list[Slot], targe
         raise ValueError("invalid legacy slot id")
     if len(set(channels)) != len(channels):
         raise ValueError("two channels map to one legacy token: the engine would publish twice")
-    approval_required = tenant.approval.mode == "manual" or slot.kind in tenant.approval.require_for_kinds
+    approval_required = _approval_required(tenant, slot)
     # Cheap field check first; hashing every media file of every unapproved or old slot on each run is waste.
     if approval_required and not (slot.approved_version == slot.version and slot.approved_hash is not None):
         raise ValueError("approval required for current version")
     try:
-        violations = planner.admit(slot, tenant, existing)
+        violations = planner.admit(slot, tenant, competing)
     except Exception as exc:
         raise ValueError(f"policy evaluation failed: {exc}") from exc
     if violations:
@@ -339,21 +397,28 @@ def plan_export(store: Store, tenant: Tenant, target: str | Path, *, now: dateti
     current = _read(target)
     allowed, restriction = _shabbat(now, tenant, None)
     desired, media, rejected = {}, {}, {}
-    existing = store.slots(tenant.slug)
-    for slot in existing:
+    # Caps and gaps are judged in precedence order, so two slots that clash never both lose: what the engine already
+    # holds (plan or state.json) comes first, then the earlier time. A slot that will not go out takes nobody's room.
+    held = set(current[2]) | {_identity(e) for e in current[0] if _owned(e, tenant.slug)}
+    ranked = sorted(store.slots(tenant.slug), key=lambda s: (s.id not in held, s.at.astimezone(timezone.utc), s.id))
+    out: set[str] = set()
+    for index, slot in enumerate(ranked):
         if slot.id in current[2]:
             # Include a frozen decision even if the engine has already removed its plan entry.
             rejected[slot.id] = "present in state.json"
             continue
         try:
-            mapped = _entry(store, tenant, slot, existing, target, legacy, channel_map or {})
+            competing = [s for s in ranked[:index] if s.id not in out]
+            mapped = _entry(store, tenant, slot, competing, target, legacy, channel_map or {})
             if mapped is not None:
                 entry, media[slot.id] = mapped
                 desired[slot.id] = entry, legacy_fingerprint(entry)
         except (ValueError, OSError) as exc:
             rejected[slot.id] = str(exc)
+            out.add(slot.id)
         except Exception as exc:  # noqa: BLE001 - one broken slot must not stop the withdrawal of the others
             rejected[slot.id] = f"{type(exc).__name__}: {exc}"
+            out.add(slot.id)
     return _assemble(target, desired, media, current, tenant.slug, allowed, "" if allowed else restriction, rejected)
 
 
@@ -440,8 +505,24 @@ def export(store: Store, tenant: Tenant, target: str | Path, *, apply: bool = Fa
             if allowed:
                 allowed, restriction = _shabbat(now if now is not None else datetime.now(timezone.utc), tenant, None)
                 restriction = "" if allowed else f"window changed during apply: {restriction}"
-            applied = _assemble(plan.target, desired, plan.media, _read(plan.target), tenant.slug,
-                                allowed, restriction, rejected)
+            # Copying and waiting for the lock take time: a cancel, revision, lost approval or cutover of a channel
+            # that happened meanwhile must not be written back as if it were still approved.
+            for sid, (entry, _) in list(desired.items()):
+                reason = _stale(store, tenant, entry, channel_map or {}, legacy)
+                if reason:
+                    del desired[sid]
+                    rejected[sid] = reason
+            current = _read(plan.target)
+            applied = _assemble(plan.target, desired, plan.media, current, tenant.slug, allowed, restriction, rejected)
+            # An id that was blocked at planning time (and so never copied) may have been freed by another writer.
+            unready = {d.slot_id for d in applied.decisions if d.action in {"export", "update"}
+                       and not all(_destination(plan.target, m.relative).is_file() for m in plan.media[d.slot_id])}
+            if unready:
+                for sid in unready:
+                    del desired[sid]
+                    rejected[sid] = "media not copied: the id was blocked when the export was planned"
+                applied = _assemble(plan.target, desired, plan.media, current, tenant.slug,
+                                    allowed, restriction, rejected)
             journal(applied)
             if applied.current_approvals != applied.approvals:
                 _save(plan.target / "approvals.json", applied.approvals)
@@ -462,6 +543,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.apply and not args.legacy_config:
+            raise ValueError("--apply needs --legacy-config: the engine's own config says which accounts it publishes to")
         mapping = {}
         for item in args.map:
             cid, sep, token = item.partition("=")
