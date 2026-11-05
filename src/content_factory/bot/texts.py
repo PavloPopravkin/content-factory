@@ -1,0 +1,45 @@
+"""The bot's own phrases, three languages. T2.4 replaces this with the YAML catalogue; keys stay the same.
+
+Counts are put after a colon ("Прийнято файлів: 12") so no phrase needs a plural form.
+"""
+
+TEXTS: dict[str, dict[str, str]] = {
+    "uk": {
+        "choose_tenant": "Для кого ці матеріали?",
+        "tenant_chosen": "Гаразд, це для {tenant}.",
+        "ack_media": "Прийнято файлів: {n}. Чекаю ще, зберу пост після {minutes} хв тиші.",
+        "ack_text": "Записала підпис.",
+        "ack_voice": "Голосове записала.",
+        "viewer": "У вас немає права надсилати матеріали.",
+        "only_one_tenant": "У вас лише один проєкт: {tenant}.",
+        "file_too_large": "Файл завеликий для бота (понад {mb} МБ), його поки не прийняла.",
+        "hello": "Надсилайте фото, відео, голосові й текст. Змінити проєкт: /tenant",
+    },
+    "ru": {
+        "choose_tenant": "Для кого эти материалы?",
+        "tenant_chosen": "Хорошо, это для {tenant}.",
+        "ack_media": "Принято файлов: {n}. Жду ещё, соберу пост после {minutes} мин тишины.",
+        "ack_text": "Записала подпись.",
+        "ack_voice": "Голосовое записала.",
+        "viewer": "У вас нет права присылать материалы.",
+        "only_one_tenant": "У вас только один проект: {tenant}.",
+        "file_too_large": "Файл слишком большой для бота (больше {mb} МБ), пока не принят.",
+        "hello": "Присылайте фото, видео, голосовые и текст. Сменить проект: /tenant",
+    },
+    "en": {
+        "choose_tenant": "Who are these materials for?",
+        "tenant_chosen": "Got it, this is for {tenant}.",
+        "ack_media": "Files received: {n}. Waiting for more; I will build the post after {minutes} min of quiet.",
+        "ack_text": "Caption saved.",
+        "ack_voice": "Voice note saved.",
+        "viewer": "You are not allowed to send materials.",
+        "only_one_tenant": "You have only one project: {tenant}.",
+        "file_too_large": "The file is too large for the bot (over {mb} MB) and was not accepted yet.",
+        "hello": "Send photos, videos, voice notes and text. Change project: /tenant",
+    },
+}
+
+
+def text(language: str, key: str, **params: object) -> str:
+    """Phrase in the person's language; an unknown language falls back to English, an unknown key is a bug."""
+    return (TEXTS.get(language) or TEXTS["en"])[key].format(**params)

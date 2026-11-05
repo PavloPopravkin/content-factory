@@ -1,0 +1,335 @@
+"""Durable intake of Telegram updates (PLAN 5 "Вход надёжный", changelog H14, T2.7).
+
+Two phases, so that nothing Telegram sent can be lost to a bug or a crash after the ACK:
+
+1. `persist()`: the update and its raw body are written in one transaction, then the webhook answers 2xx. A repeated
+   delivery (same bot_id + update_id) is recognised by the primary key and does nothing else.
+2. `assign()` (called by the gateway, once per row, in one transaction with the replies it causes): the item joins a
+   batch of its person. `processed_at` marks it done; a row without it is picked up again after a restart.
+
+Joining a batch (the rules that make an album, a late note and a late voice one batch):
+* an album part (same `media_group_id`) follows the batch of the first part, even if the person has since switched
+  tenant or the batch is already `ready` (unless the curator took it);
+* anything else joins the person's current batch while the silence (45 min, Shabbat shifted) has not ended,
+  otherwise it opens a new batch, which asks for the tenant again if the person has several;
+* never a batch of a tenant the person may no longer send to (role lowered to viewer, membership removed): such a
+  batch is closed for the current item and a late album part starts a batch of its own.
+
+Media download is a third, later step (`materialize`): it needs the network, so it never runs inside the Shabbat
+window, and one update produces at most one Asset (the Asset id is derived from bot_id + update_id).
+"""
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+import json
+import logging
+from pathlib import Path
+import sqlite3
+from typing import Any
+import uuid
+
+from ..models import Asset, IngressKind, Member
+from ..shabbat import Verdict
+from ..storage import Store
+from .dbutil import immediate, parse_stamp, stamp
+from .sessions import OPEN, Batch, BatchState, Choice, Sessions
+from .telegram_io import MAX_DOWNLOAD_BYTES, FileTooLarge, Rejected, TelegramIO, WindowClosed
+
+log = logging.getLogger(__name__)
+
+RETRY_AFTER_S = 60  # a media download that failed for an unknown reason is tried again no sooner than this
+EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/heic": ".heic", "image/webp": ".webp",
+              "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm"}
+
+
+@dataclass(frozen=True)
+class FileRef:
+    file_id: str
+    kind: str                 # photo | video | voice
+    size: int | None = None
+    width: int | None = None
+    height: int | None = None
+    duration: float | None = None
+    mime: str | None = None
+
+
+@dataclass(frozen=True)
+class Parsed:
+    update_id: int
+    kind: IngressKind
+    tg_user_id: int
+    chat_id: int
+    message_id: int | None = None
+    media_group_id: str | None = None
+    text: str = ""                    # message text, or the caption of a file
+    file: FileRef | None = None
+    callback_id: str | None = None
+    callback_data: str | None = None
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _file(message: dict[str, Any]) -> FileRef | None:
+    """The one file of a message that the factory can use. Unsupported attachments are not files (None)."""
+    def ref(obj: Any, kind: str) -> FileRef | None:
+        if not isinstance(obj, dict) or not isinstance(obj.get("file_id"), str) or not obj["file_id"]:
+            return None
+        duration = obj.get("duration")
+        return FileRef(obj["file_id"], kind, _int(obj.get("file_size")), _int(obj.get("width")), _int(obj.get("height")),
+                       float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
+                       obj.get("mime_type") if isinstance(obj.get("mime_type"), str) else None)
+
+    photos = [p for p in message.get("photo") or [] if isinstance(p, dict)]
+    if photos:  # Telegram sends the same picture in several sizes; the biggest is the original
+        return ref(max(photos, key=lambda p: (_int(p.get("file_size")) or 0, (_int(p.get("width")) or 0) * (_int(p.get("height")) or 0))), "photo")
+    for field_name, kind in (("video", "video"), ("video_note", "video"), ("animation", "video"),
+                             ("voice", "voice"), ("audio", "voice")):
+        if field_name in message:
+            return ref(message[field_name], kind)
+    document = message.get("document")
+    mime = document.get("mime_type") if isinstance(document, dict) else None
+    if isinstance(mime, str) and mime.startswith(("image/", "video/")):
+        return ref(document, "photo" if mime.startswith("image/") else "video")
+    return None
+
+
+def parse_update(update: Any) -> Parsed | None:
+    """Read what the factory needs from a Telegram update. None = not for us (group chat, edit, bot, unsupported)."""
+    if not isinstance(update, dict) or _int(update.get("update_id")) is None:
+        return None
+    update_id = update["update_id"]
+    query = update.get("callback_query")
+    if isinstance(query, dict):
+        sender, message = query.get("from"), query.get("message")
+        chat = message.get("chat") if isinstance(message, dict) else None
+        user = _int(sender.get("id")) if isinstance(sender, dict) and not sender.get("is_bot") else None
+        data = query.get("data")
+        if user is None or not isinstance(query.get("id"), str) or not isinstance(data, str):
+            return None
+        if isinstance(chat, dict) and chat.get("type") != "private":
+            return None
+        chat_id = _int(chat.get("id")) if isinstance(chat, dict) else None
+        return Parsed(update_id, IngressKind.CALLBACK, user, chat_id if chat_id is not None else user,
+                      message_id=_int(message.get("message_id")) if isinstance(message, dict) else None,
+                      callback_id=query["id"], callback_data=data)
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return None
+    sender, chat = message.get("from"), message.get("chat")
+    if not isinstance(sender, dict) or sender.get("is_bot") or not isinstance(chat, dict) or chat.get("type") != "private":
+        return None
+    user, chat_id = _int(sender.get("id")), _int(chat.get("id"))
+    if user is None or chat_id is None:
+        return None
+    text = message.get("text") or message.get("caption") or ""
+    text = text if isinstance(text, str) else ""
+    file = _file(message)
+    group = message.get("media_group_id")
+    common = dict(update_id=update_id, tg_user_id=user, chat_id=chat_id, message_id=_int(message.get("message_id")),
+                  text=text, file=file, media_group_id=str(group) if isinstance(group, (str, int)) and group else None)
+    if file is not None:
+        return Parsed(kind=IngressKind.VOICE if file.kind == "voice" else IngressKind.MEDIA, **common)
+    if text.strip():
+        return Parsed(kind=IngressKind.TEXT, **common)
+    return None
+
+
+@dataclass(frozen=True)
+class IngressRow:
+    bot_id: str
+    update_id: int
+    tenant_slug: str | None
+    tg_user_id: int
+    kind: str
+    batch_id: str | None
+    ts: datetime
+    processed_at: datetime | None
+    media_error: str | None
+
+
+def _ingress(r: sqlite3.Row) -> IngressRow:
+    return IngressRow(r["bot_id"], r["update_id"], r["tenant_slug"], r["tg_user_id"], r["kind"], r["batch_id"],
+                      parse_stamp(r["ts"]), parse_stamp(r["processed_at"]) if r["processed_at"] else None,
+                      r["media_error"])
+
+
+@dataclass(frozen=True)
+class Assignment:
+    batch: Batch
+    opened: bool = False          # this item opened a new batch
+    choices: list[Choice] = field(default_factory=list)  # tenant buttons to show (empty: no question needed now)
+
+
+@dataclass
+class MaterializeReport:
+    created: list[str] = field(default_factory=list)                   # asset ids
+    rejected: list[tuple[IngressRow, str]] = field(default_factory=list)  # (row, reason): permanent, person is told
+    blocked: bool = False                                                # the Shabbat gate closed during the run
+
+
+def asset_id(bot_id: str, update_id: int) -> str:
+    """Same update, same Asset id: a second download attempt can never make a second Asset."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"cf-tg:{bot_id}:{update_id}"))
+
+
+class Ingress:
+    def __init__(self, store: Store, sessions: Sessions) -> None:
+        self.store, self.db, self.sessions = store, store.db, sessions
+        self._retry_at: dict[tuple[str, int], datetime] = {}
+
+    # --- phase one: before the ACK ---------------------------------------------------------------------------
+
+    def persist(self, bot_id: str, parsed: Parsed, body: str, ts: datetime) -> bool:
+        """Write the update. False if this (bot, update_id) was already stored: a repeated webhook delivery."""
+        with immediate(self.db):
+            added = self.db.execute("""INSERT INTO ingress_update(bot_id,update_id,tg_user_id,message_id,media_group_id,
+                    kind,raw_ref,ts) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot_id,update_id) DO NOTHING""",
+                                    (bot_id, parsed.update_id, parsed.tg_user_id, parsed.message_id, parsed.media_group_id,
+                                     parsed.kind.value, f"ingress_raw:{bot_id}:{parsed.update_id}", stamp(ts))).rowcount
+            if added:
+                self.db.execute("INSERT INTO ingress_raw(bot_id,update_id,body) VALUES(?,?,?)",
+                                (bot_id, parsed.update_id, body))
+        return bool(added)
+
+    # --- phase two: batches ----------------------------------------------------------------------------------
+
+    def pending(self) -> list[IngressRow]:
+        """Stored but not yet processed, in the order Telegram numbered them."""
+        return [_ingress(r) for r in self.db.execute(
+            "SELECT * FROM ingress_update WHERE processed_at IS NULL ORDER BY bot_id,update_id")]
+
+    def row(self, bot_id: str, update_id: int) -> IngressRow:
+        r = self.db.execute("SELECT * FROM ingress_update WHERE bot_id=? AND update_id=?", (bot_id, update_id)).fetchone()
+        if r is None:
+            raise ValueError(f"update {bot_id}/{update_id} not found")
+        return _ingress(r)
+
+    def raw(self, row: IngressRow) -> Any:
+        r = self.db.execute("SELECT body FROM ingress_raw WHERE bot_id=? AND update_id=?",
+                            (row.bot_id, row.update_id)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def finish(self, row: IngressRow, *, at: datetime, error: str | None = None) -> None:
+        with immediate(self.db):
+            self.db.execute("UPDATE ingress_update SET processed_at=?,process_error=? WHERE bot_id=? AND update_id=?",
+                            (stamp(at), error, row.bot_id, row.update_id))
+
+    def assign(self, row: IngressRow, parsed: Parsed, eligible: Sequence[Member]) -> Assignment:
+        """Put the item into a batch (see the module docstring). The time is the item's own arrival time."""
+        at, bot_id, user = row.ts, row.bot_id, row.tg_user_id
+        s = self.sessions
+        with immediate(self.db):
+            s.touch_chat(bot_id, user, parsed.chat_id, at)
+            allowed = {m.tenant_slug for m in eligible}
+            current = s.current(bot_id, user)
+            if current is not None and (at >= current.expires_at  # the silence ended before this item arrived
+                                        or (current.tenant_slug is not None and current.tenant_slug not in allowed)):
+                s.close(current, at)
+                current = None
+            batch = None
+            if parsed.media_group_id:
+                group = s.batch_of_group(bot_id, user, parsed.media_group_id)
+                if group is not None and group.tenant_slug is not None and group.tenant_slug not in allowed:
+                    group = None
+                if group is not None and group.state in OPEN:
+                    batch = group
+                elif group is not None and group.state == BatchState.READY:
+                    batch = s.reopen(group, at)  # None if the curator already took it: then it is a new batch
+            opened = False
+            if batch is None:
+                batch = current if current is not None else s.open_batch(bot_id, user, parsed.chat_id, eligible, at)
+                opened = current is None
+            takes_next = opened or (current is not None and batch.batch_id == current.batch_id)
+            batch = s.slide(batch, at, current=takes_next)
+            choices = s.issue_choices(batch, eligible) if batch.state == BatchState.CHOOSING and not s.live_choices(batch, at) else []
+            self.db.execute("UPDATE ingress_update SET batch_id=?,tenant_slug=? WHERE bot_id=? AND update_id=?",
+                            (batch.batch_id, batch.tenant_slug, bot_id, row.update_id))
+        return Assignment(batch, opened, choices)
+
+    # --- phase three: files ----------------------------------------------------------------------------------
+
+    def materialize(self, bot_id: str, *, io: TelegramIO, media_dir: Path, gate: Callable[[str, datetime], Verdict],
+                    clock: Callable[[], datetime]) -> MaterializeReport:
+        """Download the files of processed media updates whose tenant is known and make one Asset of each.
+
+        Never starts a download while the gate is closed or unreadable (PASSIVE contract: file_id stays stored,
+        getFile happens after the window). Safe to run again and again, and from two processes."""
+        report = MaterializeReport()
+        rows = self.db.execute("""SELECT * FROM ingress_update WHERE bot_id=? AND kind='media' AND tenant_slug IS NOT NULL
+            AND processed_at IS NOT NULL AND media_error IS NULL AND asset_id IS NULL ORDER BY ts,update_id""",
+                               (bot_id,)).fetchall()
+        for r in rows:
+            row = _ingress(r)
+            made = asset_id(bot_id, row.update_id)
+            if self.db.execute("SELECT 1 FROM asset WHERE id=?", (made,)).fetchone():
+                self._link(row, made)  # a crash between the Asset and this link: finish the link, make nothing new
+                continue
+            now = clock()
+            if self._retry_at.get((bot_id, row.update_id), now) > now:
+                continue
+            if not self._allowed(gate, bot_id, now):
+                report.blocked = True
+                break
+            self._fetch(row, io, media_dir, report, now, allow=lambda: self._allowed(gate, bot_id, clock()))
+            if report.blocked:
+                break
+        return report
+
+    @staticmethod
+    def _allowed(gate: Callable[[str, datetime], Verdict], bot_id: str, now: datetime) -> bool:
+        try:
+            return gate(bot_id, now).allowed
+        except Exception:  # fail closed
+            return False
+
+    def _fetch(self, row: IngressRow, io: TelegramIO, media_dir: Path, report: MaterializeReport, now: datetime,
+               *, allow: Callable[[], bool]) -> None:
+        parsed = parse_update(self.raw(row))
+        file = parsed.file if parsed else None
+        if file is None or row.tenant_slug is None:
+            self._reject(row, "no file in the update", report)
+            return
+        if file.size is not None and file.size > MAX_DOWNLOAD_BYTES:
+            self._reject(row, "too_large", report)
+            return
+        suffix = EXTENSIONS.get(file.mime or "", ".jpg" if file.kind == "photo" else ".mp4")
+        dest = media_dir / row.tenant_slug / f"{row.bot_id}-{row.update_id}{suffix}"
+        try:
+            io.download(row.bot_id, file.file_id, dest, allow=allow)
+        except WindowClosed:  # the window opened during the download: the file waits, nothing is wrong with it
+            report.blocked = True
+            return
+        except FileTooLarge:
+            self._reject(row, "too_large", report)
+            return
+        except Rejected as exc:
+            if exc.retry_after is not None or exc.code == 429:  # rate limited: the file is fine, ask again later
+                self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=(exc.retry_after or RETRY_AFTER_S) + 1)
+                return
+            self._reject(row, f"rejected: {exc}"[:200], report)
+            return
+        except Exception as exc:  # unknown: try again later, not in a tight loop
+            log.warning("media download %s/%s failed: %s", row.bot_id, row.update_id, type(exc).__name__)
+            self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=RETRY_AFTER_S)
+            return
+        asset = Asset(id=asset_id(row.bot_id, row.update_id), tenant_slug=row.tenant_slug, source=str(dest), kind=file.kind,
+                      width=file.width, height=file.height, duration=file.duration)
+        try:
+            self.store.add_asset(asset)
+            report.created.append(asset.id)
+        except sqlite3.IntegrityError:
+            pass  # another process made this very Asset a moment ago
+        self._link(row, asset.id)
+
+    def _link(self, row: IngressRow, made: str) -> None:
+        with immediate(self.db):
+            self.db.execute("UPDATE ingress_update SET asset_id=? WHERE bot_id=? AND update_id=?",
+                            (made, row.bot_id, row.update_id))
+
+    def _reject(self, row: IngressRow, reason: str, report: MaterializeReport) -> None:
+        with immediate(self.db):
+            self.db.execute("UPDATE ingress_update SET media_error=? WHERE bot_id=? AND update_id=?",
+                            (reason, row.bot_id, row.update_id))
+        report.rejected.append((row, reason))
