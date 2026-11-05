@@ -350,6 +350,40 @@ def test_margins_only_widen():
     assert check(at, [KYIV], margin_before_min=10).code is Code.OK
 
 
+@pytest.mark.parametrize("bad", [False, 0, 5, 3.5, "", "kyiv", b"", {}, {"name": "kyiv"}])
+def test_locations_that_are_not_a_list_deny_with_a_location_error(bad):
+    """A falsy non-list (a config that lost its places) must not read as 'no tenant places' and pass."""
+    verdict = check(parse("2026-11-01T12:00:00Z"), bad)
+    assert (verdict.allowed, verdict.code) == (False, Code.ERR_BAD_LOCATION)
+    # review T1.1 #2: inside the Kyiv window a lost tenant config must not fall back to the Spain-only baseline
+    assert not check(parse("2026-11-06T14:30:00Z"), bad, "video")
+
+
+def test_verdict_truthiness_follows_allowed():
+    """A caller who writes `if check(...):` must get False on every deny, errors included."""
+    assert check(parse("2026-11-01T12:00:00Z"), [KYIV])
+    assert not check(parse("2026-11-06T17:00:00Z"), [KYIV])
+    assert not check(parse("2026-11-06T17:00:00"), [KYIV])
+
+
+def test_huge_margin_is_an_error_not_a_silent_cut():
+    """union_windows sees the last and the next Friday only, so a margin of a week would be cut back to ~6 days
+    and `margin_after_min` would quietly under-apply: the module refuses it and denies."""
+    at = parse("2026-11-13T10:00:00Z")  # a week after the Kyiv window of 2026-11-06 closed
+    for kwargs in ({"margin_after_min": 8 * 24 * 60}, {"margin_before_min": 8 * 24 * 60}):
+        verdict = check(at, [KYIV], **kwargs)
+        assert (verdict.allowed, verdict.code) == (False, Code.ERR_BAD_INPUT), kwargs
+    edge = shabbat.MAX_MARGIN_MIN
+    assert check(at, [KYIV], margin_after_min=edge).code is not Code.ERR_BAD_INPUT
+    assert check(at, [KYIV], margin_after_min=edge + 1).code is Code.ERR_BAD_INPUT
+    with pytest.raises(ShabbatError) as caught:
+        Location("x", 1, 1, "UTC", pad_min=edge + 1)
+    assert caught.value.code is Code.ERR_BAD_INPUT
+    # the widest allowed request still holds: margin + pad stay under the six days the candidate Fridays cover
+    wide = Location("wide", KYIV.lat, KYIV.lon, KYIV.tz, pad_min=edge)
+    assert check(parse("2026-11-09T12:00:00Z"), [wide], margin_after_min=edge).code is Code.IN_WINDOW
+
+
 def test_lead_widens_but_never_narrows():
     start = window_for(KYIV, date(2026, 11, 6)).start
     at = start - timedelta(minutes=75)
@@ -428,6 +462,23 @@ def test_cli_process_never_exits_zero_on_trouble():
     assert run("--at", "garbage") == 9
     assert run("--media", "audio") == 2, "argparse error is not an allow"
     assert run("--no-such-flag") == 2
+
+
+def test_cli_empty_at_is_an_error_not_now(capsys):
+    """review T1.1 #4: `--at "$AT"` with AT unset must not silently check the current time."""
+    assert main(["--at", ""]) == 9
+    assert json.loads(capsys.readouterr().out)["code"] == "error_bad_input"
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+    done = subprocess.run([sys.executable, "-m", "content_factory.shabbat", "--at", ""], env=env, capture_output=True)
+    assert done.returncode == 9 and b'"allowed": false' in done.stdout
+
+
+def test_date_line_locations_are_refused_on_purpose():
+    """Apia is UTC+13 at longitude -171.75: its civil Friday is the solar Thursday sunset() would compute. Without
+    the tz/longitude check the 'Friday' window would sit on Saturday evening (checked by hand)."""
+    apia = {"name": "apia", "lat": -13.83, "lon": -171.75, "tz": "Pacific/Apia"}
+    verdict = check(parse("2026-11-01T12:00:00Z"), [apia])
+    assert (verdict.allowed, verdict.code) == (False, Code.ERR_BAD_TZ)
 
 
 def test_cli_without_tzdata_cannot_allow():

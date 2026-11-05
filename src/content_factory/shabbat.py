@@ -33,8 +33,11 @@ from .solar import sunset
 
 PRE_MIN = 30    # window opens this long before Friday sunset
 POST_MIN = 70   # and closes this long after Saturday sunset (40 tzeit + 30 reserve)
-LEAD_MIN = {"photo": 15, "video": 60}  # send_deadline lead; text-only posts use "photo"
+LEAD_MIN = {"photo": 15, "video": 60}  # send_deadline lead; media=None is an instant action with lead 0
 TZ_LON_TOLERANCE_DEG = 60  # a tz whose UTC offset is further from the longitude than this is a config error
+# A margin or pad above this is a config error. `union_windows` looks only at the last and the next Friday of a
+# location, which is exact while margin + pad stays under ~6 days; a wider request would be silently cut back.
+MAX_MARGIN_MIN = 2 * 24 * 60
 
 
 class Code(StrEnum):
@@ -61,6 +64,12 @@ def _int_min(name: str, value: Any) -> int:
     return value
 
 
+def _margin(name: str, value: Any) -> int:
+    if _int_min(name, value) > MAX_MARGIN_MIN:
+        raise ShabbatError(Code.ERR_BAD_INPUT, f"{name} must not exceed {MAX_MARGIN_MIN} minutes, got {value!r}")
+    return value
+
+
 def _number(name: str, value: Any, low: float, high: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
         raise ShabbatError(Code.ERR_BAD_LOCATION, f"{name} must be a number in [{low}, {high}], got {value!r}")
@@ -81,9 +90,11 @@ class Location:
             raise ShabbatError(Code.ERR_BAD_LOCATION, f"location name must be a non-empty string, got {self.name!r}")
         _number("lat", self.lat, -90, 90)
         _number("lon", self.lon, -180, 180)
-        _int_min("pad_min", self.pad_min)
+        _margin("pad_min", self.pad_min)
         zone = self.zone
-        # The tz picks the local Friday. A tz on another continent silently picks the wrong day.
+        # The tz picks the local Friday. A tz on another continent silently picks the wrong day. The plain (not
+        # circular) difference is deliberate: across the date line (Apia UTC+13 at longitude -171.75) the civil date
+        # and the solar date that sunset() takes differ by one day, the window would land on Saturday evening.
         offsets = {zone.utcoffset(datetime(2026, month, 15)) for month in (1, 7)}
         if all(abs(off.total_seconds() / 240 - self.lon) > TZ_LON_TOLERANCE_DEG for off in offsets):
             raise ShabbatError(Code.ERR_BAD_TZ, f"tz {self.tz} does not fit longitude {self.lon} of {self.name}")
@@ -115,6 +126,10 @@ class Verdict:
     send_deadline: datetime | None = None  # next window start minus lead (allowed verdicts only)
     resume_at: datetime | None = None      # first instant this action may run again (denied by Shabbat only)
 
+    def __bool__(self) -> bool:
+        # `if check(...):` must not read a deny as true: a plain dataclass instance is always truthy
+        return self.allowed
+
     @property
     def is_error(self) -> bool:
         return self.code.value.startswith("error_")
@@ -143,8 +158,8 @@ def window_for(location: Location, friday: date, *, margin_before_min: int = 0, 
     """Window of one location for the Friday `friday` (a calendar date in that location). Margins only widen."""
     if isinstance(friday, datetime) or not isinstance(friday, date) or friday.weekday() != 4:
         raise ShabbatError(Code.ERR_BAD_INPUT, f"window_for needs a Friday date, got {friday!r}")
-    before = max(PRE_MIN, _int_min("margin_before_min", margin_before_min)) + location.pad_min
-    after = max(POST_MIN, _int_min("margin_after_min", margin_after_min)) + location.pad_min
+    before = max(PRE_MIN, _margin("margin_before_min", margin_before_min)) + location.pad_min
+    after = max(POST_MIN, _margin("margin_after_min", margin_after_min)) + location.pad_min
     friday_sunset = sunset(friday, location.lat, location.lon)
     saturday_sunset = sunset(friday + timedelta(days=1), location.lat, location.lon)
     if friday_sunset is None or saturday_sunset is None:  # polar day or night: no sunset, no guess
@@ -236,6 +251,8 @@ def _check(at: Any, locations: Iterable[Any] | None, media: str | None, margin_b
     if media is not None and media not in LEAD_MIN:
         raise ShabbatError(Code.ERR_BAD_INPUT, f"media must be one of {sorted(LEAD_MIN)} or None, got {media!r}")
     lead = timedelta(minutes=max(LEAD_MIN.get(media, 0), _int_min("lead_min", lead_min)))
+    if locations is not None and (isinstance(locations, (str, bytes, Mapping)) or not isinstance(locations, Iterable)):
+        raise ShabbatError(Code.ERR_BAD_LOCATION, f"locations must be a list of places or None, got {locations!r}")
     places = tuple(dict.fromkeys([*(_coerce(item) for item in locations or ()), *PLATFORM_LOCATIONS]))
 
     windows = union_windows(at, places, margin_before_min=margin_before_min, margin_after_min=margin_after_min)
@@ -267,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="tenant location on top of the platform baseline; repeatable")
     args = parser.parse_args(argv)
     try:
-        at = datetime.fromisoformat(args.at) if args.at else datetime.now(timezone.utc)
+        at = datetime.now(timezone.utc) if args.at is None else datetime.fromisoformat(args.at)  # --at '' is an error
         verdict = check(at, [PRESETS[name] for name in args.preset], args.media)
     except ValueError as exc:
         verdict = _deny(Code.ERR_BAD_INPUT, f"cannot read --at: {exc}")
