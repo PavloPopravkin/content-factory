@@ -11,10 +11,11 @@ import pytest
 from typer.testing import CliRunner
 
 from content_factory.cli import app
-from content_factory.library.catalog import SAME_AS, available_assets, ensure_digest, published_asset_ids, stats
+from content_factory.library.catalog import (SAME_AS, available_assets, ensure_digest, ensure_digests,
+                                             published_asset_ids, stats)
 from content_factory.library.history import import_history
 from content_factory.library.import_manifest import import_manifest
-from content_factory.models import Asset, AssetOrigin, Result, Slot, State
+from content_factory.models import Asset, AssetOrigin, Part, Result, Slot, State
 from content_factory.storage import Store
 
 ASSET_DATE = 1696338854687
@@ -298,7 +299,7 @@ def test_history_import_matches_media_preserves_metadata_and_is_idempotent(store
     write_history(tmp_path, posts)
     again = import_history(store, "demo", export_path)
     assert (again.posts, again.added, again.existing, again.matched, again.unmatched, again.text_only) == (
-        6, 0, 6, 0, 0, 1)
+        6, 0, 6, 0, 3, 1)  # unlinked items stay visible on every run
     assert again.problems == report.problems  # unresolved references are reported again, never guessed
     assert [a for a in store.assets("demo") if a.origin == AssetOrigin.HISTORY] == history
     events = store.db.execute("SELECT details FROM event_log WHERE event='history_imported'").fetchall()
@@ -316,13 +317,14 @@ def test_history_imported_before_the_library_is_linked_on_reimport(store, tmp_pa
     library = [a for a in store.assets("demo") if a.origin == AssetOrigin.IMPORT]
     assert published_asset_ids(store, "demo") == set()
     second = import_history(store, "demo", export)
-    assert (second.added, second.existing, second.matched, second.unmatched) == (0, 2, 1, 0)
+    assert (second.added, second.existing, second.matched, second.unmatched) == (0, 2, 1, 1)
+    assert len(second.problems) == 1 and "'gone.jpg' matches no library asset" in second.problems[0]
     history = [a for a in store.assets("demo") if a.origin == AssetOrigin.HISTORY]
     assert history[0].meta[SAME_AS] == library[0].id and SAME_AS not in history[1].meta
     assert published_asset_ids(store, "demo") == {library[0].id}
     assert library[0].id not in [a.id for a in available_assets(store, "demo")]
     third = import_history(store, "demo", export)
-    assert (third.existing, third.matched) == (2, 0)
+    assert (third.existing, third.matched, third.unmatched) == (2, 0, 1)
     assert [a for a in store.assets("demo") if a.origin == AssetOrigin.HISTORY] == history
 
 
@@ -362,18 +364,23 @@ def test_invalid_history_inserts_nothing_and_names_file(store, tmp_path, bad):
     assert store.db.execute("SELECT COUNT(*) FROM event_log WHERE event='history_imported'").fetchone()[0] == 0
 
 
-def test_history_missing_source_is_skipped_and_matching_does_not_guess(store, tmp_path):
+def test_history_without_a_link_is_kept_only_when_it_proves_a_library_frame(store, tmp_path):
     library = [Asset(tenant_slug="demo", source=f"https://media.test/{i}.jpg", kind="photo", sha256="a" * 64)
                for i in range(2)]
     store.add_assets("demo", library, event="fixture")
-    posts = [history_post("no-source", [{"kind": "photo", "asset_id": library[0].id}], permalink=None),
+    posts = [history_post("story", [{"kind": "photo", "asset_id": library[0].id}], permalink=None, kind="story"),
+             history_post("no-source", [{"kind": "photo", "asset_id": "nope"}], permalink=None),
              history_post("missing-name", [{"kind": "photo", "library_file": "missing.jpg", "sha256": "a" * 64}]),
              history_post("ambiguous-digest", [{"kind": "photo", "sha256": "a" * 64}]),
              history_post("missing-digest", [{"kind": "photo", "sha256": "b" * 64}])]
     report = import_history(store, "demo", write_history(tmp_path, posts))
-    assert (report.added, report.matched, report.unmatched) == (3, 0, 3)
-    assert len(report.problems) == 2
-    assert "neither" in report.problems[0] and "ambiguous sha256" in report.problems[1]
+    assert (report.added, report.matched, report.unmatched) == (4, 1, 3)
+    assert len(report.problems) == 4
+    assert "unknown asset_id" in report.problems[0] and "neither" in report.problems[1]
+    assert "matches no library asset" in report.problems[2] and "ambiguous sha256" in report.problems[3]
+    story = next(a for a in store.assets("demo") if a.meta.get("post", {}).get("external_id") == "story")
+    assert story.source == "history:fb:story:0" and story.meta[SAME_AS] == library[0].id
+    assert library[0].id in published_asset_ids(store, "demo")
 
 
 def test_history_matching_is_tenant_scoped_and_history_is_not_a_candidate(store, tenant, tmp_path):
@@ -486,3 +493,121 @@ def test_library_cli_limits_problem_output_to_ten(tmp_path, command):
     assert "problems=12\n" in result.output
     assert result.output.count("  problem: ") == 10
     assert result.output.endswith("  ... and 2 more\n")
+
+
+def local_file(tmp_path: Path, name: str, content: bytes) -> Path:
+    file = tmp_path / name
+    file.write_bytes(content)
+    return file
+
+
+def register_files(store: Store, tenant: str, files: list[Path]) -> list[Asset]:
+    assets = [Asset(tenant_slug=tenant, source=str(f), kind="photo", origin=AssetOrigin.IMPORT) for f in files]
+    store.add_assets(tenant, assets, event="fixture")
+    return assets
+
+
+def test_digest_command_fills_every_local_file_and_survives_a_missing_one(store, tmp_path):
+    path, _ = write_manifest(tmp_path)
+    import_manifest(store, "demo", path)
+    store.add_asset(Asset(tenant_slug="demo", source="https://media.test/remote.jpg", kind="photo"))
+    store.add_assets("demo", [Asset(tenant_slug="demo", source="https://media.test/past.jpg", kind="photo",
+                                    origin=AssetOrigin.HISTORY)], event="fixture")
+    Path(store.assets("demo")[1].source).unlink()
+    report = ensure_digests(store, "demo")
+    assert report.digested == 4 and len(report.problems) == 1 and "No such file" in report.problems[0]
+    assert stats(store, "demo").hashed == 4
+    assert ensure_digests(store, "demo").digested == 4  # a rerun is only stats
+    with pytest.raises(ValueError, match="not registered"):
+        ensure_digests(store, "nope")
+
+
+def test_digest_cli_prints_counts_and_problems(tmp_path):
+    copy_demo(tmp_path)
+    path, entries = write_manifest(tmp_path)
+    assert invoke(tmp_path, "library", "import-manifest", str(path), "--tenant", "demo").exit_code == 0
+    Path(entries[0]["path"]).unlink()
+    result = invoke(tmp_path, "library", "digest", "--tenant", "demo")
+    assert result.exit_code == 0, result.output
+    assert result.output.startswith("digested tenant=demo files=4 problems=1\n  problem: ")
+    assert "sha256 cached: 4/5" in invoke(tmp_path, "library", "stats", "--tenant", "demo").output
+    result = invoke(tmp_path, "library", "digest", "--tenant", "nope")
+    assert result.exit_code == 1 and "not registered" in result.output
+
+
+def test_byte_identical_copies_of_a_published_frame_are_not_offered(store, tenant, now, tmp_path):
+    other = tenant.model_copy(update={"slug": "other"})
+    store.register(other)
+    same, fresh = b"identical-media-bytes", b"another frame"
+    original, copy, distinct = register_files(store, tenant.slug, [
+        local_file(tmp_path, "original.jpg", same), local_file(tmp_path, "copy.jpg", same),
+        local_file(tmp_path, "distinct.jpg", fresh)])
+    foreign, = register_files(store, "other", [local_file(tmp_path, "foreign.jpg", same)])
+    undigested = register_files(store, tenant.slug, [local_file(tmp_path, "undigested.jpg", same)])[0]
+    for asset in (original, copy, distinct):
+        ensure_digest(store, tenant.slug, asset.id)
+    ensure_digest(store, "other", foreign.id)
+    assert [a.id for a in available_assets(store, tenant.slug)] == [original.id, copy.id, distinct.id, undigested.id]
+    # 1) a past post linked by id hides the original and its digested copy
+    export = write_history(tmp_path, [history_post("past", [{"kind": "photo", "asset_id": original.id}])],
+                           tenant=tenant.slug)
+    import_history(store, tenant.slug, export)
+    assert [a.id for a in available_assets(store, tenant.slug)] == [distinct.id, undigested.id]
+    assert [a.id for a in available_assets(store, "other")] == [foreign.id]  # other tenants are untouched
+    # 2) once the stray copy is digested too, it goes as well
+    ensure_digest(store, tenant.slug, undigested.id)
+    assert [a.id for a in available_assets(store, tenant.slug)] == [distinct.id]
+
+
+def test_history_digest_hides_every_copy_even_when_the_match_is_ambiguous(store, tenant, tmp_path):
+    content = b"posted bytes"
+    first, second = register_files(store, tenant.slug, [local_file(tmp_path, "a.jpg", content),
+                                                       local_file(tmp_path, "b.jpg", content)])
+    for asset in (first, second):
+        ensure_digest(store, tenant.slug, asset.id)
+    digest = hashlib.sha256(content).hexdigest()
+    report = import_history(store, tenant.slug, write_history(
+        tmp_path, [history_post("past", [{"kind": "photo", "sha256": digest}])], tenant=tenant.slug))
+    assert (report.matched, report.unmatched) == (0, 1) and "ambiguous sha256" in report.problems[0]
+    assert available_assets(store, tenant.slug) == []
+
+
+def test_published_copy_is_found_through_a_delivered_slot(store, tenant, now, tmp_path):
+    same = b"delivered bytes"
+    sent, copy = register_files(store, tenant.slug, [local_file(tmp_path, "sent.jpg", same),
+                                                    local_file(tmp_path, "copy.jpg", same)])
+    ensure_digest(store, tenant.slug, copy.id)
+    slot = Slot(tenant_slug=tenant.slug, at=now, kind="post", channel_ids=[tenant.channels[0].id], media_ids=[sent.id])
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, slot.channel_ids[0], at=now)
+    store.checkpoint(delivery, Result(state=State.PUBLISHED))
+    # approval/hash pinned the delivered file; the copy's cached digest alone links them
+    assert store.get_asset(tenant.slug, sent.id).sha256 is None
+    assert [a.id for a in available_assets(store, tenant.slug)] == [copy.id]
+    ensure_digest(store, tenant.slug, sent.id)
+    assert available_assets(store, tenant.slug) == []
+
+
+def test_failed_delivery_with_a_public_part_still_occupies_its_frames(store, tenant, now):
+    photo = Asset(tenant_slug=tenant.slug, source="https://media.test/p.jpg", kind="photo")
+    video = Asset(tenant_slug=tenant.slug, source="https://media.test/v.mp4", kind="video")
+    clean = Asset(tenant_slug=tenant.slug, source="https://media.test/c.jpg", kind="photo")
+    store.add_assets(tenant.slug, [photo, video, clean], event="fixture")
+    for media, parts in (([photo, video], True), ([clean], False)):
+        slot = Slot(tenant_slug=tenant.slug, at=now, kind="post", channel_ids=[tenant.channels[0].id],
+                    media_ids=[a.id for a in media])
+        store.add_slot(slot)
+        delivery = store.begin_delivery(slot, slot.channel_ids[0], at=now)
+        saved = [Part(tenant_slug=tenant.slug, delivery_id=delivery.id, kind="story", external_id="1")] if parts else []
+        store.checkpoint(delivery, Result(state=State.FAILED, parts=saved, error="video processing failed"))
+    assert [a.id for a in available_assets(store, tenant.slug)] == [clean.id]
+
+
+def test_history_assets_cannot_be_put_into_a_slot(store, tenant, now):
+    past = Asset(tenant_slug=tenant.slug, source="https://media.test/expired.jpg", kind="photo",
+                 origin=AssetOrigin.HISTORY)
+    store.add_assets(tenant.slug, [past], event="fixture")
+    slot = Slot(tenant_slug=tenant.slug, at=now, kind="post", channel_ids=[tenant.channels[0].id], media_ids=[past.id])
+    with pytest.raises(ValueError, match="history assets"):
+        store.add_slot(slot)
+    assert store.slots(tenant.slug) == []

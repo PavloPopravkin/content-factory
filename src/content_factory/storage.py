@@ -14,7 +14,7 @@ from typing import Any, Iterator
 from pydantic import AwareDatetime
 
 from .config import Tenant
-from .models import (ActivePublisher, Asset, BotBinding, Delivery, Member, Model, Part, Result, Role, Slot, State,
+from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, Delivery, Member, Model, Part, Result, Role, Slot, State,
                      new_id)
 
 HASH_VERSION = 2
@@ -312,10 +312,13 @@ class Store:
             raise ValueError(f"asset {asset.id} not found for tenant {asset.tenant_slug}")
 
     def delivered_asset_ids(self, tenant: str) -> set[str]:
-        """Assets of slots with a delivery that may be public (anything but failed/deferred): already-published frames."""
+        """Assets of slots with a delivery that may be public: already-published frames. A failed delivery still
+        counts when it keeps a saved part (e.g. one story of a sequence went out before the next one failed)."""
         return {r[0] for r in self.db.execute("""SELECT DISTINCT sa.asset_id FROM slot_asset sa
             JOIN delivery d ON d.tenant_slug=sa.tenant_slug AND d.slot_id=sa.slot_id
-            WHERE sa.tenant_slug=? AND d.state IN ('submitting','accepted','published','unknown')""", (tenant,))}
+            WHERE sa.tenant_slug=? AND (d.state IN ('submitting','accepted','published','unknown')
+                OR EXISTS (SELECT 1 FROM part p WHERE p.tenant_slug=d.tenant_slug AND p.delivery_id=d.id))""",
+                                                  (tenant,))}
 
     def media(self, slot: Slot) -> list[Asset]:
         assets = []
@@ -331,7 +334,8 @@ class Store:
         return assets
 
     def add_slot(self, slot: Slot) -> None:
-        self.media(slot)
+        if any(a.origin == AssetOrigin.HISTORY for a in self.media(slot)):
+            raise ValueError("history assets record past posts and cannot be published")
         registered = {r[0] for r in self.db.execute("SELECT id FROM channel WHERE tenant_slug=?", (slot.tenant_slug,))}
         if not set(slot.channel_ids) <= registered:
             raise ValueError("slot references a channel outside its tenant")

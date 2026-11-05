@@ -21,9 +21,19 @@ class LibraryStats:
     by_origin: dict[str, int]
 
 
-def stats(store: Store, tenant: str) -> LibraryStats:
+@dataclass
+class DigestReport:
+    digested: int
+    problems: list[str]
+
+
+def _require_tenant(store: Store, tenant: str) -> None:
     if store.db.execute("SELECT 1 FROM tenant WHERE tenant_slug=?", (tenant,)).fetchone() is None:
         raise ValueError(f"tenant {tenant!r} is not registered in this database")
+
+
+def stats(store: Store, tenant: str) -> LibraryStats:
+    _require_tenant(store, tenant)
     assets = store.assets(tenant)
     library = [a for a in assets if a.origin != AssetOrigin.HISTORY]
     history = [a for a in assets if a.origin == AssetOrigin.HISTORY]
@@ -56,10 +66,32 @@ def ensure_digest(store: Store, tenant: str, asset_id: str) -> Asset:
     return asset
 
 
+def ensure_digests(store: Store, tenant: str) -> DigestReport:
+    """Digest every local library file that has no valid cache yet. Resumable: each file is saved on its own, a cached
+    one costs a stat. A missing or unreadable file is reported and does not stop the run."""
+    _require_tenant(store, tenant)
+    report = DigestReport(digested=0, problems=[])
+    for asset in store.assets(tenant):
+        if asset.origin == AssetOrigin.HISTORY or asset.source.startswith(("http://", "https://")):
+            continue
+        try:
+            ensure_digest(store, tenant, asset.id)
+            report.digested += 1
+        except OSError as exc:
+            report.problems.append(f"{asset.id} ({asset.source}): {exc}")
+    return report
+
+
 def published_asset_ids(store: Store, tenant: str) -> set[str]:
-    return store.delivered_asset_ids(tenant) | {
-        a.meta[SAME_AS] for a in store.assets(tenant) if a.origin == AssetOrigin.HISTORY and SAME_AS in a.meta
+    """Library assets that must not be offered again: delivered or linked to a past post, plus every byte-identical
+    copy (same sha256, so only files whose digest is already known)."""
+    assets = store.assets(tenant)
+    published = store.delivered_asset_ids(tenant) | {
+        a.meta[SAME_AS] for a in assets if a.origin == AssetOrigin.HISTORY and SAME_AS in a.meta
     }
+    # Identical bytes are the same frame, whether the digest comes from a delivered file or from a history export.
+    digests = {a.sha256 for a in assets if a.sha256 is not None and (a.origin == AssetOrigin.HISTORY or a.id in published)}
+    return published | {a.id for a in assets if a.origin != AssetOrigin.HISTORY and a.sha256 in digests}
 
 
 def available_assets(store: Store, tenant: str, kind: str | None = None) -> list[Asset]:

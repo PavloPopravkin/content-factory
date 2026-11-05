@@ -73,6 +73,8 @@ def _match(media: HistoryMedia, candidates: list[Asset], problems: list[str], la
         matches = [a.id for a in candidates if Path(a.source).name == media.library_file]
         if len(matches) > 1:
             problems.append(f"{label}: ambiguous library_file {media.library_file!r}")
+        elif not matches:
+            problems.append(f"{label}: library_file {media.library_file!r} matches no library asset")
     elif media.sha256 is not None:
         matches = [a.id for a in candidates if a.sha256 == media.sha256]
         if len(matches) > 1:
@@ -115,17 +117,24 @@ def import_history(store: Store, tenant: str, export_path: str | Path) -> Histor
                 report.existing += 1
                 # An item imported before its library file existed is linked now; a linked one is never rewritten.
                 previous = existing[asset_id]
-                match = None if SAME_AS in previous.meta else _match(media, candidates, report.problems, label)
-                if match is not None:
-                    previous.meta[SAME_AS] = match
-                    store.update_asset(previous)
-                    report.matched += 1
-                continue
-            source = media.url or post.permalink
-            if source is None:
-                report.problems.append(f"{label}: neither media url nor post permalink is available")
+                if SAME_AS in previous.meta:
+                    continue
+                match = _match(media, candidates, report.problems, label)
+                if match is None:
+                    report.unmatched += 1
+                    continue
+                previous.meta[SAME_AS] = match
+                store.update_asset(previous)
+                report.matched += 1
                 continue
             match = _match(media, candidates, report.problems, label)
+            source = media.url or post.permalink
+            if source is None:
+                if match is None:
+                    report.problems.append(f"{label}: neither media url nor post permalink is available")
+                    continue
+                # A story without a link still proves its library frame went out; the marker is not a fetchable address.
+                source = f"history:{post.platform}:{post.external_id}:{index}"
             asset = Asset(
                 id=asset_id, tenant_slug=tenant, source=source, kind=media.kind, sha256=media.sha256,
                 size=media.size, width=media.width, height=media.height, duration=media.duration,

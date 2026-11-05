@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import typer
 
 from .config import Tenant, load_tenant
-from .library.catalog import stats as library_stats
+from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
 from .models import Asset, Kind, Slot
@@ -95,6 +95,16 @@ def library_import_history(ctx: typer.Context, export: Path, tenant: Annotated[s
     typer.echo(f"imported tenant={tenant} posts={report.posts} added={report.added} existing={report.existing} "
                f"matched={report.matched} unmatched={report.unmatched} text_only={report.text_only} "
                f"problems={len(report.problems)}")
+    _library_problems(report.problems)
+
+
+@library_app.command("digest")
+@user_errors
+def library_digest(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        report = ensure_digests(store, tenant)
+    typer.echo(f"digested tenant={tenant} files={report.digested} problems={len(report.problems)}")
     _library_problems(report.problems)
 
 
