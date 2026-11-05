@@ -6,6 +6,8 @@ everything before promote is inert: nothing public can happen and the Postiz gua
   1. draft-upsert  POST /posts type=draft (new) or type=update (existing id). `update` never touches the state
                    and never starts a workflow; the controller validates it like a real publication, which is
                    the provider-validity check a DRAFT-create skips (public.integrations.controller.ts:209-220).
+                   A draft mirrored earlier is re-synced the same way right before promote, so the plan, not a
+                   stale mirror, is what gets published (Postiz's list view does not show the media it holds).
   2. mapping       the Postiz post id is journaled (`note`) the moment Postiz returns it, and again with the
                    fingerprint of what Postiz itself reports holding. The mapping is durable BEFORE promote, so
                    the guard that runs when the workflow starts already knows the post (PLAN 7.5 item 3).
@@ -33,7 +35,7 @@ import httpx
 from ..config import Channel
 from ..models import Asset, Delivery, Kind, Part, Result, Slot, State
 from .base import (HttpPublisher, PolicyBlocked, PublishRejected, UnknownResult, UnsupportedOperation,
-                   media_file, remote_url, validate_context)
+                   media_file, remote_url, validate_context, validate_slot_context)
 
 PROVIDERS = {"fb_page": "facebook", "ig": "instagram", "tg_channel": "telegram",
              "yt": "youtube", "tiktok": "tiktok", "linkedin": "linkedin", "gmb": "gmb"}
@@ -44,6 +46,15 @@ STATE_NEUTRAL_TYPES = ("draft", "update")
 STAGE_DRAFT, STAGE_VERIFIED, STAGE_PROMOTING, STAGE_PROMOTED = "draft", "verified", "promoting", "promoted"
 NOT_PROMOTED = (STAGE_DRAFT, STAGE_VERIFIED)
 LIVE_STATES = ("QUEUE", "PENDING", "PROCESSING")
+
+
+class DraftMoved(PublishRejected):
+    """The mirrored Postiz post is no longer a DRAFT: another route may have queued or published it. Standalone
+    that is a refusal to touch it; inside publish() it is `unknown`, because a workflow may already have run."""
+
+    def __init__(self, post_id: str, state: str) -> None:
+        super().__init__(f"Postiz post is {state or 'stateless'}, not DRAFT; refusing to touch it")
+        self.post_id, self.state = post_id, state
 
 
 @dataclass(frozen=True)
@@ -100,6 +111,9 @@ class PostizPublisher(HttpPublisher):
         self.reserve_post: Callable[[], None] = lambda: None
         # No gate means no shabbat/approval check before each request: the write entry points refuse to run.
         self.gated = kwargs.get("gate") is not None
+        # Without a checkpoint the mapping is only in memory: a workflow could start for a post the journal
+        # does not know. publish() refuses to run on the base class's no-op default.
+        self.journaled = kwargs.get("checkpoint") is not None
         # Durable lookup of a draft mirrored earlier (Slot.postiz_post_ids, PLAN 4). None means "create inline".
         self.lookup_draft: Callable[[Slot, Channel], DraftRef | None] = lambda slot, channel: None
         # True only if the factory's journal PROVES the guard denied the SEND step of this post and no send
@@ -112,6 +126,10 @@ class PostizPublisher(HttpPublisher):
     def _require_gate(self) -> None:
         if not self.gated:
             raise PolicyBlocked("Postiz writes need a policy gate; none configured (fail closed)")
+
+    def _require_journal(self) -> None:
+        if not self.journaled:
+            raise PolicyBlocked("Postiz publish needs a durable journal checkpoint; none configured (fail closed)")
 
     # -- provider rules ----------------------------------------------------------------------------------
 
@@ -190,7 +208,7 @@ class PostizPublisher(HttpPublisher):
             raise PublishRejected("Postiz draft not found; nothing was promoted")
         state = str(post.get("state", "")).upper()
         if state != "DRAFT":
-            raise PublishRejected(f"Postiz post is {state or 'stateless'}, not DRAFT; refusing to touch it")
+            raise DraftMoved(post_id, state)
         integration = post.get("integration") or {}
         if integration.get("id") != channel.external_id:
             raise PublishRejected("Postiz draft belongs to another integration")
@@ -203,14 +221,23 @@ class PostizPublisher(HttpPublisher):
 
     def upsert_draft(self, slot: Slot, channel: Channel, media: list[Asset], *, note: Callable[[dict], None],
                      existing: DraftRef | None = None) -> DraftRef:
-        """Create or re-sync the DRAFT mirror. `note` journals ids durably and MUST raise if it cannot: it is
-        called right after Postiz returns the post id and again with the fingerprint, both before any promote."""
+        """Create or re-sync the DRAFT mirror from the slot. `note` journals ids durably and MUST raise if it
+        cannot: it is called right after Postiz returns the post id and again with the fingerprint, both before
+        any promote. A re-sync overwrites only what the factory itself wrote: the draft must still match the
+        fingerprint recorded for `existing`, then text, media, settings and date are rewritten from the slot, so
+        a mirror that went stale after the slot was edited can never be promoted."""
         self._require_gate()
+        validate_slot_context(slot, channel, media)
         settings = self._check_provider(slot, channel, media)
         date = minute(slot.at)
         if existing is not None:
+            # The id is known to the factory already: journal it before reading, so whatever the read finds
+            # (a post another route moved out of DRAFT) stays reconcilable.
+            note({"post_id": existing.post_id, "publish_date": existing.publish_date, "stage": STAGE_DRAFT})
             # type=update would overwrite a published or queued post in place: only a DRAFT is touched.
-            self._read_draft(existing.post_id, existing.publish_date, channel, existing.publish_date)
+            current = self._read_draft(existing.post_id, existing.publish_date, channel, existing.publish_date)
+            if fingerprint(current) != existing.fingerprint:
+                raise PublishRejected("Postiz draft changed after it was recorded")
         images = self._upload(media, note)
         if existing is None:
             post_id = self._write(self._body("draft", date, channel, slot.caption, images, settings), channel)
@@ -237,25 +264,24 @@ class PostizPublisher(HttpPublisher):
         if delivery.external_ids.get("stage") in (STAGE_PROMOTING, STAGE_PROMOTED):
             raise PublishRejected("a promote was already requested for this delivery; never resend it")
         self._require_gate()
+        self._require_journal()
         self._check_provider(slot, channel, media)
         self.reserve_post()
-        date = minute(slot.at)
 
         def note(ids: dict) -> None:
             self.save(delivery, ids=ids)
 
         try:
-            ref = self.lookup_draft(slot, channel)
-            if ref is None:
-                ref = self.upsert_draft(slot, channel, media, note=note)
-            else:
-                # A draft mirrored earlier: it must still be exactly what was recorded, at the slot's date.
-                post = self._read_draft(ref.post_id, ref.publish_date, channel, date)
-                if fingerprint(post) != ref.fingerprint:
-                    raise PublishRejected("Postiz draft changed after it was recorded")
-                note(ref.ids(STAGE_VERIFIED))
+            # A mirrored draft is re-synced from the slot like a new one: the plan may have been edited and
+            # re-approved since it was mirrored, and Postiz's list view does not show the media it holds.
+            ref = self.upsert_draft(slot, channel, media, note=note, existing=self.lookup_draft(slot, channel))
             note({"stage": STAGE_PROMOTING})
             self._promote(ref)
+        except DraftMoved as exc:
+            # Another route took the post out of DRAFT (queued, published, errored): a workflow may be running
+            # or have run. Not a proven non-effect; the id is journaled and reconcile reads the post.
+            raise UnknownResult(f"Postiz post {exc.post_id} is {exc.state or 'stateless'}, not DRAFT; "
+                                "verify before any retry") from None
         except (PublishRejected, PolicyBlocked) as exc:
             # A definitive refusal at or before promote is a proven non-effect: uploads and a DRAFT are inert,
             # a gate refusal sends nothing, a 4xx on the PUT changes nothing. Raising would let the scheduler

@@ -20,6 +20,8 @@
 
 `type` в `POST /posts` бывает только `draft` и `update` (`STATE_NEUTRAL_TYPES`, проверяется в `_body`). `update` не меняет состояние и не запускает workflow (`posts.service.ts:1210`, `posts.repository.ts:682`).
 
+Заранее созданное зеркало (`lookup_draft`) проходит тот же путь: `publish` не доверяет его содержимому, а перезаписывает текст, медиа, settings и дату из слота через state-neutral `update` и только потом делает promote. Причина: после создания зеркала слот могли отредактировать и заново одобрить, а `GET /posts` не отдаёт медиа (`posts.repository.ts`), так что fingerprint подмену картинки не увидит (ревью T1.9, находки 1 и 3). Перед перезаписью черновик должен совпасть с записанным fingerprint: фабрика переписывает только то, что написала сама.
+
 Обновление по id безопасно только после чтения: `POST /posts` ищет пост по id без фильтра организации (`posts.repository.ts:698`). Поэтому `upsert_draft(existing=...)` сначала читает черновик ключом своей организации и трогает только пост в состоянии DRAFT: чужой, опубликованный, поставленный в очередь или упавший пост получает отказ до любого `POST`.
 
 ## Выбранный путь promote
@@ -34,12 +36,13 @@
 
 | Ситуация | Результат |
 |---|---|
-| Отказ (4xx кроме rate limit), `PolicyBlocked`, расхождение черновика на любом шаге до promote включительно | `failed`. Пост остаётся DRAFT, повторять нечего: до PUT ничего публичного не было, а отклонённый PUT ничего не меняет |
+| Отказ (4xx кроме rate limit), `PolicyBlocked`, расхождение черновика на любом шаге до promote включительно, пост зеркала не найден | `failed`. Пост остаётся DRAFT, повторять нечего: до PUT ничего публичного не было, а отклонённый PUT ничего не меняет |
 | 429 с `Retry-After` на любом вызове | `PublishDeferred`, планировщик повторит |
 | Обрыв, 5xx, мусор в ответе | `unknown` (`UnknownResult`), без повтора |
 | Postiz `ERROR` и release id есть | `unknown`, id сохранён как part: пост опубликован, упал поздний шаг |
 | Postiz `ERROR`, release id нет, журнал фабрики доказывает отказ guard | `failed` |
 | Postiz `ERROR`, release id нет, доказательства нет | `unknown` (`markUnconfirmed` тоже пишет `ERROR`, `post.workflow.v1.1.2.ts:312`) |
+| Зеркало найдено не в `DRAFT` (`QUEUE`, `PUBLISHED`, `ERROR`) при `publish` | `unknown` (`DraftMoved`): другой маршрут мог дать публичный эффект. Id записан в журнал до чтения, дальше его читает `reconcile` и сохраняет release id |
 | `DRAFT` при `stage` draft/verified | `failed`: promote не запрашивался |
 | `QUEUE` при `stage` draft/verified | `unknown`: поставлен не нашим promote |
 | `QUEUE` при `promoting`/`promoted` | `accepted` |
@@ -47,10 +50,10 @@
 Для `ERROR` по умолчанию получается `unknown`, потому что `guard_denied` по умолчанию возвращает `False` (fail-closed).
 
 ## Шабат и гейт
-Адаптер без `gate` не пишет в Postiz: `publish`, `upsert_draft`, `promote` отказывают с `PolicyBlocked`. Гейт вызывается перед каждым HTTP (`HttpPublisher.request`), в том числе между шагами протокола: окно шабата, начавшееся после проверки черновика, останавливает PUT. Исключение при вычислении гейта не глотается, шагов не будет. Список запретов в окне: `docs/automation-inventory.md`, строки про исходящие вызовы к Postiz.
+Адаптер без `gate` не пишет в Postiz: `publish`, `upsert_draft`, `promote` отказывают с `PolicyBlocked`. Адаптер без `checkpoint` не публикует: связь с постом осталась бы только в памяти, а PUT запустил бы workflow, о котором журнал не знает (`publish` отказывает с `PolicyBlocked` до первого запроса). `upsert_draft` до первого запроса проверяет, что слот, канал и медиа принадлежат друг другу и одному тенанту (`validate_slot_context`). Гейт вызывается перед каждым HTTP (`HttpPublisher.request`), в том числе между шагами протокола: окно шабата, начавшееся после проверки черновика, останавливает PUT. Исключение при вычислении гейта не глотается, шагов не будет. Список запретов в окне: `docs/automation-inventory.md`, строки про исходящие вызовы к Postiz.
 
 ## Крюки для остальных задач
 - `reserve_post` ставит планировщик (rate budget и `send_gate`). Вызывается один раз за `publish`, до первого запроса.
-- `lookup_draft(slot, channel) -> DraftRef | None` вернёт DRAFT-зеркало, созданное заранее через `upsert_draft`. Источник связи после T2/T4: `Slot.postiz_post_ids` (раздел 4). Пока крюк пуст, `publish` создаёт черновик сам.
+- `lookup_draft(slot, channel) -> DraftRef | None` вернёт DRAFT-зеркало, созданное заранее через `upsert_draft`. Источник связи после T2/T4: `Slot.postiz_post_ids` (раздел 4). Пока крюк пуст, `publish` создаёт черновик сам. Крюк обязан вернуть зеркало именно этого слота и канала: `publish` перезапишет его содержимое из слота и не проверяет, чьё оно.
 - `guard_denied(post_id) -> bool` должен вернуть `True` только если журнал `attempt` (миграция 003) доказывает отказ guard на шаге `send` и нет ни одной попытки `sent`/`unknown`/`done`. Подключает T1.5.
 - `DraftRef.fingerprint` это sha256 того, что Postiz сам хранит (текст после очистки HTML, settings с `__type`, дата, интеграция). Хеш v2 и `/policy/admit` должны сверять с ним, а не с исходным `caption`.

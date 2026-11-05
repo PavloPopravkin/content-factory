@@ -112,14 +112,20 @@ class HttpPublisher:
                     kind=kind, external_id=str(external_id), url=url)
 
 
+def validate_slot_context(slot: Slot, channel: Channel, media: list[Asset]) -> None:
+    """The slot, its channel and its media belong together; checked before any byte leaves the process."""
+    if (channel.id not in slot.channel_ids or any(a.tenant_slug != slot.tenant_slug for a in media)
+            or [a.id for a in media] != slot.media_ids):
+        raise PublishRejected("tenant, slot, channel or media context mismatch")
+
+
 def validate_context(delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> None:
     if delivery.state != State.SUBMITTING:
         raise PublishRejected("only a submitting delivery can publish; never resend an existing result")
     if (delivery.tenant_slug != slot.tenant_slug or delivery.slot_id != slot.id
-            or delivery.channel_id != channel.id or channel.id not in slot.channel_ids
-            or any(a.tenant_slug != slot.tenant_slug for a in media)
-            or [a.id for a in media] != slot.media_ids):
+            or delivery.channel_id != channel.id):
         raise PublishRejected("tenant, slot, channel or media context mismatch")
+    validate_slot_context(slot, channel, media)
 
 
 def remote_url(asset: Asset) -> str:

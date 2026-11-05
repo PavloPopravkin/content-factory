@@ -6,10 +6,10 @@ import httpx
 import pytest
 
 from content_factory.config import Channel
-from content_factory.models import Kind, State
+from content_factory.models import Asset, Kind, State
 from content_factory.publishers.base import (PolicyBlocked, PublishDeferred, PublishRejected, UnknownResult,
                                             UnsupportedOperation)
-from content_factory.publishers.postiz import PROVIDERS, DraftRef, PostizPublisher, fingerprint, minute
+from content_factory.publishers.postiz import PROVIDERS, DraftMoved, DraftRef, PostizPublisher, fingerprint, minute
 from content_factory.scheduler import tick
 from content_factory.storage import Store
 from postiz_fake import FakePostiz
@@ -34,6 +34,7 @@ def fake(respx_mock, now):
 
 def pub(client, **kwargs):
     kwargs.setdefault("gate", lambda: None)
+    kwargs.setdefault("checkpoint", lambda result: None)  # explicit: an adapter without a journal refuses to publish
     return PostizPublisher(client, "fake-key", "https://postiz.test", **kwargs)
 
 
@@ -89,7 +90,10 @@ def test_promote_keeps_date_content_and_fingerprint(fake, client, delivery, slot
     assert result.state == State.ACCEPTED and after["state"] == "QUEUE"
     # Postiz now is 10:07; type=now would have moved the date there and changed the approved hash.
     assert after["publishDate"] == before["publishDate"] == SLOT_MINUTE
-    assert {k: v for k, v in after.items() if k != "state"} == {k: v for k, v in before.items() if k != "state"}
+    # The re-sync before promote re-uploads the slot's media (new ids); everything else is byte-identical.
+    assert ({k: v for k, v in after.items() if k not in ("state", "image")}
+            == {k: v for k, v in before.items() if k not in ("state", "image")})
+    assert len(after["image"]) == 1 and after["image"] != before["image"]
     assert fingerprint(after) == fingerprint(before) == ref.fingerprint
     assert ref.fingerprint == delivery.external_ids["fingerprint"]
     # Postiz sanitized the text: the fingerprint is of what Postiz holds, not of the caption we sent.
@@ -102,7 +106,8 @@ def test_premirrored_draft_is_promoted_not_recreated(fake, client, delivery, slo
     ref = adapter.upsert_draft(slot, channel, [], note=lambda ids: None)
     adapter.lookup_draft = lambda s, c: ref
     adapter.publish(delivery, slot, channel, [])
-    assert fake.post_types() == ["draft", "update"]  # all from upsert_draft; publish only promoted
+    # draft + update from upsert_draft, then publish re-syncs the same post (update) and promotes it: no new post
+    assert fake.post_types() == ["draft", "update", "update"]
     assert [c.path for c in fake.requests("PUT", ".*")] == [f"/posts/{ref.post_id}/status"]
     assert delivery.external_ids["post_id"] == ref.post_id and len(fake.posts) == 1
 
@@ -237,7 +242,6 @@ def test_integration_of_another_provider_is_refused(fake, client, delivery, slot
     ({"content": "<p>edited in the UI</p>"}, "changed after it was recorded"),
     ({"settings": json.dumps({"__type": "instagram", "post_type": "story"})}, "changed after it was recorded"),
     ({"publishDate": "2026-10-25T10:30:00.000Z"}, "differs from the slot time"),
-    ({"state": "QUEUE"}, "not DRAFT"),
 ])
 def test_tampered_mirror_is_not_promoted(fake, client, delivery, slot, tenant, edit, text):
     channel = setup(slot, tenant)
@@ -256,6 +260,123 @@ def test_missing_mirror_is_not_promoted(fake, client, delivery, slot, tenant):
     adapter.lookup_draft = lambda s, c: DraftRef("gone", SLOT_MINUTE, "0" * 64)
     result = adapter.publish(delivery, slot, channel, [])
     assert result.state == State.FAILED and "not found" in result.error and fake.requests("PUT", ".*") == []
+
+
+# -- a mirrored draft is rewritten from the plan before promote (cross-family review of T1.9) --------------
+
+def test_stale_mirror_is_resynced_to_the_approved_caption(fake, store, tenant, slot, now, client, monkeypatch, approver):
+    channel = enable_postiz(tenant, monkeypatch)
+    tenant.approval.mode = "manual"
+    store.register(tenant)
+    slot.caption = "Old, never approved caption"
+    store.add_slot(slot)
+    mirror = pub(client).upsert_draft(slot, channel, [], note=lambda ids: None)
+    store.revise(tenant.slug, slot.id, caption="Only this new caption was approved", at=now)
+    store.approve(tenant.slug, slot.id, actor=approver, via="cli", at=now)
+
+    def factory(c, http, gate, checkpoint):
+        adapter = PostizPublisher(http, "fake-key", "https://postiz.test", gate=gate, checkpoint=checkpoint)
+        adapter.lookup_draft = lambda s, ch: mirror
+        return adapter
+
+    assert tick(store, tenant, clock=lambda: now, client=client, factory=factory).accepted == 1
+    # The gate approved the new caption; the PUT must start a workflow for exactly that text.
+    assert fake.posts[mirror.post_id]["content"] == "<p>Only this new caption was approved</p>"
+    assert fake.workflows == [mirror.post_id] and len(fake.posts) == 1
+
+
+def test_mirror_media_is_rewritten_from_the_slot_before_promote(fake, client, delivery, slot, tenant, photo):
+    channel = setup(slot, tenant, photo)
+    adapter = pub(client)
+    ref = adapter.upsert_draft(slot, channel, [photo], note=lambda ids: None)
+    # GET /posts does not return media (posts.repository.ts), so the fingerprint cannot see this swap.
+    fake.edit(ref.post_id, image=[{"id": "unapproved", "path": "https://media.test/other.jpg"}])
+    adapter.lookup_draft = lambda s, c: ref
+    assert adapter.publish(delivery, slot, channel, [photo]).state == State.ACCEPTED
+    images = fake.posts[ref.post_id]["image"]
+    assert len(images) == 1 and images[0]["id"] != "unapproved" and images[0]["path"].startswith("https://postiz.test/")
+
+
+def test_media_added_to_the_slot_after_mirroring_reaches_the_draft(fake, client, delivery, slot, tenant, photo):
+    channel = setup(slot, tenant)
+    adapter = pub(client)
+    ref = adapter.upsert_draft(slot, channel, [], note=lambda ids: None)
+    slot.media_ids = [photo.id]
+    adapter.lookup_draft = lambda s, c: ref
+    assert adapter.publish(delivery, slot, channel, [photo]).state == State.ACCEPTED
+    assert len(fake.posts[ref.post_id]["image"]) == 1
+
+
+@pytest.mark.parametrize("state", ["QUEUE", "PUBLISHED", "ERROR"])
+def test_mirror_already_moved_out_of_draft_is_unknown_and_its_id_is_journaled(fake, client, delivery, slot, tenant, state):
+    channel = setup(slot, tenant)
+    adapter = pub(client)
+    ref = adapter.upsert_draft(slot, channel, [], note=lambda ids: None)
+    fake.edit(ref.post_id, state=state, releaseId="already-live")
+    adapter.lookup_draft = lambda s, c: ref
+    writes = len(fake.requests("POST", "/posts"))
+    with pytest.raises(UnknownResult, match=state):  # another route may have a public effect: never "failed"
+        adapter.publish(delivery, slot, channel, [])
+    assert delivery.external_ids["post_id"] == ref.post_id and delivery.external_ids["stage"] == "draft"
+    assert fake.requests("PUT", ".*") == [] and len(fake.requests("POST", "/posts")) == writes
+
+
+def test_published_mirror_is_reconciled_with_its_release(fake, store, tenant, slot, now, client, monkeypatch):
+    channel = enable_postiz(tenant, monkeypatch)
+    store.add_slot(slot)
+    mirror = pub(client).upsert_draft(slot, channel, [], note=lambda ids: None)
+    fake.edit(mirror.post_id, state="PUBLISHED", releaseId="already-live", releaseURL="https://social.test/x")
+
+    def factory(c, http, gate, checkpoint):
+        adapter = PostizPublisher(http, "fake-key", "https://postiz.test", gate=gate, checkpoint=checkpoint)
+        adapter.lookup_draft = lambda s, ch: mirror
+        return adapter
+
+    assert tick(store, tenant, clock=lambda: now, client=client, factory=factory).unknown == 1
+    found = store.deliveries(tenant.slug)[0]
+    assert found.state == State.UNKNOWN and found.external_ids["post_id"] == mirror.post_id
+    tick(store, tenant, clock=lambda: now, client=client, factory=factory)  # reconcile reads the post
+    final = store.deliveries(tenant.slug)[0]
+    assert final.state == State.PUBLISHED
+    assert [part.external_id for part in store.parts(tenant.slug, final.id)] == ["already-live"]
+    assert fake.requests("PUT", ".*") == []
+
+
+def test_draft_moved_is_a_refusal_when_mirroring_standalone(fake, client, slot, tenant):
+    channel = setup(slot, tenant)
+    adapter = pub(client)
+    ref = adapter.upsert_draft(slot, channel, [], note=lambda ids: None)
+    fake.edit(ref.post_id, state="QUEUE")
+    with pytest.raises(DraftMoved) as caught:
+        adapter.upsert_draft(slot, channel, [], note=lambda ids: None, existing=ref)
+    assert isinstance(caught.value, PublishRejected) and caught.value.state == "QUEUE"
+
+
+@pytest.mark.parametrize("case", ["foreign_tenant", "reordered", "extra", "foreign_channel"])
+def test_upsert_checks_slot_channel_and_media_before_any_request(fake, client, slot, tenant, photo, case):
+    channel = setup(slot, tenant, photo)
+    media = [photo]
+    if case == "foreign_tenant":
+        media = [photo.model_copy(update={"tenant_slug": "other-tenant"})]
+    elif case == "reordered":
+        second = photo.model_copy(update={"id": "second"})
+        slot.media_ids = [photo.id, second.id]
+        media = [second, photo]
+    elif case == "extra":
+        media = [photo, photo.model_copy(update={"id": "second"})]
+    else:
+        slot.channel_ids = ["another-channel"]
+    with pytest.raises(PublishRejected, match="context mismatch"):
+        pub(client).upsert_draft(slot, channel, media, note=lambda ids: None)
+    assert fake.calls == []
+
+
+def test_publish_without_a_journal_checkpoint_is_refused(fake, client, delivery, slot, tenant):
+    channel = setup(slot, tenant)
+    adapter = PostizPublisher(client, "fake-key", "https://postiz.test", gate=lambda: None)
+    with pytest.raises(PolicyBlocked, match="journal"):
+        adapter.publish(delivery, slot, channel, [])
+    assert fake.calls == [] and fake.workflows == []
 
 
 def test_window_opening_between_draft_and_promote_stops_the_promote(fake, client, delivery, slot, tenant):
