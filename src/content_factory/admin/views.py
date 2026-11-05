@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from .. import shabbat
 from ..config import Tenant
+from ..health import TICK_SERVICE, HealthConfig
 from ..library import catalog
 from ..models import Asset, AssetOrigin, Role, Slot, State
 from ..storage import Store, utc_text
@@ -472,6 +473,26 @@ def members_view(store: Store, slug: str) -> dict[str, Any]:
     return {"members": rows, "orphans": [r for r in approver_rows(store, slug) if r["actor"] not in actors]}
 
 
+def tick_heartbeat(store: Store, slug: str, now: datetime) -> tuple[str, str]:
+    """The publish tick's `service_beat` row (T5.3). The limit is the watchdog's own, so page and alert agree."""
+    row = store.db.execute("SELECT started_at,finished_at,error FROM service_beat WHERE tenant_slug=? AND service=?",
+                           (slug, TICK_SERVICE)).fetchone()
+    if row is None:
+        return "warn", "No tick recorded"
+    started, finished = moment(row["started_at"]), moment(row["finished_at"])
+    last = max(started, finished) if finished else started
+    age = int((now-last).total_seconds())
+    what = "finished" if finished else "running since"
+    detail = f"Last tick {what} {last:%Y-%m-%d %H:%M:%SZ} ({age} s ago)"
+    if row["error"]:
+        return "fail", f"{detail}; it failed ({row['error']})"
+    if finished is None and now-started > HealthConfig.stuck_tick:
+        return "fail", f"{detail}; it began over {int(HealthConfig.stuck_tick.total_seconds())} s ago and has not ended"
+    if age < -60 or (finished is not None and age > HealthConfig.max_tick_lag.total_seconds()):
+        return "warn", f"{detail}; the watchdog limit is {int(HealthConfig.max_tick_lag.total_seconds())} s"
+    return "ok", detail
+
+
 def health_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
     checks = []
 
@@ -483,7 +504,7 @@ def health_view(store: Store, slug: str, data: dict[str, Any], now: datetime) ->
     add("Database", "ok", f"Connected; latest migration: {migration[0] if migration else 'none'}")
     latest = store.db.execute("SELECT at,event FROM event_log WHERE tenant_slug=? ORDER BY at DESC,rowid DESC LIMIT 1", (slug,)).fetchone()
     add("Last activity", "ok" if latest else "warn", f"{moment(latest['at']):%Y-%m-%d %H:%MZ} {latest['event']}" if latest else "No activity recorded")
-    add("Tick heartbeat", "info", "No heartbeat is recorded yet; it arrives with the health alert (T5.3).")
+    add("Tick heartbeat", *tick_heartbeat(store, slug, now))
     result = verdict(now, data)
     add("Shabbat now", "ok" if result["allowed"] else "fail" if result["code"].startswith("error") else "warn", result["reason"])
     guards = guard_rows(store, slug, since=now-timedelta(days=1))

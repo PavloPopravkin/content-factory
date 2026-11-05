@@ -18,6 +18,7 @@ from content_factory.admin import screens, views
 from content_factory.admin.app import PLATFORM_SCREENS, TENANT_SCREENS, create_app
 from content_factory.config import load_tenant
 from content_factory.models import ActivePublisher, Result, Role, Slot
+from content_factory.storage import migration_files
 from content_factory.storage import ApprovalDenied, ApprovalError, Store
 
 CSP = ("frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
@@ -459,7 +460,19 @@ def test_channels_read_runtime_publisher_and_health_counts_tenant_only(kit):
         assert health['Unknown deliveries']['detail'] == '1'
         assert health['Stuck attempts']['detail'] == '1'
         assert "allow=1, deny=1" in health['Guard events (24h)']['detail']
-        assert '010_admin_auth.sql' in health['Database']['detail']
+        assert migration_files()[-1][1] in health['Database']['detail']
+        assert health['Tick heartbeat']['status'] == 'warn' and health['Tick heartbeat']['detail'] == 'No tick recorded'
+        store.beat_start('demo', 'tick', NOW - timedelta(seconds=40))
+        store.beat_end('demo', 'tick', NOW - timedelta(seconds=30))
+        beat = {r['name']: r for r in views.health_view(store, 'demo', data, NOW)['checks']}['Tick heartbeat']
+        assert beat['status'] == 'ok' and '(30 s ago)' in beat['detail']
+        store.beat_end('demo', 'tick', NOW - timedelta(seconds=30), 'RuntimeError')
+        beat = {r['name']: r for r in views.health_view(store, 'demo', data, NOW)['checks']}['Tick heartbeat']
+        assert beat['status'] == 'fail' and 'RuntimeError' in beat['detail']
+        store.beat_start('demo', 'tick', NOW - timedelta(minutes=6))
+        store.beat_end('demo', 'tick', NOW - timedelta(minutes=5))
+        beat = {r['name']: r for r in views.health_view(store, 'demo', data, NOW)['checks']}['Tick heartbeat']
+        assert beat['status'] == 'warn' and 'limit is 120 s' in beat['detail']
     assert 'legacy_autopost' in http.get('/cf/channels').text
 
 
