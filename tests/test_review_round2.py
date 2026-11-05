@@ -258,7 +258,9 @@ def test_readme_quick_start_commands_with_dry_publisher(tmp_path):
     result = subprocess.run(['bash', '-euo', 'pipefail', '-c', commands], cwd=tmp_path, text=True,
                             capture_output=True, timeout=30,
                             env={'PATH': str(Path(sys.executable).parent) + os.pathsep + os.defpath,
-                                 'CF_DB': str(tmp_path / 'demo.sqlite3'), 'LANG': 'C.UTF-8'})
+                                 'CF_DB': str(tmp_path / 'demo.sqlite3'), 'LANG': 'C.UTF-8',
+                                 # Run the checkout under test, not whichever copy the editable install points at.
+                                 'PYTHONPATH': str(root / 'src')})
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'DRY' in result.stderr + result.stdout
     assert 'published=1' in result.stdout
@@ -276,8 +278,10 @@ def test_upgrade_001_keeps_journal_and_foreign_keys(tmp_path, tenant, slot):
     shutil.copy(root / 'migrations/001_core.sql', old)
     with Store(tmp_path / 'db.sqlite') as db:
         db.migrate(old)
-        db.register(tenant)
         with db.db:
+            # register() targets the current schema (owner and org columns); this database is still at 001.
+            db.db.execute('INSERT INTO tenant VALUES(?,?,?)', (tenant.slug, tenant.name, '{}'))
+            db.db.execute('INSERT INTO channel VALUES(?,?,?)', (tenant.slug, tenant.channels[0].id, '{}'))
             db.db.execute('INSERT INTO slot VALUES(?,?,?,?,?,?,?,?)',
                           (slot.id, tenant.slug, slot.at.isoformat(), 'post', slot.caption, 1, 1, 0))
             db.db.execute('INSERT INTO slot_channel VALUES(?,?,?)', (tenant.slug, slot.id, slot.channel_ids[0]))

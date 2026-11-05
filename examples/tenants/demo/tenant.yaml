@@ -1,7 +1,13 @@
 schema_version: 1
 slug: demo
 name: Demo Foundation
+kind: charity
 timezone: Europe/Kyiv
+shabbat_locations:
+  - name: Kyiv
+    lat: 50.4501
+    lon: 30.5234
+    tz: Europe/Kyiv
 languages:
   content: [uk]
   ops: en
@@ -38,3 +44,4 @@ channels:
     secret_ref: DEMO_TELEGRAM_TOKEN
     voice: Friendly and concrete; use only supplied facts.
     capabilities: [post, carousel, reel, story]
+    active_publisher: factory

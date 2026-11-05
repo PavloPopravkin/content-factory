@@ -68,6 +68,11 @@ def admit(slot: Slot, tenant: Tenant, existing: list[Slot]) -> list[str]:
         violations.append("outside working hours")
     violations.extend(blackout_violations(slot.at, tenant))
     for channel_id in slot.channel_ids:
+        cap = tenant.schedule.per_channel_caps.get(channel_id)
+        # Conservative: a slot counts for every channel it targets, even if only some were delivered.
+        if cap is not None and sum(channel_id in s.channel_ids and s.at.astimezone(ZoneInfo(tenant.timezone)).date()
+                                   == local.date() for s in others) >= cap:
+            violations.append(f"daily cap: channel {channel_id}")
         try:
             channel = tenant.channel(channel_id)
             capability = "carousel" if slot.kind == Kind.POST and len(slot.media_ids) > 1 else slot.kind.value

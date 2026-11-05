@@ -1,4 +1,5 @@
 from datetime import timedelta
+from pathlib import Path
 import sqlite3
 
 import pytest
@@ -7,15 +8,25 @@ from content_factory.models import Asset, Delivery, Part, Result, State
 from content_factory.storage import LockedError, Store
 
 
+MIGRATIONS = Path(__file__).parents[1] / "migrations"
+# Bot-scoped tables: one bot serves several tenants, and an ingress row precedes the batch tenant choice.
+# Tenancy is carried by bot_binding_tenant (NOT NULL tenant_slug, FK) and by ingress_update's composite FK.
+PLATFORM_SCOPED = {"bot_binding", "ingress_update"}
+
+
 def test_migrations_wal_idempotence_and_tenant_columns(store):
     store.migrate()
     assert store.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert store.db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    assert store.db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 2
+    assert store.db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == len(list(MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql")))
     tables = [r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
     for table in tables:
         columns = {r[1]: r for r in store.db.execute(f"PRAGMA table_info({table})")}
-        assert columns["tenant_slug"][3] == 1, table
+        if table in PLATFORM_SCOPED:
+            # No half-hearted scope: the table has no tenant column, or only a nullable FK-guarded one.
+            assert "tenant_slug" not in columns or columns["tenant_slug"][3] == 0, table
+        else:
+            assert columns["tenant_slug"][3] == 1, table
     assert not store.db.execute("PRAGMA foreign_key_check").fetchall()
 
 

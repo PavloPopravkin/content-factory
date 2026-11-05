@@ -6,7 +6,7 @@ import re
 from pydantic import Field, field_validator, model_validator
 import yaml
 
-from .models import Kind, Model
+from .models import ActivePublisher, ApprovalMode, Kind, Model, SECRET_REF, TenantKind
 
 
 class Languages(Model):
@@ -51,9 +51,28 @@ class SunsetShabbat(Model):
 Blackout = Annotated[WeeklyBlackout | SunsetShabbat, Field(discriminator="type")]
 
 
+class ShabbatLocation(Model):
+    """A place whose Shabbat the tenant's content must not cross; the window is the union over all places."""
+    name: str = Field(min_length=1)
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    tz: str
+
+    @field_validator("tz")
+    @classmethod
+    def valid_tz(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown IANA timezone {value}") from exc
+        return value
+
+
 class Schedule(Model):
     daily_caps: dict[Kind, int]
     min_gap_minutes: int = Field(ge=0)
+    # Daily cap per channel id (tenant-local day); channels without an entry are limited only by daily_caps.
+    per_channel_caps: dict[str, int] = Field(default_factory=dict)
     max_lateness_minutes: int = Field(default=180, ge=0)
     hours: tuple[str, str]
     blackout: list[Blackout] = Field(default_factory=list)
@@ -63,6 +82,13 @@ class Schedule(Model):
     def valid_caps(cls, value: dict[Kind, int]) -> dict[Kind, int]:
         if set(value) != set(Kind) or any(v < 0 for v in value.values()):
             raise ValueError("daily_caps needs nonnegative post, reel and story limits")
+        return value
+
+    @field_validator("per_channel_caps")
+    @classmethod
+    def valid_channel_caps(cls, value: dict[str, int]) -> dict[str, int]:
+        if any(v < 0 for v in value.values()):
+            raise ValueError("per_channel_caps must be nonnegative")
         return value
 
     @field_validator("hours")
@@ -85,9 +111,13 @@ class Channel(Model):
     type: Literal["fb_page", "ig", "tg_channel", "yt", "tiktok", "linkedin"]
     publisher: Literal["meta", "telegram", "postiz", "dry"]
     external_id: str = Field(min_length=1)
-    secret_ref: str = Field(pattern=r"^[A-Z_][A-Z0-9_]*$")
+    secret_ref: str = Field(pattern=SECRET_REF)
     voice: str | None = None
     capabilities: list[Literal["post", "carousel", "reel", "story"]] = Field(min_length=1)
+    # Who publishes this channel at first registration. Afterwards the database is authoritative and only
+    # Store.set_active_publisher changes it, so re-reading this file can never undo a cutover. No default:
+    # a legacy-owned channel registered as "factory" would be published twice.
+    active_publisher: ActivePublisher
     # Provider-specific DTO values (YouTube/TikTok etc.) pass through to Postiz.
     settings: dict[str, Any] = Field(default_factory=dict)
 
@@ -104,13 +134,29 @@ class Tenant(Model):
     schema_version: Literal[1]
     slug: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     name: str = Field(min_length=1)
+    kind: TenantKind
     timezone: str
+    # Shabbat is a platform property: a tenant cannot run without at least one place to compute it from.
+    shabbat_locations: list[ShabbatLocation]
     languages: Languages
     brand: Brand
     policy_file: str
     schedule: Schedule
     approval: Approval
     channels: list[Channel] = Field(min_length=1)
+    facts_ref: str | None = Field(default=None, min_length=1)
+    facts_version: str | None = Field(default=None, min_length=1)
+    postiz_org_id: str | None = Field(default=None, min_length=1)
+    postiz_api_key_ref: str | None = Field(default=None, pattern=SECRET_REF)
+
+    @field_validator("shabbat_locations")
+    @classmethod
+    def locations_required(cls, value: list[ShabbatLocation]) -> list[ShabbatLocation]:
+        if not value:
+            raise ValueError("shabbat_locations needs at least one location: the Shabbat window cannot be computed without it")
+        if len({loc.name.casefold() for loc in value}) != len(value):
+            raise ValueError("shabbat_locations names must be unique")
+        return value
 
     @field_validator("timezone")
     @classmethod
@@ -126,6 +172,34 @@ class Tenant(Model):
         if len({c.id for c in self.channels}) != len(self.channels):
             raise ValueError("channel ids must be unique")
         return self
+
+    @model_validator(mode="after")
+    def caps_reference_channels(self) -> "Tenant":
+        unknown = set(self.schedule.per_channel_caps) - {c.id for c in self.channels}
+        if unknown:
+            raise ValueError(f"per_channel_caps references unknown channels: {sorted(unknown)}")
+        return self
+
+    @model_validator(mode="after")
+    def kind_rules(self) -> "Tenant":
+        if (self.facts_ref is None) != (self.facts_version is None):
+            raise ValueError("facts_ref and facts_version go together")
+        if (self.postiz_org_id is None) != (self.postiz_api_key_ref is None):
+            raise ValueError("postiz_org_id and postiz_api_key_ref go together")
+        if self.kind == TenantKind.COMMERCE:
+            # A paying client's brand claims are published only after its owner approved every post.
+            if self.approval_mode != ApprovalMode.REQUIRED:
+                raise ValueError("commerce tenants require approval.mode=manual (approval for every post)")
+            if self.facts_ref is None:
+                raise ValueError("commerce tenants require facts_ref and facts_version")
+        return self
+
+    @property
+    def approval_mode(self) -> ApprovalMode:
+        """The plan's none | required | required_for, derived from `approval` so there is one source of truth."""
+        if self.approval.mode == "manual":
+            return ApprovalMode.REQUIRED
+        return ApprovalMode.REQUIRED_FOR if self.approval.require_for_kinds else ApprovalMode.NONE
 
     def channel(self, channel_id: str) -> Channel:
         for channel in self.channels:

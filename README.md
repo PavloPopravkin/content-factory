@@ -73,6 +73,15 @@ Languages use lists for `content` and `contributors` and a string for `ops`.
 Secrets are environment variable references such as `secret_ref: FOUNDATION_TELEGRAM_TOKEN`, never tokens in YAML.
 The `dry` publisher accepts the same config shape but does not read its secret reference.
 
+Platform tenancy fields are required (see `examples/tenants/demo/tenant.yaml`): `kind` (`ministry`, `charity` or
+`commerce`), a non-empty `shabbat_locations` list (`name`, `lat`, `lon`, `tz`; an empty list stops startup, Shabbat is
+not optional), and an explicit `active_publisher` per channel (`factory`, `legacy_yourhelp` or `legacy_autopost`).
+`active_publisher` only seeds a channel at first registration; afterwards the database is authoritative and the factory
+sends nothing on a channel it does not own. A `commerce` tenant also needs `approval.mode: manual` and
+`facts_ref`/`facts_version`. `schedule.per_channel_caps` limits posts per channel and local day.
+Members, bot bindings, ingress updates and Postiz attempts live in migration 003; bot and ingress tables are
+bot-scoped rather than tenant-scoped, and tenancy is attached through `bot_binding_tenant`.
+
 `admit(slot, tenant, existing)` is pure and returns `[]` or human-readable violations. Working hours and weekly
 blackout are start-inclusive/end-exclusive in the tenant's IANA timezone. Hours can cross midnight;
 `["00:00", "24:00"]` means all day. Daily caps count slots per kind, once across their channels.

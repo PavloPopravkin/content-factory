@@ -6,7 +6,7 @@ import os
 import httpx
 
 from .config import Channel, Tenant
-from .models import Delivery, Result, Slot, State
+from .models import ActivePublisher, Delivery, Result, Slot, State
 from .planner import admit, blackout_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError
@@ -95,14 +95,16 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
     for slot in store.slots(tenant.slug):
         if slot.cancelled or slot.missed or slot.at > clock():
             continue
+        # A channel owned by a legacy engine is never sent, fenced or marked missed by the factory.
+        owned = [c for c in slot.channel_ids if store.active_publisher(tenant.slug, c) == ActivePublisher.FACTORY]
         deliveries = {d.channel_id: d for d in store.deliveries(tenant.slug, slot.id)}
-        pending = [c for c in slot.channel_ids if c not in deliveries or deliveries[c].state == State.DEFERRED]
+        pending = [c for c in owned if c not in deliveries or deliveries[c].state == State.DEFERRED]
         if pending and clock() - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
             store.miss(slot)
             report.missed += 1
             emit(f"missed {slot.id}: maximum lateness exceeded")
             continue
-        for channel_id in slot.channel_ids:
+        for channel_id in owned:
             previous = deliveries.get(channel_id)
             if previous and (previous.state != State.DEFERRED or previous.next_attempt_at > clock()):
                 report.skipped += 1
