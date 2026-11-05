@@ -38,24 +38,26 @@ enqueue(batch_key, asset_ids) ──> queued ──claim──> running ──cu
 
 ## Конфиг тенанта
 
-`tenants/<slug>/curator.yaml` (загрузка `load_curator_config`). Поля и умолчания в `CuratorConfig`. Пример (флаги `claude` проверить на стенде перед боевым включением, это работа T3.3):
+`tenants/<slug>/curator.yaml` (загрузка `load_curator_config`). Поля и умолчания в `CuratorConfig`. Боевые конфиги: `tenants/wwg/curator.yaml`, `tenants/yourhelp/curator.yaml`, флаги `claude -p` проверены на стенде в T3.3 (`docs/curator.md`):
 
 ```yaml
-command: [claude, -p, "Следуй инструкции со stdin. Выведи только JSON по контракту.", --model, sonnet, --allowedTools, Read]
+command: [claude, -p, "<инструкция>", --model, sonnet, --tools, Read, --allowedTools, Read, --permission-mode, dontAsk,
+          --strict-mcp-config, --no-session-persistence, --disable-slash-commands, --json-schema, "{contract_json}"]
 prompt_file: curator.md        # внутри папки тенанта; копия ложится в input/prompt.md и подаётся на stdin
-timeout_s: 900
-max_attempts: 3
+sandbox: bwrap                 # тюрьма bubblewrap (curator/sandbox.py); none только для тестов
+timeout_s: 1200
+max_attempts: 2
 max_runs_per_day: 6
-env_allow: [ANTHROPIC_API_KEY]  # ключ самого куратора к LLM; ключи каналов, Postiz и ботов запрещены
+env_allow: [CLAUDE_CODE_OAUTH_TOKEN]  # ключ самого куратора к LLM; ключи каналов, Postiz и ботов запрещены
 ```
 
-В `command` работают подстановки `{input_dir}`, `{contract}`, `{prompt}`. Тот же путь доступен через `CF_INPUT_DIR` и `CF_CONTRACT`. `HOME` песочницы пуст, поэтому логин `~/.claude` куратору не виден: ключ к LLM передаётся через `env_allow`.
+В `command` работают подстановки `{box}`, `{input_dir}`, `{contract}`, `{contract_json}` (контракт одной строкой без `$schema`/`$id`), `{prompt}`. Тот же путь доступен через `CF_INPUT_DIR` и `CF_CONTRACT`. `HOME` песочницы пуст, поэтому логин `~/.claude` куратору не виден: ключ к LLM передаётся через `env_allow`.
 
 Что куратор видит в `input/`: `input.json` (тенант, каналы без секретов и внешних id, лимиты расписания, заметки пачки, описания ассетов), `contract.json`, `policy.md` и `prompt.md` (если заданы `tenant_dir` и `prompt_file`), `assets/NNN.ext` для локальных файлов, которые вместе влезли в `max_stage_bytes`. Остальные ассеты описаны без файла (`file: null`), URL с подписью не передаётся.
 
 ## Песочница: что она не изолирует
 
-Раннер защищает то, что можно защитить без ядра: окружение, рабочий каталог, копии входов, группу процессов, размер файла, отсутствие у куратора доступа к нашей базе. Права процесса остаются правами пользователя раннера: подпроцесс технически может читать другие файлы этого пользователя и ходить в сеть. Жёсткая изоляция (запрет сети и чужих путей) делается обёрткой в `command`, например `bwrap` на Linux или `sandbox-exec` на macOS, без изменений раннера. Это записано в DEBT.
+Раннер защищает то, что можно защитить без ядра: окружение, рабочий каталог, копии входов, группу процессов, размер файла, отсутствие у куратора доступа к нашей базе. С `sandbox: none` права процесса остаются правами пользователя раннера: подпроцесс технически может читать другие файлы этого пользователя и ходить в сеть. `sandbox: bwrap` (T3.3) запускает команду в тюрьме bubblewrap, где видны только система, каталог бинаря и своя песочница, и проверяет тюрьму пробой при создании раннера (`docs/curator.md`). Сеть в тюрьме остаётся (CLI ходит к API), это DEBT. На macOS bwrap нет, там куратор не запускается.
 
 ## Восстановление: что где убили
 
@@ -81,5 +83,5 @@ env_allow: [ANTHROPIC_API_KEY]  # ключ самого куратора к LLM;
 ## Что осталось за этой задачей
 
 - Подключение раннера к CLI и боту (`factory curator run`), расписание вызова `drain()`: отдельный шаг интеграции.
-- Расширение контракта (клейм-шаблоны `FactClaim`, тексты по каналам) и промпты по `kind`: T3.3. Раннер читает контракт из файла, схема меняется без правки кода, но `_judge` должен получить новые поля.
+- Расширение контракта (клейм-шаблоны `FactClaim`, зрительные вердикты) и промпты по `kind`: сделано в T3.3, контракт v2 (`docs/curator.md`). Тексты по каналам в v2 не вошли (DEBT).
 - Миграция называлась `005_curator_runner.sql`, при слиянии волны B перенумерована в `008` (005 policy_admit, 006 bot_gateway, 007 approval_cards). Контрольная сумма хранится по версии: БД, где она уже применялась как 005, нужно пересоздать.

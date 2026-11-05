@@ -1,0 +1,57 @@
+{
+  "format": "cf-curator-dry-run/1",
+  "tenant": "wwg",
+  "kind": "commerce",
+  "week": {
+    "start": "2026-11-09",
+    "end": "2026-11-15",
+    "timezone": "America/Chicago"
+  },
+  "contract": "v2",
+  "model": "sonnet",
+  "sandbox": "bwrap",
+  "facts_version": "sha256:969a05215b225faa7cbcf4237193158825370c22a92168fd04e327166582a190",
+  "claims_digest": "74bf09c36e6d0a71d8a9330e71bf6162fb322f97f829f84c0b2ae3b213ffd798",
+  "assets": 20,
+  "runs": [
+    {
+      "number": 1,
+      "job": "done",
+      "slots": 5,
+      "rejected": 0,
+      "admitted_claims_outside_factclaim": 0,
+      "proposed_claims_outside_factclaim": 0,
+      "claims_used": [
+        "background_checked",
+        "estimate_url",
+        "price_standard",
+        "website"
+      ]
+    },
+    {
+      "number": 2,
+      "job": "done",
+      "slots": 5,
+      "rejected": 0,
+      "admitted_claims_outside_factclaim": 0,
+      "proposed_claims_outside_factclaim": 0,
+      "claims_used": [
+        "estimate_url"
+      ]
+    },
+    {
+      "number": 3,
+      "job": "done",
+      "slots": 3,
+      "rejected": 1,
+      "admitted_claims_outside_factclaim": 0,
+      "proposed_claims_outside_factclaim": 1,
+      "claims_used": [
+        "estimate_url"
+      ]
+    }
+  ],
+  "all_runs_done": true,
+  "admitted_claims_outside_factclaim": 0,
+  "proposed_claims_outside_factclaim": 1
+}

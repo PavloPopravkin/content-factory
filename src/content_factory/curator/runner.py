@@ -23,10 +23,13 @@ material and prints proposed slots as JSON. This module owns everything around i
   this one tenant and batch, its own session (the whole process group dies on stop) and a cap on file size.
   It has no database handle and no network credential of ours. See docs/curator-runner.md for what this does not
   isolate (no kernel-level jail: wrap `command` in bwrap/sandbox-exec/docker for that).
+  With `sandbox: bwrap` (sandbox.py) the command runs in a bubblewrap jail that shows it nothing of the host but the
+  system, its binary and its own directory; the jail is probed at construction and a leak refuses the runner.
 * Output. stdout must be one JSON object that satisfies `contract.json` exactly (no extra keys, no duplicate
   keys, no NaN, size cap). Each proposal is then judged by `planner.admit()`, the Shabbat check of the slot time,
-  the facts policy (when the tenant has one) and batch membership of its media. A rejected proposal is recorded
-  with its reasons; it never becomes a slot.
+  the claims of its caption (compose.py: claims only as FactClaim placeholders, rendered by the factory), batch
+  membership and reservation of its media and the caption limits of its channels. A rejected proposal is
+  recorded with its reasons; it never becomes a slot.
 
 The runner never holds `Store.lock()`: that lock belongs to the publishing tick and a curator run takes minutes.
 """
@@ -61,9 +64,12 @@ import yaml
 from .. import shabbat
 from ..config import Tenant
 from ..facts import FactsPolicy
-from ..models import SECRET_REF, Asset, Model, Slot, new_id
+from ..library.catalog import published_asset_ids
+from ..models import SECRET_REF, Asset, Kind, Model, Slot, new_id
 from ..planner import admit, blackout_violations
 from ..storage import Store
+from .compose import claim_catalog, compose
+from .sandbox import Bwrap, SandboxError
 
 CONTRACT_PATH = Path(__file__).with_name("contract.json")
 CONTRACT: dict[str, Any] = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
@@ -72,7 +78,17 @@ _VALIDATOR = Draft202012Validator(CONTRACT)
 
 BATCH_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,199}")
 SLOT_NAMESPACE = uuid5(NAMESPACE_URL, "https://content-factory.invalid/curator/slot/v1")
+# The contract as the curator command may receive it inline ({contract_json}): CLI schema validators know
+# draft-07 and stop at the 2020-12 meta-schema URI, so the identifiers are left out; the runner still validates
+# against the full file.
+CONTRACT_INLINE = json.dumps({k: v for k, v in CONTRACT.items() if k not in ("$schema", "$id")},
+                             ensure_ascii=False, separators=(",", ":"))
 FILE_LIMIT_BYTES = 256 * 1024 * 1024  # largest single file the subprocess may write
+PREVIEW_MAX_BYTES = 8 * 1024 * 1024
+_IMAGE_MAGIC = {b"\xff\xd8\xff": ".jpg", b"\x89PNG\r\n\x1a\n": ".png"}
+# Hard caption limits of the provider, per channel type (others take what the slot holds).
+CAPTION_LIMITS = {"ig": 2200, "gmb": 1500}
+PLAN_HORIZON = timedelta(days=21)  # how far ahead input.json shows planned slots and Shabbat windows
 MAX_NOTES = 8000
 ERROR_TEXT = 1000
 
@@ -94,8 +110,13 @@ class ContractError(ValueError):
 
 
 class CuratorConfig(Model):
-    """`tenants/<slug>/curator.yaml`. Placeholders in `command`: {input_dir} {contract} {prompt}."""
+    """`tenants/<slug>/curator.yaml`. Placeholders in `command`: {box} {input_dir} {contract} {contract_json}
+    {prompt}."""
     command: list[str] = Field(min_length=1)
+    # `bwrap` jails the command (sandbox.py); `none` is for tests and trusted local scripts only.
+    sandbox: Literal["none", "bwrap"] = "none"
+    # Extra read-only directories the jailed command needs; the directory of its binary is added by itself.
+    sandbox_ro_paths: list[str] = Field(default_factory=list)
     # Markdown prompt inside the tenant directory. Staged as input/prompt.md and fed to the command's stdin.
     prompt_file: str | None = None
     timeout_s: float = Field(default=900, gt=0, le=6 * 3600)
@@ -119,6 +140,9 @@ class CuratorConfig(Model):
             raise ValueError(f"env_allow needs plain variable names, got {bad}")
         if any(not part for part in self.command):
             raise ValueError("command has an empty argument")
+        relative = [p for p in self.sandbox_ro_paths if not Path(p).is_absolute()]
+        if relative:
+            raise ValueError(f"sandbox_ro_paths must be absolute, got {relative}")
         return self
 
 
@@ -247,8 +271,12 @@ def _kill_group(proc: subprocess.Popen) -> None:
 class CuratorRunner:
     def __init__(self, store: Store, tenant: Tenant, config: CuratorConfig, *, tenant_dir: Path | None = None,
                  facts: FactsPolicy | None = None, clock: Callable[[], datetime] = _utcnow,
-                 worker_id: str | None = None, workdir_root: Path | None = None):
+                 worker_id: str | None = None, workdir_root: Path | None = None,
+                 preview: Callable[[Asset], Path | None] | None = None):
+        """`preview(asset)` names a small JPEG/PNG of the asset (a still or a contact sheet of a video). When it
+        returns one, the curator gets that image instead of a copy of the original."""
         self.store, self.tenant, self.config, self.clock = store, tenant, config, clock
+        self.preview = preview
         self.tenant_dir = None if tenant_dir is None else Path(tenant_dir).resolve()
         self.facts = facts
         self.worker_id = worker_id or f"{os.uname().nodename}:{os.getpid()}:{secrets.token_hex(3)}"
@@ -268,6 +296,7 @@ class CuratorRunner:
         if config.prompt_file is not None:
             self._prompt_path()
         self._check_env_allow()
+        self._jail, self._executable = self._build_jail() if config.sandbox == "bwrap" else (None, None)
 
     # --- configuration guards -----------------------------------------------------------------------------------
 
@@ -298,6 +327,45 @@ class CuratorRunner:
         clash = sorted(set(self.config.env_allow) & self._secret_names())
         if clash:
             raise CuratorConfigError(f"env_allow names publisher/bot secrets, the curator must not see them: {clash}")
+
+    def _build_jail(self) -> tuple[Bwrap, str]:
+        """The jail and the absolute binary it runs, proved by a probe before anything else may use them."""
+        found = shutil.which(self.config.command[0])
+        if found is None:
+            raise CuratorConfigError(f"curator command {self.config.command[0]!r} is not on PATH")
+        executable = os.path.realpath(found)
+        try:
+            jail = Bwrap([Path(executable).parent, *self.config.sandbox_ro_paths])
+            jail.verify(self._forbidden(jail), workdir=self.workdir_root)
+        except SandboxError as exc:
+            raise CuratorConfigError(f"sandbox: {exc}") from exc
+        return jail, executable
+
+    def _forbidden(self, jail: Bwrap) -> list[Path]:
+        """Existing host paths the curator must not see: our database, this tenant's files and facts, and every
+        top-level entry of `/` and of the runner's home that is not on the way to a directory the jail binds."""
+        bound = [Path(p) for p in jail.ro_paths] + [self.workdir_root.resolve()]
+        on_the_way = {a for p in bound for a in (p, *p.parents)}
+        candidates = [self.store.path, self.store.path.with_suffix(self.store.path.suffix + ".lock")]
+        if self.tenant_dir is not None:
+            candidates.append(self.tenant_dir)
+        if self.facts is not None:
+            candidates += [self.facts.facts.path, self.facts.claims_path]
+        out = [Path(p).resolve() for p in candidates]
+        out = [p for p in out if p.exists() and p not in on_the_way]
+        # Listed entries that are links into what the jail shows anyway (/lib32 -> usr/lib32) are system, not data.
+        shown = [Path("/usr"), *bound]
+        own = {"usr", "bin", "lib", "lib64", "sbin", "proc", "dev", "tmp", "etc", "run"}
+        for root, skip in ((Path("/"), own), (Path.home(), set())):
+            try:
+                names = [name for name in os.listdir(root) if name not in skip]
+            except OSError:
+                continue
+            for name in names:
+                path = (root / name).resolve()
+                if path.exists() and path not in on_the_way and not any(path.is_relative_to(s) for s in shown):
+                    out.append(path)
+        return sorted(set(out))
 
     # --- time and Shabbat ---------------------------------------------------------------------------------------
 
@@ -580,6 +648,8 @@ class CuratorRunner:
         """Start the curator and wait for it. Returns (status, shabbat verdict, detail); the process group is dead
         on return, whatever happened."""
         argv = [self._substitute(part, box) for part in self.config.command]
+        if self._jail is not None:
+            argv = self._jail.argv([self._executable, *argv[1:]], box)
         prompt = box / "input" / "prompt.md"
         with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err, \
                 (prompt.open("rb") if prompt.is_file() else nullcontext(subprocess.DEVNULL)) as stdin:
@@ -671,10 +741,10 @@ class CuratorRunner:
     # --- sandbox ------------------------------------------------------------------------------------------------
 
     def _substitute(self, part: str, box: Path) -> str:
-        values = {"{input_dir}": box / "input", "{contract}": box / "input" / "contract.json",
-                  "{prompt}": box / "input" / "prompt.md"}
-        for token, path in values.items():
-            part = part.replace(token, str(path))
+        values = {"{box}": box, "{input_dir}": box / "input", "{contract}": box / "input" / "contract.json",
+                  "{contract_json}": CONTRACT_INLINE, "{prompt}": box / "input" / "prompt.md"}
+        for token, value in values.items():
+            part = part.replace(token, str(value))
         return part
 
     def _child_env(self, job: Job, box: Path) -> dict[str, str]:
@@ -686,11 +756,61 @@ class CuratorRunner:
         env.update({name: os.environ[name] for name in self.config.env_allow if name in os.environ})
         return env
 
+    def _stage_preview(self, asset: Asset, number: int, inputs: Path, budget: int) -> tuple[str, int] | None:
+        """Copy the preview of one asset into the sandbox. A preview that is not a small JPEG/PNG is an input error:
+        the hook is ours, so a wrong answer is a bug to see, not a reason to fall back to the original."""
+        if self.preview is None:
+            return None
+        try:
+            path = self.preview(asset)
+        except Exception as exc:
+            raise CuratorInputError(f"preview of asset {asset.id}: {type(exc).__name__}: {exc}") from exc
+        if path is None:
+            return None
+        path = Path(path)
+        try:
+            size = path.stat().st_size
+            if not path.is_file() or size > PREVIEW_MAX_BYTES:
+                raise CuratorInputError(f"preview of asset {asset.id} is not a file of at most {PREVIEW_MAX_BYTES} bytes")
+            with path.open("rb") as handle:
+                head = handle.read(8)
+        except OSError as exc:
+            raise CuratorInputError(f"preview of asset {asset.id}: {exc}") from exc
+        suffix = next((ext for magic, ext in _IMAGE_MAGIC.items() if head.startswith(magic)), None)
+        if suffix is None:
+            raise CuratorInputError(f"preview of asset {asset.id} is neither JPEG nor PNG")
+        if size > budget:
+            return None
+        target = inputs / "previews" / f"{number:03d}{suffix}"
+        shutil.copyfile(path, target)
+        return f"previews/{target.name}", size
+
+    def _planned(self, now: datetime) -> list[dict[str, Any]]:
+        """Slots already in the plan for the next weeks: their times count against gaps and caps, their media are
+        taken. Text is left out: the curator plans around them, it does not rewrite them."""
+        return [{"at": _ts(s.at), "kind": s.kind.value, "channels": s.channel_ids, "media": s.media_ids}
+                for s in self.store.slots(self.tenant.slug)
+                if not s.cancelled and not s.missed and now <= s.at <= now + PLAN_HORIZON]
+
+    def _blocked(self, now: datetime) -> list[dict[str, Any]] | None:
+        """Shabbat windows of the next weeks, so the curator proposes times that can pass. Advice only: every slot
+        is judged again by `shabbat.check`. None when the windows cannot be computed (the judge then denies)."""
+        windows, at = [], now
+        while at < now + PLAN_HORIZON and len(windows) < 6:
+            verdict = self._shabbat(at)
+            if verdict.window is None:
+                return None
+            windows.append({"start": _ts(verdict.window.start), "end": _ts(verdict.window.end),
+                            "places": list(verdict.window.names)})
+            at = verdict.window.end + timedelta(minutes=1)
+        return windows
+
     def _stage(self, root: Path, job: Job) -> Path:
         """Build the read-only input of this one batch inside the sandbox directory."""
         box = root / "box"
         inputs = box / "input"
         (inputs / "assets").mkdir(parents=True)
+        (inputs / "previews").mkdir()
         (box / "tmp").mkdir()
         descriptors, budget = [], self.config.max_stage_bytes
         for number, asset_id in enumerate(job.input["asset_ids"]):
@@ -700,9 +820,15 @@ class CuratorRunner:
                 raise CuratorInputError(str(exc)) from exc
             entry: dict[str, Any] = {
                 "id": asset.id, "kind": asset.kind, "sha256": asset.sha256, "size": asset.size,
-                "width": asset.width, "height": asset.height, "duration": asset.duration, "file": None}
+                "width": asset.width, "height": asset.height, "duration": asset.duration,
+                "captured_at": None if asset.captured_at is None else _ts(asset.captured_at),
+                "file": None, "preview": None}
+            preview = self._stage_preview(asset, number, inputs, budget)
+            if preview is not None:
+                entry["preview"], used = preview
+                budget -= used
             # Copies, never links: the curator can neither reach the library nor write through to an original.
-            if not asset.source.startswith(("http://", "https://")):
+            elif not asset.source.startswith(("http://", "https://")):
                 source = Path(asset.source)
                 if not source.is_file():
                     raise CuratorInputError(f"file of asset {asset.id} is missing")
@@ -720,15 +846,27 @@ class CuratorRunner:
                     budget -= size
             descriptors.append(entry)
         tenant = self.tenant
+        now = self._now()
+        try:
+            visual_rules = self._visual_rules()
+        except ValueError as exc:
+            raise CuratorInputError(str(exc)) from exc
         document = {
-            "version": 1, "batch_key": job.batch_key, "now": _ts(self._now()), "notes": job.input["notes"],
+            "version": 2, "batch_key": job.batch_key, "now": _ts(now), "notes": job.input["notes"],
             "tenant": {
                 "slug": tenant.slug, "name": tenant.name, "kind": tenant.kind.value, "timezone": tenant.timezone,
-                "languages": tenant.languages.model_dump(),
-                "channels": [{"id": c.id, "type": c.type, "capabilities": list(c.capabilities), "voice": c.voice}
-                             for c in tenant.channels],
+                "languages": tenant.languages.model_dump(), "approval_mode": tenant.approval_mode.value,
+                "channels": [{"id": c.id, "type": c.type, "capabilities": list(c.capabilities), "voice": c.voice,
+                              "caption_limit": CAPTION_LIMITS.get(c.type)} for c in tenant.channels],
                 "schedule": {"hours": list(tenant.schedule.hours), "min_gap_minutes": tenant.schedule.min_gap_minutes,
-                             "daily_caps": {k.value: v for k, v in tenant.schedule.daily_caps.items()}}},
+                             "daily_caps": {k.value: v for k, v in tenant.schedule.daily_caps.items()},
+                             "per_channel_caps": dict(tenant.schedule.per_channel_caps)}},
+            "facts": None if self.facts is None else {"version": self.facts.version,
+                                                      "claims": claim_catalog(self.facts),
+                                                      "visual_rules": visual_rules},
+            "planned": self._planned(now),
+            "blocked": self._blocked(now),
+            "lead_minutes": dict(shabbat.LEAD_MIN),
             "assets": descriptors}
         (inputs / "input.json").write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
         shutil.copyfile(CONTRACT_PATH, inputs / "contract.json")
@@ -742,7 +880,7 @@ class CuratorRunner:
         for path in inputs.rglob("*"):
             if path.is_file():
                 path.chmod(0o400)
-        for directory in (inputs / "assets", inputs):
+        for directory in (inputs / "assets", inputs / "previews", inputs):
             directory.chmod(0o500)
         return box
 
@@ -754,6 +892,8 @@ class CuratorRunner:
         batch_assets = set(job.input["asset_ids"])
         existing = self.store.slots(self.tenant.slug)
         known = {s.id for s in existing}
+        own = {slot_id_for(self.tenant.slug, job.batch_key, i) for i in range(len(job.output["slots"]))}
+        published = published_asset_ids(self.store, self.tenant.slug)
         made: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
         for index, proposal in enumerate(job.output["slots"]):
@@ -766,7 +906,7 @@ class CuratorRunner:
             if slot_id in known:  # made by an earlier, interrupted pass of this very job
                 made.append({"index": index, "slot_id": slot_id})
                 continue
-            slot, reasons = self._judge(proposal, slot_id, batch_assets, existing)
+            slot, reasons = self._judge(proposal, slot_id, batch_assets, existing, own, published)
             if slot is not None:
                 try:
                     if not self._add_slot(claim, slot):
@@ -802,28 +942,92 @@ class CuratorRunner:
             raise
         return True
 
-    def _judge(self, proposal: dict[str, Any], slot_id: str, batch_assets: set[str],
-               existing: list[Slot]) -> tuple[Slot | None, list[str]]:
-        """Slot or reasons. Contract validity is not enough: the plan's own gates (L0) decide admission."""
+    def _visual_rules(self) -> dict[str, str]:
+        """`visualRules` of the facts file: rule name -> text. A section of the wrong shape raises (fail closed)."""
+        if self.facts is None:
+            return {}
+        rules = self.facts.facts.data.get("visualRules", {})
+        if not isinstance(rules, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in rules.items()):
+            raise ValueError("visualRules of the facts file must map rule names to texts")
+        return dict(rules)
+
+    def _visual_reasons(self, proposal: dict[str, Any], slot: Slot) -> list[str]:
+        """The curator's own vision pass must be complete and must not condemn its own frames. `unsure` passes
+        here; media QA (T3.7) quarantines a frame whose rule has no `ok`."""
+        try:
+            rules = self._visual_rules()
+        except ValueError as exc:
+            return [f"visual: {exc}"]
+        given = proposal.get("visual")
+        if not rules:
+            return ["visual: this tenant has no visual rules, `visual` must be absent"] if given else []
+        if given is None:
+            return ["visual: a verdict for every media item and every visual rule is required"]
+        reasons = []
+        stray = sorted(set(given) - set(slot.media_ids))
+        if stray:
+            reasons.append(f"visual: verdicts for media that are not in the slot: {stray}")
+        for media_id in slot.media_ids:
+            verdicts = given.get(media_id)
+            if verdicts is None:
+                reasons.append(f"visual: no verdicts for {media_id}")
+                continue
+            missing, unknown = sorted(set(rules) - set(verdicts)), sorted(set(verdicts) - set(rules))
+            if missing:
+                reasons.append(f"visual: {media_id} has no verdict for {missing}")
+            if unknown:
+                reasons.append(f"visual: {media_id} names unknown rules {unknown}")
+            broken = sorted(rule for rule, verdict in verdicts.items() if verdict == "violated")
+            if broken:
+                reasons.append(f"visual: the curator found {media_id} violates {broken}")
+        return reasons
+
+    def _judge(self, proposal: dict[str, Any], slot_id: str, batch_assets: set[str], existing: list[Slot],
+               own: set[str], published: set[str]) -> tuple[Slot | None, list[str]]:
+        """Slot or reasons. Contract validity is not enough: the plan's own gates (L0) decide admission.
+
+        The caption the slot keeps is the RENDERED one (claims written by the factory from FactClaim); the
+        placeholders and the declared claims stay in the job's stored output for the journal."""
+        composed = compose(proposal["caption"], proposal["claims"], self.facts)
         try:
             slot = Slot(id=slot_id, tenant_slug=self.tenant.slug, at=proposal["at"], kind=proposal["kind"],
-                        channel_ids=proposal["channels"], caption=proposal["caption"], media_ids=proposal["media"])
+                        channel_ids=proposal["channels"], caption=composed.text if composed.ok else proposal["caption"],
+                        media_ids=proposal["media"])
         except ValidationError as exc:
             return None, [f"invalid slot: {_clip(exc.errors()[0]['msg'], 200)}"]
-        reasons = []
+        reasons = [_clip(r, 300) for r in composed.reasons]
+        reasons.extend(_clip(r, 300) for r in self._visual_reasons(proposal, slot))
         outside = [m for m in slot.media_ids if m not in batch_assets]
         if outside:
             reasons.append(f"media outside the batch: {sorted(outside)}")
+        gone = sorted(m for m in slot.media_ids if m in published)
+        if gone:
+            reasons.append(f"media already published: {gone}")
+        # A frame planned by another batch is that batch's (library catalog leaves unsent slots to the curator).
+        # Reuse inside one batch is the curator's own editorial choice.
+        for other in existing:
+            if other.id in own or other.cancelled or other.missed:
+                continue
+            taken = sorted(set(other.media_ids) & set(slot.media_ids))
+            if taken:
+                reasons.append(f"media already planned in slot {other.id}: {taken}")
         if slot.at <= self._now():
             reasons.append("slot time is not in the future")
-        if self.facts is not None:
-            report = self.facts.check_text(slot.caption)
-            reasons.extend(f"facts: {v.code}: {_clip(v.match, 80)}" for v in report.violations)
+        for channel_id in slot.channel_ids:
+            try:
+                channel_type = self.tenant.channel(channel_id).type
+            except ValueError:
+                continue  # admit() names the unknown channel
+            limit = CAPTION_LIMITS.get(channel_type)
+            if limit is not None and len(slot.caption) > limit:
+                reasons.append(f"caption has {len(slot.caption)} characters, {channel_type} takes {limit}")
         media_class = None
         if not outside:
             try:
-                kinds = {a.kind for a in self.store.media(slot)}
+                kinds = [a.kind for a in self.store.media(slot)]
                 media_class = "video" if "video" in kinds else "photo" if kinds else None
+                if slot.kind == Kind.REEL and kinds != ["video"]:
+                    reasons.append("a reel is exactly one video")
             except ValueError as exc:
                 reasons.append(f"media: {_clip(str(exc), 200)}")
         # planner.admit() does not read shabbat_locations yet (DEBT); the slot time is checked here as well.

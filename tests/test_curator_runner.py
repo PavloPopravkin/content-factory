@@ -118,11 +118,11 @@ def calls(tmp_path):
 
 def proposal(assets, hour=14, day=12, **over):
     return {"kind": "post", "at": f"2026-11-{day:02d}T{hour:02d}:00:00Z", "channels": ["demo-feed"],
-            "caption": "Hello from the team", "media": [assets[0].id], **over}
+            "caption": "Hello from the team", "claims": [], "media": [assets[0].id], "rationale": "test", **over}
 
 
 def out(*slots):
-    return {"version": 1, "slots": list(slots)}
+    return {"version": 2, "slots": list(slots)}
 
 
 def three(photos):
@@ -171,21 +171,22 @@ def friday_window(tenant):
 
 def test_contract_file_is_a_valid_schema_and_the_sample_passes(photos):
     data = parse_output(json.dumps(three(photos)).encode(), max_bytes=10_000)
-    assert len(data["slots"]) == 3 and parse_output(b'{"version":1,"slots":[]}', max_bytes=100) == out()
+    assert len(data["slots"]) == 3 and parse_output(b'{"version":2,"slots":[]}', max_bytes=100) == out()
 
 
 def _slot(**over):
-    return {"kind": "post", "at": "2026-11-12T14:00:00Z", "channels": ["demo-feed"], "caption": "x", "media": ["a"], **over}
+    return {"kind": "post", "at": "2026-11-12T14:00:00Z", "channels": ["demo-feed"], "caption": "x", "claims": [],
+            "media": ["a"], "rationale": "r", **over}
 
 
 @pytest.mark.parametrize("raw", [
-    b"", b"   ", b"here is the plan: {}", b"```json\n{\"version\":1,\"slots\":[]}\n```", b"[]", b"null", b'"text"',
-    b'{"version":1,"slots":[]} trailing', b'{"version":1,"slots":[]}{"version":1,"slots":[]}',
-    b'{"version":1,"slots":[],"slots":[]}',                       # duplicate key: which one wins is undefined
-    b'{"version":1,"slots":[{"kind":"post","kind":"reel"}]}',
-    b'{"version":1,"slots":[],"extra":1}', b'{"slots":[]}', b'{"version":1}', b'{"version":2,"slots":[]}',
+    b"", b"   ", b"here is the plan: {}", b"```json\n{\"version\":2,\"slots\":[]}\n```", b"[]", b"null", b'"text"',
+    b'{"version":2,"slots":[]} trailing', b'{"version":2,"slots":[]}{"version":2,"slots":[]}',
+    b'{"version":2,"slots":[],"slots":[]}',                       # duplicate key: which one wins is undefined
+    b'{"version":2,"slots":[{"kind":"post","kind":"reel"}]}',
+    b'{"version":2,"slots":[],"extra":1}', b'{"slots":[]}', b'{"version":2}', b'{"version":1,"slots":[]}',  # v1 is gone
     b'{"version":true,"slots":[]}', b'{"version":NaN,"slots":[]}',
-    b'{"version":1,"slots":[],"n":Infinity}', b"\xff\xfe", b'\xef\xbb\xbf{"version":1,"slots":[]}',
+    b'{"version":2,"slots":[],"n":Infinity}', b"\xff\xfe", b'\xef\xbb\xbf{"version":2,"slots":[]}',
     b"[" * 100_000, json.dumps(out(*[_slot()] * 21)).encode(),
     json.dumps(out(_slot(extra=1))).encode(),
     json.dumps(out({k: v for k, v in _slot().items() if k != "caption"})).encode(),
@@ -197,6 +198,15 @@ def _slot(**over):
     json.dumps(out(_slot(caption="x" * 2201))).encode(), json.dumps(out(_slot(caption=5))).encode(),
     json.dumps(out(_slot(media=["a", "a"]))).encode(), json.dumps(out(_slot(media="a"))).encode(),
     json.dumps(out(_slot(media=[""]))).encode(), json.dumps(out(_slot(rationale="r" * 501))).encode(),
+    # contract v2
+    json.dumps(out({k: v for k, v in _slot().items() if k != "claims"})).encode(),
+    json.dumps(out({k: v for k, v in _slot().items() if k != "rationale"})).encode(),
+    json.dumps(out(_slot(rationale=""))).encode(), json.dumps(out(_slot(media=[]))).encode(),
+    json.dumps(out(_slot(kind="reel", media=["a", "b"]))).encode(),
+    json.dumps(out(_slot(kind="story", media=["a", "b"]))).encode(),
+    json.dumps(out(_slot(claims=["price_standard", "price_standard"]))).encode(),
+    json.dumps(out(_slot(claims=["Price"]))).encode(), json.dumps(out(_slot(claims="rating"))).encode(),
+    json.dumps(out(_slot(claims=[f"c{n}" for n in range(13)]))).encode(),
 ])
 def test_anything_but_one_contract_valid_object_is_rejected(raw):
     with pytest.raises(ContractError):
@@ -205,7 +215,7 @@ def test_anything_but_one_contract_valid_object_is_rejected(raw):
 
 def test_output_size_cap():
     with pytest.raises(ContractError, match="larger"):
-        parse_output(b'{"version":1,"slots":[]}' + b" " * 100, max_bytes=50)
+        parse_output(b'{"version":2,"slots":[]}' + b" " * 100, max_bytes=50)
 
 
 # --- happy path ---------------------------------------------------------------------------------------------------
@@ -243,7 +253,7 @@ def test_the_run_is_journalled_and_the_lease_held_before_the_curator_starts(make
             "runs = db.execute('SELECT outcome, ended_at FROM curator_run').fetchall()\n"
             "job = db.execute('SELECT state, lease_owner IS NOT NULL FROM curator_job').fetchall()\n"
             f"open({str(probe)!r}, 'w').write(json.dumps([runs, job]))\n"
-            "sys.stdout.write('{\"version\":1,\"slots\":[]}')\n")
+            "sys.stdout.write('{\"version\":2,\"slots\":[]}')\n")
     runner = make(script(tmp_path, body))
     runner.enqueue("b", [photos[0].id])
     assert runner.run_next().outcome == "done"
@@ -324,7 +334,7 @@ for name in ("input.json", "assets"):
     except PermissionError:
         probe["write_" + name] = "denied"
 open(os.environ["CF_PROBE"], "w").write(json.dumps(probe))
-sys.stdout.write('{"version":1,"slots":[]}')
+sys.stdout.write('{"version":2,"slots":[]}')
 """
 
 
@@ -376,7 +386,7 @@ def test_the_prompt_is_staged_and_fed_to_stdin(make, tmp_path, photos, tenant):
     (tdir / "curator.md").write_text("Pick the three best photos. JSON only.")
     body = ("inp = os.environ['CF_INPUT_DIR']\n"
             f"open({str(tmp_path / 'prompt.txt')!r}, 'w').write(sys.stdin.read() + '|' + open(inp + '/prompt.md').read())\n"
-            "sys.stdout.write('{\"version\":1,\"slots\":[]}')\n")
+            "sys.stdout.write('{\"version\":2,\"slots\":[]}')\n")
     runner = make(script(tmp_path, body), tenant_dir=tdir, prompt_file="curator.md")
     runner.enqueue("k", [photos[0].id])
     assert runner.run_next().outcome == "done"
@@ -432,7 +442,7 @@ def test_remote_and_oversized_assets_are_described_but_not_copied(make, store, m
     monkeypatch.setenv("CF_PROBE", str(tmp_path / "probe.json"))
     body = ("doc = json.load(open(os.environ['CF_INPUT_DIR'] + '/input.json'))\n"
             "open(os.environ['CF_PROBE'], 'w').write(json.dumps(doc))\n"
-            "sys.stdout.write('{\"version\":1,\"slots\":[]}')\n")
+            "sys.stdout.write('{\"version\":2,\"slots\":[]}')\n")
     runner = make(script(tmp_path, body), env_allow=["CF_PROBE"], max_stage_bytes=1000)
     runner.enqueue("k", [remote.id, heavy.id, photos[0].id])
     assert runner.run_next().outcome == "done"
@@ -505,7 +515,7 @@ def test_output_flood_is_cut_off(make, tmp_path, photos):
     assert report.outcome == "failed" and "more than 2000 bytes" in report.reason
 
 
-@pytest.mark.parametrize("text", ["not json", "```json\n{\"version\":1,\"slots\":[]}\n```", '{"version":1,"slots":[],"x":1}'])
+@pytest.mark.parametrize("text", ["not json", "```json\n{\"version\":2,\"slots\":[]}\n```", '{"version":2,"slots":[],"x":1}'])
 def test_output_that_breaks_the_contract_makes_no_slots(make, store, tenant, tmp_path, photos, text):
     runner = make(emit(tmp_path, text), max_attempts=2)
     job_id = runner.enqueue("k", [photos[0].id])
@@ -581,8 +591,9 @@ def test_free_prose_with_a_number_or_guarantee_never_becomes_a_slot(make, store,
     store.add_asset(asset)
     facts_path = shutil.copy(ROOT / "tests/fixtures/wwg_facts_sample.json", tmp_path / "facts.json")
     policy = load_facts_policy(ROOT / "tenants/wwg/claims.yaml", facts_path, tenant_slug="wwg")
-    ok = "Book one clean at https://cleaning.example.test/book/ and we handle the rest."
-    payload = out(proposal([asset], 13, caption="Trusted by 200+ reviews"), proposal([asset], 14, caption=ok))
+    ok = "Book one clean at {{claim:estimate_url}} and we handle the rest."
+    payload = out(proposal([asset], 13, caption="Trusted by 200+ reviews"),
+                  proposal([asset], 14, caption=ok, claims=["estimate_url"], visual={asset.id: {"caps": "ok"}}))
     runner = make(emit(tmp_path, payload), tn=wwg, tenant_dir=None, facts=policy)
     runner.enqueue("k", [asset.id])
     report = runner.run_next()
@@ -696,7 +707,7 @@ def test_a_live_lease_is_renewed_and_never_recovered(make, other_store, clock, t
 
 def test_a_slow_curator_keeps_its_lease_by_heartbeat(make, store, photos, tmp_path):
     clk = RealSpeed(WED)
-    runner = make(script(tmp_path, "time.sleep(0.8)\nsys.stdout.write('{\"version\":1,\"slots\":[]}')\n"),
+    runner = make(script(tmp_path, "time.sleep(0.8)\nsys.stdout.write('{\"version\":2,\"slots\":[]}')\n"),
                   clk=clk, lease_s=0.6, heartbeat_s=0.1)
     job_id = runner.enqueue("k", [photos[0].id])
     assert runner.run_next().outcome == "done"
@@ -1105,3 +1116,328 @@ def test_the_tenant_must_be_registered(store, tenant, tmp_path, clock):
     ghost = tenant.model_copy(update={"slug": "ghost"})
     with pytest.raises(CuratorConfigError, match="not registered"):
         CuratorRunner(store, ghost, cfg(emit(tmp_path, out())), clock=clock)
+
+
+# --- contract v2 (T3.3): claims, visual verdicts, reservation, channel limits, input v2, previews ------------------
+
+
+def wwg_tenant(store, tenant, tmp_path, photos, **channel):
+    """A commerce-shaped tenant on the demo channels with the sample facts file and its policy."""
+    channels = [tenant.channels[0].model_copy(update=channel)] if channel else tenant.channels
+    wwg = tenant.model_copy(update={"slug": "wwg", "facts_ref": "facts.json", "facts_version": "v1",
+                                    "channels": channels})
+    store.register(wwg)
+    assets = []
+    for photo in photos:
+        asset = Asset(tenant_slug="wwg", source=photo.source, kind="photo")
+        store.add_asset(asset)
+        assets.append(asset)
+    facts_path = shutil.copy(ROOT / "tests/fixtures/wwg_facts_sample.json", tmp_path / "facts.json")
+    return wwg, load_facts_policy(ROOT / "tenants/wwg/claims.yaml", facts_path, tenant_slug="wwg"), assets
+
+
+def ok_visual(*assets):
+    return {a.id: {"caps": "ok"} for a in assets}  # the sample facts file has one visual rule
+
+
+def reasons_by_index(report):
+    return {r["index"]: " | ".join(r["reasons"]) for r in report.rejected}
+
+
+def test_claims_are_rendered_by_the_factory_and_the_slot_keeps_the_rendered_text(make, store, tenant, photos, tmp_path):
+    wwg, policy, assets = wwg_tenant(store, tenant, tmp_path, photos)
+    payload = out(
+        proposal(assets, 13, caption="Fresh start. Book {{claim:price_standard}}: {{claim:estimate_url}}",
+                 claims=["price_standard", "estimate_url"], visual=ok_visual(assets[0])),
+        proposal(assets, 14, caption="Book standard cleaning from $175", visual=ok_visual(assets[0])),  # typed claim
+        proposal(assets, 15, caption="{{claim:reviews}}", claims=["reviews"], visual=ok_visual(assets[0])),  # on hold
+        proposal(assets, 16, caption="Sparkling, eco-friendly and {{claim:fully_insured}}", claims=["fully_insured"],
+                 visual=ok_visual(assets[0])))
+    runner = make(emit(tmp_path, payload), tn=wwg, tenant_dir=None, facts=policy)
+    runner.enqueue("k", [assets[0].id])
+    report = runner.run_next()
+    assert report.slots == [slot_id_for("wwg", "k", 0)]
+    slot = store.get_slot("wwg", report.slots[0])
+    assert slot.caption == "Fresh start. Book standard cleaning from $175: https://cleaning.example.test/book/"
+    assert policy.check_text(slot.caption).ok and policy.check_text(slot.caption).fact_ids == ["estimate_url",
+                                                                                              "price_standard"]
+    reasons = reasons_by_index(report)
+    assert "price_standard is typed as prose" in reasons[1]
+    assert "claim reviews is hold" in reasons[2]
+    assert "facts: unapproved_claim: eco-friendly" in reasons[3]
+    stored = runner.get_job(runner.jobs()[0].id).output["slots"][0]
+    assert "{{claim:price_standard}}" in stored["caption"]  # the journal keeps what the curator wrote
+
+
+def test_visual_verdicts_must_be_complete_and_a_condemned_frame_is_not_used(make, store, tenant, photos, tmp_path):
+    wwg, policy, assets = wwg_tenant(store, tenant, tmp_path, photos)
+    two = [assets[0].id, assets[1].id]
+    payload = out(
+        proposal(assets, 10, media=two, visual=ok_visual(assets[0], assets[1])),             # complete: made
+        proposal(assets, 11),                                                                   # no visual at all
+        proposal(assets, 12, media=two, visual=ok_visual(assets[0])),                           # second frame missing
+        proposal(assets, 13, visual={assets[0].id: {"caps": "violated"}}),                      # its own verdict
+        proposal(assets, 14, visual={assets[0].id: {"caps": "ok", "hats": "ok"}}),              # unknown rule
+        proposal(assets, 15, visual={**ok_visual(assets[0]), assets[2].id: {"caps": "ok"}}),     # stray media
+        proposal(assets, 16, visual={assets[0].id: {}}),                                        # no verdict for caps
+        proposal(assets, 17, visual={assets[0].id: {"caps": "unsure"}}))                        # unsure passes here
+    runner = make(emit(tmp_path, payload), tn=wwg, tenant_dir=None, facts=policy)
+    runner.enqueue("k", two)
+    report = runner.run_next()
+    assert sorted(report.slots) == sorted(slot_id_for("wwg", "k", i) for i in (0, 7))
+    reasons = reasons_by_index(report)
+    assert "a verdict for every media item and every visual rule is required" in reasons[1]
+    assert f"no verdicts for {assets[1].id}" in reasons[2]
+    assert "violates ['caps']" in reasons[3]
+    assert "unknown rules ['hats']" in reasons[4]
+    assert "not in the slot" in reasons[5]
+    assert "has no verdict for ['caps']" in reasons[6]
+
+
+def test_a_tenant_without_visual_rules_takes_no_verdicts(make, store, tenant, photos, tmp_path):
+    payload = out(proposal(photos, 13, visual={photos[0].id: {"caps": "ok"}}), proposal(photos, 14))
+    runner = make(emit(tmp_path, payload))
+    runner.enqueue("k", [photos[0].id])
+    report = runner.run_next()
+    assert report.slots == [slot_id_for(tenant.slug, "k", 1)]
+    assert "no visual rules" in reasons_by_index(report)[0]
+
+
+def test_frames_planned_by_another_batch_are_taken_reuse_inside_a_batch_is_allowed(make, store, tenant, photos,
+                                                                                  tmp_path):
+    first = make(emit(tmp_path, out(proposal(photos, 10, media=[photos[0].id]), proposal(photos, 12))))
+    first.enqueue("a", [photos[0].id])
+    assert len(first.run_next().slots) == 2  # the same frame twice inside one batch: the curator's choice
+    second = make(emit(tmp_path, out(proposal(photos, 14, day=16), proposal(photos, 15, day=16, media=[photos[1].id]))))
+    second.enqueue("b", [photos[0].id, photos[1].id])
+    report = second.run_next()
+    assert report.slots == [slot_id_for(tenant.slug, "b", 1)], report.rejected
+    assert f"media already planned in slot {slot_id_for(tenant.slug, 'a', 0)}" in reasons_by_index(report)[0]
+    store.cancel(tenant.slug, slot_id_for(tenant.slug, "a", 0))
+    store.cancel(tenant.slug, slot_id_for(tenant.slug, "a", 1))
+    third = make(emit(tmp_path, out(proposal(photos, 16, day=16))))
+    third.enqueue("c", [photos[0].id])
+    assert len(third.run_next().slots) == 1  # a cancelled slot frees its frames
+
+
+def test_a_published_frame_is_not_offered_again(make, store, tenant, photos, tmp_path):
+    done = make(emit(tmp_path, out(proposal(photos, 10))))
+    done.enqueue("a", [photos[0].id])
+    slot = store.get_slot(tenant.slug, done.run_next().slots[0])
+    store.begin_delivery(slot, slot.channel_ids[0])  # a delivery that may be public
+    store.cancel(tenant.slug, slot.id)
+    again = make(emit(tmp_path, out(proposal(photos, 14, day=16))))
+    again.enqueue("b", [photos[0].id])
+    report = again.run_next()
+    assert report.slots == [] and "media already published" in reasons_by_index(report)[0]
+
+
+def test_a_reel_is_exactly_one_video(make, store, tenant, photos, tmp_path):
+    video = Asset(tenant_slug=tenant.slug, source="https://media.test/v.mp4", kind="video", duration=20)
+    store.add_asset(video)
+    payload = out(proposal(photos, 13, kind="reel"), proposal(photos, 15, kind="reel", media=[video.id]))
+    runner = make(emit(tmp_path, payload))
+    runner.enqueue("k", [photos[0].id, video.id])
+    report = runner.run_next()
+    assert report.slots == [slot_id_for(tenant.slug, "k", 1)]
+    assert "a reel is exactly one video" in reasons_by_index(report)[0]
+
+
+def test_the_caption_limit_of_the_channel_type_applies(make, store, tenant, photos, tmp_path):
+    wwg, policy, assets = wwg_tenant(store, tenant, tmp_path, photos, type="gmb")
+    long_text = ("A calm and bright kitchen. " * 60).strip()
+    assert 1500 < len(long_text) < 2200
+    payload = out(proposal(assets, 13, caption=long_text, visual=ok_visual(assets[0])),
+                  proposal(assets, 15, caption=long_text[:1400], visual=ok_visual(assets[0])))
+    runner = make(emit(tmp_path, payload), tn=wwg, tenant_dir=None, facts=policy)
+    runner.enqueue("k", [assets[0].id])
+    report = runner.run_next()
+    assert report.slots == [slot_id_for("wwg", "k", 1)]
+    assert "gmb takes 1500" in reasons_by_index(report)[0]
+
+
+def _dump_input(tmp_path, body_out):
+    return script(tmp_path, "inp = os.environ['CF_INPUT_DIR']\n"
+                            f"open({str(tmp_path / 'seen.json')!r}, 'w').write(open(inp + '/input.json').read())\n"
+                            "files = sorted(os.path.relpath(os.path.join(d, f), inp) for d, _, fs in os.walk(inp) for f in fs)\n"
+                            f"open({str(tmp_path / 'files.json')!r}, 'w').write(json.dumps(files))\n"
+                            f"sys.stdout.write({json.dumps(body_out)!r})\n")
+
+
+def test_input_v2_carries_the_claim_catalogue_rules_plan_and_windows(make, store, tenant, photos, tmp_path):
+    wwg, policy, assets = wwg_tenant(store, tenant, tmp_path, photos)
+    planned = make(emit(tmp_path, out(proposal(assets, 10, visual=ok_visual(assets[0])))), tn=wwg, tenant_dir=None,
+                   facts=policy)
+    planned.enqueue("first", [assets[0].id])
+    assert planned.run_next().outcome == "done"
+    runner = make(_dump_input(tmp_path, out()), tn=wwg, tenant_dir=None, facts=policy)
+    runner.enqueue("second", [assets[1].id])
+    assert runner.run_next().outcome == "done"
+    doc = json.loads((tmp_path / "seen.json").read_text())
+    assert doc["version"] == 2 and doc["tenant"]["approval_mode"] == "none"
+    claims = {c["ref"]: c for c in doc["facts"]["claims"]}
+    assert claims["estimate_url"]["text"] == "https://cleaning.example.test/book/" and "reviews" not in claims
+    assert doc["facts"]["version"] == policy.version and doc["facts"]["visual_rules"] == {"caps": "Avoid"}
+    assert doc["planned"] == [{"at": "2026-11-12T10:00:00.000000+00:00", "kind": "post", "channels": ["demo-feed"],
+                               "media": [assets[0].id]}]
+    window = friday_window(wwg)
+    assert doc["blocked"][0] == {"start": cr._ts(window.start), "end": cr._ts(window.end),
+                                 "places": list(window.names)}
+    assert doc["lead_minutes"] == {"photo": 15, "video": 60}
+    assert doc["tenant"]["channels"][0]["caption_limit"] is None
+
+
+def test_a_preview_replaces_the_original_and_a_bad_preview_fails_the_input(make, store, tenant, photos, tmp_path):
+    from PIL import Image
+    still = tmp_path / "still.jpg"
+    Image.new("RGB", (40, 30), (10, 120, 200)).save(still, "JPEG")
+    runner = make(_dump_input(tmp_path, out()))
+    runner.preview = lambda asset: still if asset.id == photos[0].id else None
+    runner.enqueue("k", [photos[0].id, photos[1].id])
+    assert runner.run_next().outcome == "done"
+    doc = json.loads((tmp_path / "seen.json").read_text())
+    by_id = {a["id"]: a for a in doc["assets"]}
+    assert by_id[photos[0].id]["preview"].startswith("previews/") and by_id[photos[0].id]["file"] is None
+    assert by_id[photos[1].id]["preview"] is None and by_id[photos[1].id]["file"].startswith("assets/")
+    files = json.loads((tmp_path / "files.json").read_text())
+    assert by_id[photos[0].id]["preview"] in files and len([f for f in files if f.startswith("assets/")]) == 1
+
+    text = tmp_path / "not-an-image.jpg"
+    text.write_text("hello")
+    bad = make(_dump_input(tmp_path, out()), max_attempts=1)
+    bad.preview = lambda asset: text
+    job_id = bad.enqueue("bad", [photos[2].id])
+    report = bad.run_next()
+    assert report.outcome == "failed" and "neither JPEG nor PNG" in report.reason
+    assert bad.get_job(job_id).output is None
+
+
+def test_the_command_receives_the_contract_inline_and_its_box(make, tenant, photos, tmp_path):
+    body = ("schema = json.loads(sys.argv[1])\n"
+            "assert '$schema' not in schema and '$id' not in schema and schema['properties']['version'] == {'const': 2}\n"
+            "assert os.path.realpath(sys.argv[2]) == os.path.realpath(os.environ['HOME'])\n"
+            "sys.stdout.write('{\"version\":2,\"slots\":[]}')\n")
+    runner = make([*script(tmp_path, body), "{contract_json}", "{box}"])
+    runner.enqueue("k", [photos[0].id])
+    assert runner.run_next().outcome == "done"
+
+
+def test_the_tenant_prompts_and_configs_load(store, tenant, clock, tmp_path):
+    for slug in ("wwg", "yourhelp"):
+        config = load_curator_config(ROOT / "tenants" / slug)
+        assert config.sandbox == "bwrap" and config.prompt_file == "curator.md"
+        assert "{contract_json}" in config.command and config.env_allow == ["CLAUDE_CODE_OAUTH_TOKEN"]
+        assert "--tools" in config.command and config.command[config.command.index("--tools") + 1] == "Read"
+        assert (ROOT / "tenants" / slug / "curator.md").read_text().strip()
+    wwg_prompt = (ROOT / "tenants/wwg/curator.md").read_text()
+    assert "{{claim:<ref>}}" in wwg_prompt and "visual" in wwg_prompt
+    yourhelp = (ROOT / "tenants/yourhelp/curator.md").read_text()
+    assert "`claims` всегда `[]`" in yourhelp and "донат" in yourhelp and "имена и фамилии детей" in yourhelp
+    wwg = load_tenant(ROOT / "tenants/wwg/tenant.yaml")
+    assert wwg.kind.value == "commerce" and {c.active_publisher.value for c in wwg.channels} == {"legacy_autopost"}
+    assert {c.publisher for c in wwg.channels} == {"dry"}
+
+
+# --- the jail (sandbox: bwrap) --------------------------------------------------------------------------------------
+
+
+def _bwrap_works():
+    from content_factory.curator.sandbox import Bwrap, SandboxError
+    try:
+        jail = Bwrap()
+    except SandboxError:
+        return False
+    with tempfile.TemporaryDirectory() as box:
+        return subprocess.run(jail.argv(["/bin/true"], Path(box)), capture_output=True).returncode == 0
+
+
+needs_bwrap = pytest.mark.skipif(not _bwrap_works(), reason="bubblewrap with user namespaces is not available")
+
+
+def jailed(tmp_path, body):
+    """A curator script that the jail can see: alone in its own directory, stdlib only."""
+    directory = tmp_path / "jailbin"
+    directory.mkdir(exist_ok=True)
+    path = directory / "curator.py"
+    path.write_text("import json, os, sys\n" + body)
+    return ["/usr/bin/python3", "-I", str(path)], [str(directory)]
+
+
+LOOK = ("targets = json.loads(sys.argv[1])\n"
+        "seen = [t for t in targets if os.path.exists(t)]\n"
+        "inp = os.environ['CF_INPUT_DIR']\n"
+        "doc = json.load(open(inp + '/input.json'))\n"
+        "open(os.environ['HOME'] + '/scratch', 'w').write('home is writable')\n"
+        "sys.stdout.write('{\"version\":2,\"slots\":[]}' if not seen and doc['version'] == 2 else 'LEAK ' + repr(seen))\n")
+
+
+def _targets(store, tmp_path):
+    secret = tmp_path / "other-tenant.txt"
+    secret.write_text("not for the curator")
+    found = [str(store.path), str(DEMO_DIR / "policy.md"), str(secret)]
+    found += [p for p in ("/secure", "/root", "/home", "/opt", "/var/lib") if Path(p).exists()]
+    # the home itself is a parent of the test directories (visible, empty); what lies in it must not be
+    on_the_way = {a for a in (tmp_path, *tmp_path.parents)}
+    found += [str(p) for p in sorted(Path.home().iterdir())[:40] if p not in on_the_way and not p.is_symlink()]
+    return found
+
+
+@needs_bwrap
+def test_the_jailed_curator_sees_no_database_no_tenant_files_and_no_home(make, store, photos, tmp_path):
+    command, ro = jailed(tmp_path, LOOK)
+    targets = _targets(store, tmp_path)
+    runner = make([*command, json.dumps(targets)], sandbox="bwrap", sandbox_ro_paths=ro)
+    job_id = runner.enqueue("k", [photos[0].id])
+    report = runner.run_next()
+    assert report.outcome == "done", report.reason
+    assert runner.get_job(job_id).output == out()
+
+
+@needs_bwrap
+def test_without_the_jail_the_same_curator_sees_the_database(make, store, photos, tmp_path):
+    command, _ = jailed(tmp_path, LOOK)
+    runner = make([*command, json.dumps(_targets(store, tmp_path))], max_attempts=1)
+    runner.enqueue("k", [photos[0].id])
+    report = runner.run_next()
+    assert report.outcome == "failed" and "invalid" in report.reason  # it printed LEAK: the probe is meaningful
+
+
+@needs_bwrap
+def test_a_jail_that_would_show_the_database_refuses_the_runner(make, store, photos, tmp_path):
+    command, ro = jailed(tmp_path, LOOK)
+    with pytest.raises(CuratorConfigError, match="shows paths it must hide"):
+        make([*command, "[]"], sandbox="bwrap", sandbox_ro_paths=[*ro, str(store.path.parent)])
+
+
+def test_a_missing_bwrap_refuses_the_runner(make, monkeypatch, photos, tmp_path):
+    real = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None if name == "bwrap" else real(name, *a, **k))
+    command, ro = jailed(tmp_path, LOOK)
+    with pytest.raises(CuratorConfigError, match="bwrap is not installed"):
+        make([*command, "[]"], sandbox="bwrap", sandbox_ro_paths=ro)
+
+
+@needs_bwrap
+def test_the_jailed_curator_dies_with_its_jail_at_the_window(make, store, tenant, photos, tmp_path, clock):
+    window = friday_window(tenant)
+    marker = tmp_path / "jail-started"
+    command, ro = jailed(tmp_path, "import time\nopen(sys.argv[1] + '/m', 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    marker.mkdir()
+    runner = make([*command, str(marker)], sandbox="bwrap", sandbox_ro_paths=ro, timeout_s=30)
+    # the script reports its start in a directory outside its box: bind that one writable, for this test only
+    runner._jail.argv = (lambda original: lambda cmd, box: original(cmd, box)[:-len(cmd) - 1]
+                         + ["--bind", str(marker), str(marker), "--", *cmd])(runner._jail.argv)
+    runner.enqueue("k", [photos[0].id])
+    clock.now = window.start - timedelta(minutes=40)
+
+    def sundown():
+        wait_until(lambda: (marker / "m").exists())
+        clock.now = window.start + timedelta(minutes=1)
+
+    thread = threading.Thread(target=sundown)
+    thread.start()
+    started = time.monotonic()
+    report = runner.run_next()
+    thread.join()
+    assert (report.outcome, report.code) == ("shabbat", "in_window") and time.monotonic() - started < 10
+    assert wait_until(lambda: subprocess.run(["pgrep", "-f", str(command[-1])], capture_output=True).returncode == 1, 5)
