@@ -560,6 +560,19 @@ class Store:
             self.db.execute("UPDATE slot SET missed=1 WHERE tenant_slug=? AND id=?", (slot.tenant_slug, slot.id))
             self._event(slot.tenant_slug, "slot_missed", slot_id=slot.id)
 
+    def beat_start(self, tenant: str, service: str, at: datetime) -> None:
+        """A tick took the lock (migration 011). The row reads "running" until `beat_end` clears that."""
+        with self.db:
+            self.db.execute("""INSERT INTO service_beat(tenant_slug,service,started_at) VALUES(?,?,?)
+                ON CONFLICT(tenant_slug,service) DO UPDATE SET started_at=excluded.started_at,
+                finished_at=NULL,error=NULL""", (tenant, service, utc_text(at)))
+
+    def beat_end(self, tenant: str, service: str, at: datetime, error: str | None = None) -> None:
+        """The tick ended. `error` is an exception class name, not a message."""
+        with self.db:
+            self.db.execute("UPDATE service_beat SET finished_at=?,error=? WHERE tenant_slug=? AND service=?",
+                            (utc_text(at), error, tenant, service))
+
     def consume_postiz_token(self, tenant: str, scope: str, limit: int, at: datetime) -> float:
         """Persistent per-org bucket, deliberately limited to one burst token."""
         with self.db:

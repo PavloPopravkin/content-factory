@@ -1,0 +1,655 @@
+"""Health watchdog (PLAN-PLATFORM 7.5 item 6, F5 T5.3; automation-inventory CF-7, CF-9).
+
+The stand here is real where it matters: the policy API is the real FastAPI app, the heartbeat is written by the real
+`scheduler.tick`, the alert goes through the real outbox. Only the transports are fake: HTTP is routed by respx (so
+"the factory is stopped" is a connection error) and Telegram is `FakeTelegramIO`. Nothing here reaches a network.
+"""
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+import json
+import secrets
+import shutil
+import threading
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from content_factory import health, scheduler, shabbat
+from content_factory.api.policy import PROBE_ORG, create_app, sign_request, sign_response
+from content_factory.bot.telegram_io import FakeTelegramIO, Uncertain
+from content_factory.cli import app as cli_app
+from content_factory.config import load_tenant
+from content_factory.health import HealthConfig, Status
+from content_factory.storage import LockedError, Store
+
+SECRET = "k" * 40
+ORG = "org-1"
+BOT, CHAT, TOKEN_REF = "7900", 4242, "CF_ALERT_BOT_TOKEN"
+POLICY, POSTIZ = "http://policy.test", "http://postiz.test/"
+WED = datetime(2026, 11, 4, 10, 0, tzinfo=timezone.utc)           # far from every Shabbat window
+SATURDAY_NOON = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
+MIN = timedelta(minutes=1)
+
+
+class Clock:
+    def __init__(self, now: datetime = WED) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@dataclass
+class World:
+    cfg: HealthConfig
+    tenant: object
+    store: Store
+    clock: Clock
+    io: FakeTelegramIO
+    client: httpx.Client
+    policy: TestClient
+    policy_down: bool = False
+    postiz_down: bool = False
+    postiz_calls: int = 0
+    mutate: object = None  # (request, response) -> response, applied to the policy answer
+    ops: list = field(default_factory=list)
+
+    # transports ------------------------------------------------------------------------------------------------
+    def policy_handler(self, request: httpx.Request) -> httpx.Response:
+        if self.policy_down:
+            raise httpx.ConnectError("connection refused", request=request)
+        answer = self.policy.post(request.url.path, content=request.content,
+                                  headers={k: v for k, v in request.headers.items() if k.lower().startswith("x-cf-")})
+        response = httpx.Response(answer.status_code, content=answer.content, headers={
+            k: v for k, v in answer.headers.items() if k.lower() in ("content-type", "x-cf-response-signature")})
+        return self.mutate(request, response) if self.mutate else response
+
+    def postiz_handler(self, request: httpx.Request) -> httpx.Response:
+        self.postiz_calls += 1
+        if self.postiz_down:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, text="ok")
+
+    # the factory ------------------------------------------------------------------------------------------------
+    def beat(self, at: datetime | None = None) -> None:
+        """A publish tick by the real scheduler, at `at` (default: now). Nothing is due, so it publishes nothing."""
+        when = at or self.clock.now
+        scheduler.tick(self.store, self.tenant, clock=lambda: when)
+
+    def admit(self, post_id: str = "ghost") -> httpx.Response:
+        """A guard call for a post the factory never made: a real signed admit, answered with a journaled deny."""
+        body = json.dumps({"org_id": ORG, "post_id": post_id, "integration_id": "i", "step": "send", "attempt_id": "a",
+                           "op_id": f"op-{len(self.ops)}", "path": "api", "text": "", "media": [], "settings": {},
+                           "publish_date": self.clock.now.isoformat()}).encode()
+        self.ops.append(post_id)
+        nonce, stamp = secrets.token_hex(12), int(self.clock.now.timestamp())
+        return self.policy.post("/policy/admit", content=body, headers={
+            "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": sign_request(
+                SECRET, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=body)})
+
+    # the watchdog -----------------------------------------------------------------------------------------------
+    def run(self, cfg: HealthConfig | None = None) -> health.HealthReport:
+        return health.run(cfg or self.cfg, io=self.io, client=self.client, clock=self.clock)
+
+    def at(self, moment: datetime) -> None:
+        self.clock.now = moment
+
+    def outbox(self) -> list[dict]:
+        with Store(self.cfg.state_db) as state:
+            return [dict(r) for r in state.db.execute(
+                "SELECT dedupe_key,kind,state,not_before,text FROM bot_outbox ORDER BY rowid")]
+
+    def window(self) -> shabbat.Window:
+        verdict = shabbat.check(SATURDAY_NOON, self.cfg.locations)
+        assert verdict.window is not None and verdict.window.contains(SATURDAY_NOON)
+        return verdict.window
+
+    def texts(self) -> list[str]:
+        return [m["text"] for m in self.io.sent]
+
+
+def build(tmp_path, tenant, client, respx_mock) -> World:
+    tenant.postiz_org_id, tenant.postiz_api_key_ref = ORG, "POSTIZ_KEY"
+    store = Store(tmp_path / "factory.sqlite3")
+    store.db.execute("PRAGMA synchronous=OFF")  # these tests are about logic; fsync only makes them slow
+    store.migrate()
+    store.register(tenant)
+    clock = Clock()
+    policy = TestClient(create_app(db_path=store.path, tenants=[tenant], secret=SECRET, clock=clock))
+    cfg = HealthConfig(store.path, tmp_path / "factory.health.sqlite3", (tenant,), BOT, TOKEN_REF, CHAT,
+                       policy_url=POLICY, policy_secret=SECRET, postiz_url=POSTIZ)
+    world = World(cfg, tenant, store, clock, FakeTelegramIO(), client, policy)
+    respx_mock.route(host="policy.test").mock(side_effect=world.policy_handler)
+    respx_mock.route(host="postiz.test").mock(side_effect=world.postiz_handler)
+    return world
+
+
+@pytest.fixture
+def world(tmp_path, tenant, client, respx_mock):
+    w = build(tmp_path, tenant, client, respx_mock)
+    yield w
+    w.store.db.close()
+
+
+def by_name(report: health.HealthReport) -> dict[str, health.CheckResult]:
+    return {c.name: c for c in report.checks}
+
+
+def statuses(report: health.HealthReport) -> dict[str, str]:
+    return {c.name: c.status.value for c in report.checks}
+
+
+# --- a healthy factory is silent ---------------------------------------------------------------------------------
+
+def test_a_healthy_factory_passes_every_check_and_says_nothing(world):
+    world.beat(WED - 30 * timedelta(seconds=1))
+    report = world.run()
+    assert statuses(report) == {"db": "ok", "ticks": "ok", "guard_api": "ok", "postiz": "ok"}
+    assert report.ok and report.facts == {"guard_denials_24h": 0, "unknown_deliveries": 0}
+    assert world.io.calls == [] and world.outbox() == []
+    first = health.read_status(world.cfg.state_db)
+    assert {n: e["status"] for n, e in first.items()} == {"db": "ok", "ticks": "ok", "guard_api": "ok", "postiz": "ok"}
+    world.at(WED + 5 * MIN)
+    world.beat()
+    assert world.run().ok
+    second = health.read_status(world.cfg.state_db)
+    assert {n: e["since"] for n, e in second.items()} == {n: e["since"] for n, e in first.items()}  # "ok since" is stable
+    assert all(second[n]["updated_at"] > first[n]["updated_at"] for n in second)
+
+
+def test_the_probe_leaves_no_guard_event_and_is_never_an_allow(world):
+    world.beat()
+    for _ in range(3):
+        assert world.run().ok
+    assert world.store.db.execute("SELECT count(*) FROM guard_event").fetchone()[0] == 0
+    assert world.store.db.execute("SELECT count(*) FROM policy_nonce").fetchone()[0] == 3  # it did write: the DB is exercised
+    assert world.store.db.execute("SELECT count(*) FROM attempt").fetchone()[0] == 0
+
+
+def test_no_tenant_may_own_the_probe_organisation(world):
+    other = world.tenant.model_copy(deep=True)
+    other.postiz_org_id = PROBE_ORG
+    with pytest.raises(ValueError, match="reserved"):
+        create_app(db_path=world.store.path, tenants=[other], secret=SECRET)
+
+
+# --- the factory stops (the done criterion) ---------------------------------------------------------------------
+
+def test_a_stopped_factory_alerts_within_two_minutes(world):
+    """Cron runs the watchdog every minute. The factory is healthy until 10 s after the first run, then stops."""
+    stopped_at = WED + timedelta(seconds=10)
+    first_alert_at = None
+    for minute in range(0, 4):
+        world.at(WED + minute * MIN)
+        if world.clock.now < stopped_at:
+            world.beat()                       # the live factory ticks
+        else:
+            world.policy_down = True           # factory-api is gone and no tick runs any more
+        world.run()
+        if world.io.sent and first_alert_at is None:
+            first_alert_at = world.clock.now
+    assert first_alert_at is not None
+    assert first_alert_at - stopped_at <= 2 * MIN
+    message = world.io.sent[0]
+    assert message["chat_id"] == CHAT and message["bot_id"] == BOT
+    assert 'Проверка "policy API для guard" не проходит' in message["text"] and "отклоняет все посты" in message["text"]
+    assert "docs/runbook-guard.md" in message["text"]
+    assert SECRET not in message["text"]
+
+
+def test_silence_of_the_tick_is_an_incident_only_after_two_minutes(world):
+    world.beat(WED)
+    world.at(WED + timedelta(seconds=120))
+    assert statuses(world.run())["ticks"] == "ok" and world.io.calls == []
+    world.at(WED + timedelta(seconds=121))
+    report = world.run()
+    assert by_name(report)["ticks"].status is Status.FAIL and "no tick for 121 s" in by_name(report)["ticks"].detail
+    [message] = world.io.sent
+    assert 'Проверка "tick планировщика" не проходит' in message["text"] and "Новые посты не уходят" in message["text"]
+
+
+def test_a_tenant_that_never_ticked_is_a_failure_not_a_pass(world):
+    report = world.run()
+    assert by_name(report)["ticks"].status is Status.FAIL and "no tick recorded" in by_name(report)["ticks"].detail
+
+
+def test_a_tick_that_crashed_is_reported_with_its_class_name_only(world, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("secret-looking message https://x:y@host")
+    monkeypatch.setattr(scheduler, "_tick", boom)
+    with pytest.raises(RuntimeError):
+        world.beat()
+    row = dict(world.store.db.execute("SELECT * FROM service_beat").fetchone())
+    assert row["error"] == "RuntimeError" and row["finished_at"] is not None
+    report = world.run()
+    assert "last tick failed (RuntimeError)" in by_name(report)["ticks"].detail
+    assert "secret-looking" not in " ".join(world.texts())
+
+
+def test_a_tick_that_hangs_is_reported_only_after_its_own_limit(world):
+    world.store.beat_start(world.tenant.slug, "tick", WED)   # started, never ended: running, or the process died
+    world.at(WED + 9 * MIN)
+    assert statuses(world.run())["ticks"] == "ok"
+    world.at(WED + 11 * MIN)
+    assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+
+
+def test_a_heartbeat_from_the_future_does_not_hide_a_dead_tick(world):
+    world.beat(WED + 10 * MIN)
+    assert "in the future" in by_name(world.run())["ticks"].detail
+
+
+def test_the_real_tick_writes_its_heartbeat_and_survives_a_missing_table(world):
+    world.beat(WED)
+    row = dict(world.store.db.execute("SELECT * FROM service_beat").fetchone())
+    assert (row["tenant_slug"], row["service"], row["error"]) == (world.tenant.slug, "tick", None)
+    assert row["started_at"] == row["finished_at"] == WED.isoformat()
+    world.store.db.execute("DROP TABLE service_beat")  # a diagnostic must never stop a publish tick
+    assert world.beat() is None
+
+
+# --- the guard API probe -----------------------------------------------------------------------------------------
+
+def forged(status: int, body: dict, sign=True):
+    def mutate(request, response):
+        nonce = request.headers["x-cf-nonce"]
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+        headers = {"content-type": "application/json"}
+        if sign:
+            headers["X-CF-Response-Signature"] = sign_response(SECRET, nonce=nonce, status=status, body=raw)
+        return httpx.Response(status, content=raw, headers=headers)
+    return mutate
+
+
+@pytest.mark.parametrize("how,expected", [
+    ("down", "unreachable (ConnectError)"),
+    ("secret", "answers 401"),
+    ("unsigned", "is not signed with our secret"),
+    ("allow", "ALLOWED the probe"),
+    ("other_deny", "not the probe deny"),
+    ("not_json", "not JSON"),
+])
+def test_each_way_the_policy_api_can_be_wrong_is_a_failure_with_its_own_words(world, how, expected):
+    world.beat()
+    cfg = world.cfg
+    if how == "down":
+        world.policy_down = True
+    elif how == "secret":
+        cfg = replace(cfg, policy_secret="z" * 40)
+    elif how == "unsigned":
+        world.mutate = lambda request, response: httpx.Response(response.status_code, content=response.content)
+    elif how == "allow":
+        world.mutate = forged(200, {"allow": True, "code": "ok", "reasons": []})
+    elif how == "other_deny":
+        world.mutate = forged(403, {"allow": False, "code": "denied", "reasons": ["unknown_org"]})
+    else:
+        def not_json(request, response):
+            raw = b"<html>"
+            return httpx.Response(403, content=raw, headers={"X-CF-Response-Signature": sign_response(
+                SECRET, nonce=request.headers["x-cf-nonce"], status=403, body=raw)})
+        world.mutate = not_json
+    result = by_name(world.run(cfg))["guard_api"]
+    assert result.status is Status.FAIL and expected in result.detail
+
+
+def test_a_policy_api_with_a_broken_database_is_a_503_failure(world):
+    world.beat()
+    world.store.db.execute("DROP TABLE policy_nonce")
+    result = by_name(world.run())["guard_api"]
+    assert result.status is Status.FAIL and "503" in result.detail
+
+
+# --- the factory database ----------------------------------------------------------------------------------------
+
+def test_a_lost_factory_database_still_alerts_because_the_watchdog_keeps_its_own(world):
+    world.beat()
+    assert world.run().ok
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(world.store.path) + suffix).unlink(missing_ok=True)
+    world.policy_down = True
+    report = world.run()
+    assert statuses(report)["db"] == "fail" and statuses(report)["ticks"] == "skipped"
+    assert any('Проверка "база фабрики" не проходит' in t for t in world.texts())
+    assert not any("tick планировщика" in t for t in world.texts())  # one root cause, one alert
+
+
+def test_a_corrupt_factory_database_is_a_crashed_check_which_is_a_failure(world):
+    world.store.db.close()
+    world.store.path.write_bytes(b"this is not a sqlite file" * 500)
+    for suffix in ("-wal", "-shm"):
+        Path(str(world.store.path) + suffix).unlink(missing_ok=True)
+    result = by_name(world.run())["db"]
+    assert result.status is Status.FAIL and "DatabaseError" in result.detail
+    assert any('"база фабрики"' in t for t in world.texts())
+
+
+def test_an_unmigrated_factory_database_names_the_fix(world):
+    world.beat()
+    world.store.db.execute("DROP TABLE guard_event")
+    assert "run `cf db migrate`: guard_event" in by_name(world.run())["db"].detail
+
+
+# --- one incident, one message ----------------------------------------------------------------------------------
+
+def test_an_incident_sends_one_message_and_one_recovery_and_a_new_incident_sends_again(world):
+    world.beat()
+    world.policy_down = True
+    for minute in range(3):
+        world.at(WED + minute * MIN)
+        world.beat()
+        world.run()
+    assert len(world.io.sent) == 1
+    world.policy_down = False
+    world.at(WED + 3 * MIN)
+    world.beat()
+    report = world.run()
+    assert report.ok and len(world.io.sent) == 2
+    assert 'снова в порядке. Проверка "policy API для guard" проходит с 10:03 UTC, сбой длился 3 мин' in world.texts()[1]
+    world.run()
+    assert len(world.io.sent) == 2
+    world.policy_down = True
+    world.at(WED + 4 * MIN)
+    world.beat()
+    world.run()
+    assert len(world.io.sent) == 3
+    assert [r["dedupe_key"].rsplit(":", 1)[-1] for r in world.outbox()] == ["down", "up", "down"]
+
+
+def test_a_flapping_blip_that_never_opened_an_incident_sends_no_recovery(world):
+    world.postiz_down = True            # postiz opens an incident only after 3 failed runs in a row
+    world.beat()
+    world.run()
+    world.postiz_down = False
+    world.beat()
+    assert world.run().ok and world.io.calls == []
+
+
+def test_postiz_is_debounced_and_is_the_only_check_that_is(world):
+    world.postiz_down = True
+    for minute in range(2):
+        world.at(WED + minute * MIN)
+        world.beat()
+        report = world.run()
+        assert by_name(report)["postiz"].status is Status.FAIL and world.io.calls == []
+    world.at(WED + 2 * MIN)
+    world.beat()
+    world.run()
+    [message] = world.io.sent
+    assert 'Проверка "доступ к Postiz" не проходит' in message["text"]
+
+
+# --- the Shabbat window (CF-7, CF-9) ----------------------------------------------------------------------------
+
+def test_dead_factory_alert_waits_for_window_end(world):
+    """CF-7. The checks run in the window; the alert is held by the outbox and leaves once, after the window."""
+    w = world.window()
+    world.beat(w.start - 10 * MIN)                   # the factory died before the window opened
+    world.policy_down = True
+    world.at(w.start + MIN)
+    inside = world.run()
+    assert {n for n, c in by_name(inside).items() if c.status is Status.FAIL} == {"ticks", "guard_api"}
+    assert by_name(inside)["db"].status is Status.OK                 # the local checks ran in the window
+    assert by_name(inside)["postiz"].status is Status.SKIPPED        # an outgoing call to Postiz did not
+    assert world.postiz_calls == 0 and world.io.calls == []
+    held = world.outbox()
+    assert [r["state"] for r in held] == ["held", "held"] and {r["not_before"] for r in held} == {
+        w.end.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
+    world.at(w.end - MIN)
+    world.run()
+    assert world.io.calls == [] and len(world.outbox()) == 2         # no duplicate, nothing sent one minute early
+    world.at(w.end + MIN)
+    world.run()
+    [message] = world.io.sent                                        # ONE message, both alerts, in arrival order
+    assert message["chat_id"] == CHAT
+    assert "policy API для guard" in message["text"] and "tick планировщика" in message["text"]
+    assert {r["state"] for r in world.outbox()} == {"sent"}
+
+
+def test_guard_alert_waits_for_window_end(world):
+    """CF-9. Denials made inside the window are reported in one digest after it."""
+    w = world.window()
+    world.beat()
+    assert world.run().ok                                            # first run sets the cursor: history is not news
+    world.at(w.start + MIN)
+    world.beat()
+    for post in ("ghost-1", "ghost-2", "ghost-3"):
+        assert world.admit(post).status_code == 403
+    inside = world.run()
+    assert inside.queued and world.io.calls == []
+    [row] = world.outbox()
+    assert row["state"] == "held" and row["kind"] == "alert" and row["dedupe_key"].startswith("health:guard:")
+    world.at(w.end - MIN)
+    world.beat()
+    world.run()
+    assert world.io.calls == []
+    world.at(w.end + MIN)
+    world.beat()
+    world.run()
+    [message] = world.io.sent
+    assert "Отказы guard Postiz, всего 3" in message["text"] and "unknown_post (3)" in message["text"]
+    assert ORG in message["text"] and "/factory/journal" in message["text"]
+    world.beat()
+    world.run()
+    assert len(world.io.sent) == 1                                   # the cursor moved on: no second digest
+
+
+def test_guard_denials_are_digested_at_most_once_per_gap_and_never_lost(world):
+    world.beat()
+    world.run()
+    world.admit("g1")
+    world.at(WED + MIN)
+    world.beat()
+    world.run()
+    assert len(world.io.sent) == 1 and "всего 1" in world.texts()[0]
+    world.admit("g2")
+    world.admit("g3")
+    world.at(WED + 5 * MIN)
+    world.beat()
+    world.run()
+    assert len(world.io.sent) == 1                                   # inside the 15 minute gap: they wait behind the cursor
+    world.at(WED + 20 * MIN)
+    world.beat()
+    world.run()
+    assert len(world.io.sent) == 2 and "всего 2" in world.texts()[1]
+    assert world.run().facts["guard_denials_24h"] == 3
+
+
+def test_a_shabbat_check_that_fails_holds_the_alert_and_skips_the_outgoing_probe(world, monkeypatch):
+    monkeypatch.setattr(shabbat, "check", lambda *a, **k: shabbat.Verdict(False, shabbat.Code.ERR_INTERNAL, "boom"))
+    world.beat()
+    world.policy_down = True
+    report = world.run()
+    assert "Shabbat check failed (error_internal)" in by_name(report)["postiz"].detail and world.postiz_calls == 0
+    assert world.io.calls == [] and [r["state"] for r in world.outbox()] == ["held"]
+    monkeypatch.undo()
+    world.at(WED + MIN)
+    world.beat()
+    world.run()
+    assert len(world.io.sent) == 1
+
+
+# --- a lost alert -----------------------------------------------------------------------------------------------
+
+def test_an_alert_telegram_lost_is_queued_again_as_a_new_message_a_bounded_number_of_times(world):
+    cfg = replace(world.cfg, alert_retries=1, alert_retry_gap=2 * MIN)
+    world.io.failures = [Uncertain("reset"), Uncertain("reset"), Uncertain("reset")]
+    world.policy_down = True
+    for minute in range(0, 9):
+        world.at(WED + minute * MIN)
+        world.beat()
+        world.run(cfg)
+    attempts = [c for c in world.io.calls if c[0] == "send_message"]
+    assert len(attempts) == 2                                        # the alert and one retry, then it stops
+    assert [r["state"] for r in world.outbox()] == ["unknown", "unknown"]
+    assert [r["dedupe_key"].rsplit(":", 1)[-1] for r in world.outbox()] == ["down", "r1"]
+
+
+def test_a_retry_that_gets_through_ends_the_retrying(world):
+    cfg = replace(world.cfg, alert_retry_gap=2 * MIN)
+    world.io.failures = [Uncertain("reset")]
+    world.policy_down = True
+    for minute in range(0, 8):
+        world.at(WED + minute * MIN)
+        world.beat()
+        world.run(cfg)
+    assert len(world.io.sent) == 1 and [r["state"] for r in world.outbox()] == ["unknown", "sent"]
+
+
+# --- the alert path itself --------------------------------------------------------------------------------------
+
+def test_a_broken_alert_path_is_reported_in_the_exit_state_not_swallowed(world, tmp_path):
+    (tmp_path / "afile").write_text("x")
+    cfg = replace(world.cfg, state_db=tmp_path / "afile" / "health.sqlite3")
+    world.policy_down = True
+    report = world.run(cfg)
+    assert not report.ok and report.alert_error and by_name(report)["guard_api"].status is Status.FAIL
+    assert any(line.startswith("ALERT PATH BROKEN") for line in report.lines())
+
+
+def test_two_overlapping_runs_do_not_both_record(world):
+    world.beat()
+    with Store(world.cfg.state_db) as other:
+        other.migrate()
+        with other.lock():
+            with pytest.raises(LockedError):
+                world.run()
+
+
+# --- configuration is checked at start ---------------------------------------------------------------------------
+
+def test_config_refuses_what_would_silently_not_watch(world, tmp_path):
+    cfg = world.cfg
+    with pytest.raises(ValueError, match="must not live in the factory database"):
+        replace(cfg, state_db=cfg.factory_db)
+    with pytest.raises(ValueError, match="NAME of an environment variable"):
+        replace(cfg, alert_token_ref="123:ABC-actual-token")
+    with pytest.raises(ValueError, match="CF_POLICY_URL"):
+        replace(cfg, policy_url=None)
+    with pytest.raises(ValueError, match="at least 32 bytes"):
+        replace(cfg, policy_secret="short")
+    with pytest.raises(ValueError, match="nonzero integer"):
+        replace(cfg, alert_chat_id=0)
+    with pytest.raises(ValueError, match="at least one tenant"):
+        replace(cfg, tenants=())
+    assert "k" * 10 not in repr(cfg)                                  # the secret is not in a log line
+
+
+def test_config_from_env(world, tmp_path):
+    env = {"CF_ALERT_BOT_ID": BOT, "CF_ALERT_BOT_TOKEN_REF": TOKEN_REF, "CF_ALERT_CHAT_ID": "4242",
+           "CF_POLICY_URL": POLICY, "CF_POLICY_HMAC_SECRET": SECRET, "CF_POSTIZ_URL": "http://postiz.test"}
+    cfg = HealthConfig.from_env([world.tenant], factory_db=tmp_path / "f.sqlite3", env=env)
+    assert cfg.state_db == tmp_path / "f.health.sqlite3" and cfg.postiz_url == "http://postiz.test"
+    assert HealthConfig.from_env([world.tenant], factory_db=tmp_path / "f.sqlite3", env={
+        **env, "CF_HEALTH_DB": str(tmp_path / "other.sqlite3")}).state_db == tmp_path / "other.sqlite3"
+    for missing in ("CF_ALERT_BOT_ID", "CF_ALERT_BOT_TOKEN_REF", "CF_ALERT_CHAT_ID"):
+        with pytest.raises(ValueError, match=missing):
+            HealthConfig.from_env([world.tenant], factory_db=tmp_path / "f.sqlite3", env={
+                k: v for k, v in env.items() if k != missing})
+    with pytest.raises(ValueError, match="integer"):
+        HealthConfig.from_env([world.tenant], factory_db=tmp_path / "f.sqlite3", env={**env, "CF_ALERT_CHAT_ID": "pavel"})
+
+
+# --- the command-line entry --------------------------------------------------------------------------------------
+
+def test_cf_health_run_wires_config_token_and_exit_code(tmp_path, respx_mock, monkeypatch):
+    root = tmp_path / "tenants"
+    shutil.copytree(Path(__file__).parents[1] / "examples/tenants/demo", root / "demo")
+    with (root / "demo" / "tenant.yaml").open("a") as handle:
+        handle.write(f"postiz_org_id: {ORG}\npostiz_api_key_ref: POSTIZ_KEY\n")
+    db = tmp_path / "db.sqlite3"
+    demo = load_tenant(root / "demo")
+    with Store(db) as store:
+        store.migrate()
+        store.register(demo)
+        store.beat_start("demo", "tick", WED - 5 * timedelta(seconds=1))
+        store.beat_end("demo", "tick", WED - 4 * timedelta(seconds=1))
+    clock = Clock()
+    monkeypatch.setattr(health, "_utcnow", clock)
+    policy = TestClient(create_app(db_path=db, tenants=[demo], secret=SECRET, clock=clock))
+    state = {"down": False}
+
+    def policy_handler(request):
+        if state["down"]:
+            raise httpx.ConnectError("refused", request=request)
+        answer = policy.post(request.url.path, content=request.content, headers={
+            k: v for k, v in request.headers.items() if k.lower().startswith("x-cf-")})
+        return httpx.Response(answer.status_code, content=answer.content, headers={
+            k: v for k, v in answer.headers.items() if k.lower() in ("content-type", "x-cf-response-signature")})
+    respx_mock.route(host="policy.test").mock(side_effect=policy_handler)
+    respx_mock.route(host="postiz.test").mock(return_value=httpx.Response(200))
+    telegram = respx_mock.post("https://api.telegram.org/bot123:fake-token/sendMessage").mock(
+        return_value=httpx.Response(200, json={"ok": True, "result": {"message_id": 77}}))
+    for name, value in (("CF_ALERT_BOT_ID", BOT), ("CF_ALERT_BOT_TOKEN_REF", TOKEN_REF), ("CF_ALERT_CHAT_ID", "4242"),
+                        ("CF_POLICY_URL", POLICY), ("CF_POLICY_HMAC_SECRET", SECRET), ("CF_POSTIZ_URL", POSTIZ)):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv(TOKEN_REF, "123:fake-token")
+
+    def cf(*args):
+        return CliRunner().invoke(cli_app, ["--db", str(db), "--tenants-root", str(root), "health", *args])
+
+    ok = cf("run")
+    assert ok.exit_code == 0, ok.output
+    assert "ok      guard_api" in ok.output and telegram.call_count == 0
+    state["down"] = True
+    clock.now = WED + MIN
+    down = cf("run")
+    assert down.exit_code == 1 and "fail    guard_api" in down.output and "queued 1 message(s)" in down.output
+    [call] = telegram.calls
+    sent = json.loads(call.request.content)
+    assert sent["chat_id"] == 4242 and 'Проверка "policy API для guard"' in sent["text"]
+    assert "123:fake-token" not in down.output
+    status = cf("status")
+    assert status.exit_code == 0 and "fail  guard_api" in status.output and "ok    db" in status.output
+    dry = cf("run", "--dry")
+    assert dry.exit_code == 1 and telegram.call_count == 1       # --dry checks and prints, queues and sends nothing
+    monkeypatch.delenv(TOKEN_REF)
+    refused = cf("run")
+    assert refused.exit_code == 1 and TOKEN_REF in refused.output
+
+
+def test_cf_health_status_before_any_run(tmp_path, monkeypatch):
+    root = tmp_path / "tenants"
+    shutil.copytree(Path(__file__).parents[1] / "examples/tenants/demo", root / "demo")
+    for name, value in (("CF_ALERT_BOT_ID", BOT), ("CF_ALERT_BOT_TOKEN_REF", TOKEN_REF), ("CF_ALERT_CHAT_ID", "4242")):
+        monkeypatch.setenv(name, value)
+    result = CliRunner().invoke(cli_app, ["--db", str(tmp_path / "db.sqlite3"), "--tenants-root", str(root), "health", "status"])
+    assert result.exit_code == 0 and "has not run" in result.output
+
+
+# --- the stand: a real server that is really stopped ------------------------------------------------------------
+
+def test_stopping_a_real_policy_server_gives_an_alert_within_two_minutes(world, respx_mock, tmp_path):
+    """Not a stub: uvicorn serves the real policy app on a loopback port, the watchdog calls it over a socket, the
+    server is stopped, and the next watchdog run alerts. Only Telegram is fake."""
+    import uvicorn
+    respx_mock.route(host="127.0.0.1").pass_through()
+    server = uvicorn.Server(uvicorn.Config(
+        create_app(db_path=world.store.path, tenants=[world.tenant], secret=SECRET, clock=world.clock),
+        host="127.0.0.1", port=0, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert server.started
+    port = server.servers[0].sockets[0].getsockname()[1]
+    cfg = replace(world.cfg, policy_url=f"http://127.0.0.1:{port}", probe_timeout_s=2)
+    try:
+        world.beat()
+        assert world.run(cfg).ok and world.io.calls == []
+        server.should_exit = True
+        thread.join(10)
+        assert not thread.is_alive()
+        world.at(WED + MIN)
+        world.beat()                                             # only factory-api died; the tick still runs
+        report = world.run(cfg)
+        assert by_name(report)["guard_api"].status is Status.FAIL
+        [message] = world.io.sent
+        assert 'Проверка "policy API для guard" не проходит' in message["text"]
+    finally:
+        server.should_exit = True
+        thread.join(10)
