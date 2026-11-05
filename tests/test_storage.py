@@ -6,7 +6,9 @@ import sqlite3
 
 import pytest
 
+from content_factory import storage
 from content_factory.models import Asset, Delivery, Part, Result, Slot, State
+from content_factory.scheduler import tick
 from content_factory.storage import (ApprovalDenied, ApprovalError, LockedError, Store, Via,
                                      execution_payload, payload_hash)
 
@@ -458,3 +460,72 @@ def test_approval_hash_v2_media_order_and_tenant_matter(store, tenant, slot, tmp
     store.add_slot(twin)
     store.add_slot(plain)
     assert payload_hash(execution_payload(twin, [], [])) != payload_hash(execution_payload(plain, [], []))
+
+
+# --- review of T1.3 (cross-family): remote media URL gates the approval; nonce expiry uses the decision-time clock ---
+
+CLAIMED = "ab" * 32
+
+
+def swap_source(store, asset_id, source):
+    with store.db:
+        store.db.execute("UPDATE asset SET data=json_set(data,'$.source',?) WHERE id=?", (source, asset_id))
+
+
+def test_approval_hash_v2_remote_url_gates_the_approval_even_with_a_claimed_digest(store, tenant, slot, tmp_path):
+    remote = Asset(tenant_slug=tenant.slug, source="https://media.test/approved.jpg", kind="photo", sha256=CLAIMED, size=10)
+    store.add_asset(remote)
+    local, _ = local_photo(store, slot, tmp_path)
+    slot.media_ids = [remote.id]
+    twin = slot.model_copy(update={"id": "twin", "media_ids": [local.id]})
+    store.add_slot(slot)
+    store.add_slot(twin)
+    remote_before = hash_of(store, slot)
+    swap_source(store, remote.id, "https://media.test/unapproved.jpg")  # same claimed digest, other address
+    assert hash_of(store, slot) != remote_before
+    local_before = hash_of(store, twin)
+    swap_source(store, local.id, "https://media.test/unapproved.jpg")  # local file -> URL keeps the pinned sha256
+    assert hash_of(store, twin) != local_before
+
+
+def test_approval_is_reset_and_nothing_is_sent_when_the_media_url_is_swapped(store, tenant, slot, approver, now, client):
+    tenant.approval.mode = "manual"
+    remote = Asset(tenant_slug=tenant.slug, source="https://media.test/approved.jpg", kind="photo", sha256=CLAIMED, size=10)
+    store.add_asset(remote)
+    slot.media_ids = [remote.id]
+    store.add_slot(slot)
+    store.approve(tenant.slug, slot.id, actor=approver, via="cli", at=now)
+    swap_source(store, remote.id, "https://media.test/unapproved.jpg")
+    report = tick(store, tenant, clock=lambda: now, client=client)
+    assert (report.published, report.blocked) == (0, 1)
+    assert not store.deliveries(tenant.slug)
+    assert store.get_slot(tenant.slug, slot.id).approved_version is None
+
+
+def test_approval_nonce_that_expires_while_hashing_is_rejected_and_the_decision_is_timestamped_late(
+        store, tenant, slot, approver, now, monkeypatch):
+    store.add_slot(slot)
+    challenge = card(store, slot, now, minutes=1)
+    clock = [now]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    real_pinned = Store._pinned
+
+    def slow_hashing(self, target):
+        result = real_pinned(self, target)
+        clock[0] = now + timedelta(minutes=2)  # hashing a big file took longer than the card lives
+        return result
+
+    monkeypatch.setattr(storage, "datetime", Clock)
+    monkeypatch.setattr(Store, "_pinned", slow_hashing)
+    with pytest.raises(ApprovalError, match="expired"):
+        store.approve(tenant.slug, slot.id, actor=approver, via="bot", nonce=challenge.nonce)
+    assert store.get_slot(tenant.slug, slot.id).approved_version is None and not store.approvals(tenant.slug, slot.id)
+    assert store.db.execute("SELECT consumed_at FROM approval_nonce WHERE nonce=?", (challenge.nonce,)).fetchone()[0] is None
+    clock[0] = now
+    record = store.approve(tenant.slug, slot.id, actor=approver, via="cli")  # no `at`: stamped when it was decided
+    assert record.ts == now + timedelta(minutes=2)

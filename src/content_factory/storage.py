@@ -68,10 +68,14 @@ class ApprovalRecord(Model):
 
 
 def media_digest(asset: Asset) -> dict[str, Any]:
-    """What is published, not where it lives: byte digest when known, otherwise the URL that identifies it."""
+    """What is published, not where it lives: the byte digest of a local file.
+
+    A remote asset is fetched by the provider and no code path verifies those bytes against sha256, so its URL gates
+    the approval whatever digest it claims. Otherwise swapping the URL (or local path -> URL) keeps a stale approval.
+    """
     entry: dict[str, Any] = {"kind": asset.kind, "sha256": asset.sha256, "size": asset.size,
                              "width": asset.width, "height": asset.height, "duration": asset.duration}
-    if asset.sha256 is None:
+    if asset.sha256 is None or asset.source.startswith(("http://", "https://")):
         entry["source"] = asset.source
     return entry
 
@@ -351,7 +355,6 @@ class Store:
         self._actor(actor)
         if nonce is None and via in CARD_VIA:
             raise ApprovalError(f"a card nonce is required for {via} approvals")
-        now = at or datetime.now(timezone.utc)
         slot = self.get_slot(tenant, slot_id)
         try:
             self._authorize(tenant, actor, via)  # fail fast, before hashing large files; repeated under the lock
@@ -359,6 +362,9 @@ class Store:
             fingerprint = self.content_hash(slot, media=media)
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
+                # Decide on the clock at the atomic step: hashing a large file or waiting for the writer lock can
+                # outlive a card, and the journal must show when the approval was actually given.
+                now = at or datetime.now(timezone.utc)
                 if (self.get_slot(tenant, slot_id) != slot or self.media(slot) != original_media
                         or self.content_hash(slot, media=media) != fingerprint):
                     raise ApprovalError("slot changed during approval; review and approve again")
