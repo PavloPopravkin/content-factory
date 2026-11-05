@@ -1,0 +1,63 @@
+# WWG WOW Cleaning, commerce tenant (PLAN-PLATFORM 1.2, 10).
+#
+# The factory does not publish for WWG yet. Legacy scripts/autopost owns all three channels
+# (active_publisher: legacy_autopost) until the cutover (F7); approved slots reach it through bridge_legacy (T2.5).
+# Hence `publisher: dry` and placeholder external ids: F6 replaces them with the Postiz organisation and its
+# integrations. The curator dry run (T3.3) and the library commands (T3.1, T3.4) read this file.
+#
+# facts_version is the digest of wwgwow/.planning/facebook-pilot/approved-business-facts.json (approved by Yevhen
+# Vechkanov 2026-09-11). The curator dry run refuses to run when the file no longer has this digest.
+schema_version: 1
+slug: wwg
+name: WWG WOW Cleaning
+kind: commerce
+timezone: America/Chicago
+# Chicago and Kyiv; the platform adds the Spain envelope itself (shabbat.PLATFORM_LOCATIONS).
+# Kyiv stays until Pavel answers PLAN Q7 (strict variant until then).
+shabbat_locations:
+  - {name: chicago, lat: 41.8781, lon: -87.6298, tz: America/Chicago}
+  - {name: kyiv, lat: 50.4501, lon: 30.5234, tz: Europe/Kyiv}
+languages:
+  content: [en]
+  ops: ru
+  contributors: [ru, uk, en]
+brand:
+  logo: logo.png
+  font: Inter
+  subtitle_style: white text, dark background
+policy_file: policy.md
+# wwgwow/PLAN-SOCIAL-CONTENT.md (30.10): FB+IG one post a day plus two stories, GBP twice a week, 09-19 Chicago.
+schedule:
+  daily_caps: {post: 2, reel: 1, story: 2}
+  min_gap_minutes: 120
+  per_channel_caps: {wwg-fb: 2, wwg-ig: 3, wwg-gbp: 1}
+  hours: ["09:00", "19:00"]
+approval:
+  mode: manual
+facts_ref: approved-business-facts.json
+facts_version: sha256:969a05215b225faa7cbcf4237193158825370c22a92168fd04e327166582a190
+channels:
+  - id: wwg-fb
+    type: fb_page
+    publisher: dry
+    external_id: dry-wwg-fb
+    secret_ref: WWG_DRY_FB
+    voice: Warm, concrete American English for homeowners; claims only from the claim catalogue.
+    capabilities: [post, carousel, reel]
+    active_publisher: legacy_autopost
+  - id: wwg-ig
+    type: ig
+    publisher: dry
+    external_id: dry-wwg-ig
+    secret_ref: WWG_DRY_IG
+    voice: Short and visual, a few hashtags; claims only from the claim catalogue.
+    capabilities: [post, carousel, reel, story]
+    active_publisher: legacy_autopost
+  - id: wwg-gbp
+    type: gmb
+    publisher: dry
+    external_id: dry-wwg-gbp
+    secret_ref: WWG_DRY_GBP
+    voice: Plain local-business update, one photo, no hashtags, no phone number in the text.
+    capabilities: [post]
+    active_publisher: legacy_autopost

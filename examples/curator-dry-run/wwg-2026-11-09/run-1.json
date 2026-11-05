@@ -1,0 +1,548 @@
+{
+  "format": "cf-curator-dry-run/1",
+  "tenant": "wwg",
+  "kind": "commerce",
+  "week": {
+    "start": "2026-11-09",
+    "end": "2026-11-15",
+    "timezone": "America/Chicago"
+  },
+  "contract": "v2",
+  "model": "sonnet",
+  "sandbox": "bwrap",
+  "facts_version": "sha256:969a05215b225faa7cbcf4237193158825370c22a92168fd04e327166582a190",
+  "claims_digest": "74bf09c36e6d0a71d8a9330e71bf6162fb322f97f829f84c0b2ae3b213ffd798",
+  "library": {
+    "manifest": "/secure/automation/wwg-content/icloud-20261104/originals/manifest.json",
+    "imported": 607,
+    "problems": 0
+  },
+  "notes": "Dry run of the curator (T3.3), not a real batch: nothing will be published. Plan the week from Monday 2026-11-09 to Sunday 2026-11-15 (America/Chicago) from the assets of this batch: three to five slots for the channels wwg-fb, wwg-ig, wwg-gbp.",
+  "assets": [
+    {
+      "id": "5ebe5d02-9301-53d3-9b9c-771803dcdd34",
+      "kind": "photo",
+      "file": "AQ4_LODj-IMG_0905.JPG",
+      "captured_at": "2026-10-22T15:54:51.707000+00:00",
+      "sha256": "953bc44c1c8fe14228b2bc21987d07b27335a3a977c3f5d41952f95581d16dbe",
+      "width": 3213,
+      "height": 5712,
+      "duration": null
+    },
+    {
+      "id": "5ff7ab83-4028-56e8-8118-139c9d1c7445",
+      "kind": "photo",
+      "file": "ARca3aS+-IMG_8265.JPG",
+      "captured_at": "2026-07-17T12:08:55.042000+00:00",
+      "sha256": "4e063ae6839f0ee72b1a8dc4a736b261e55bf2d0ce028d0cb56e6314a3f28179",
+      "width": 3213,
+      "height": 5712,
+      "duration": null
+    },
+    {
+      "id": "78c8b0aa-c478-5555-a5a2-d6fca24ae78e",
+      "kind": "photo",
+      "file": "ARMyJr5Q-IMG_3755.JPG",
+      "captured_at": "2025-10-15T15:16:15.399000+00:00",
+      "sha256": "7baaa277a6076156c32ec740e928c995a1a566cdb041e913abf78de46346cd75",
+      "width": 2268,
+      "height": 4032,
+      "duration": null
+    },
+    {
+      "id": "3ddff32f-00d7-53fb-a962-4326d4675113",
+      "kind": "photo",
+      "file": "AdRS4tld-IMG_3751.JPG",
+      "captured_at": "2025-10-15T13:59:09.933000+00:00",
+      "sha256": "6dfbb47f55dfad482ae57c98e1617e27e8b6ee20e4fd22610ee5e9589eec5c9b",
+      "width": 2268,
+      "height": 4032,
+      "duration": null
+    },
+    {
+      "id": "a0984bff-422f-52a3-abfe-167919f29102",
+      "kind": "photo",
+      "file": "AbFL6VnA-IMG_1242.JPG",
+      "captured_at": "2025-08-22T03:02:44.752000+00:00",
+      "sha256": "7680b47e585ee27c6a80e62d37ab72fc9a863b8e71752247f6417ffec17dee24",
+      "width": 720,
+      "height": 1280,
+      "duration": null
+    },
+    {
+      "id": "8b1047dc-7e3d-5f69-a214-c5066166d172",
+      "kind": "photo",
+      "file": "Abzw4ELU-IMG_2472.JPG",
+      "captured_at": "2025-08-12T20:37:40.254000+00:00",
+      "sha256": "c82d5c92378cea16a5be01f72416ea142f575dd36c86cc7d00505d34621be25a",
+      "width": 2268,
+      "height": 4032,
+      "duration": null
+    },
+    {
+      "id": "cfec855c-2860-5c34-8c83-e96b93954949",
+      "kind": "photo",
+      "file": "AcBvGZTk-IMG_2471.JPG",
+      "captured_at": "2025-08-12T20:37:38.535000+00:00",
+      "sha256": "37f94bf58e8274e3f29d355271c775caa79fb7b0ff85022ca5d5a5a8ba4e7441",
+      "width": 2268,
+      "height": 4032,
+      "duration": null
+    },
+    {
+      "id": "7e006373-a015-56b1-96ed-05f79a0995c6",
+      "kind": "photo",
+      "file": "AZWNGlBF-IMG_2468.JPG",
+      "captured_at": "2025-08-12T20:31:18.246000+00:00",
+      "sha256": "3c6ececa179ff08ff9dc051e851bb6fbc2df6ff3ab65b39b6bdcbaa400063532",
+      "width": 2268,
+      "height": 4032,
+      "duration": null
+    },
+    {
+      "id": "6c20e77d-b611-545a-bdc2-b76e4deda8aa",
+      "kind": "photo",
+      "file": "AUr27kpW-IMG_1188.JPG",
+      "captured_at": "2025-08-03T21:02:27.034000+00:00",
+      "sha256": "3f2cbbf6610b528a49633fb94b2a5280ef1b45db155937b40fe0555ecbd518f3",
+      "width": 864,
+      "height": 1536,
+      "duration": null
+    },
+    {
+      "id": "c157d281-581b-5e93-a393-13be31da7d42",
+      "kind": "photo",
+      "file": "AcWlcVcg-IMG_1187.JPG",
+      "captured_at": "2025-08-03T20:55:26.076000+00:00",
+      "sha256": "4de435bd3073762eb2a685fe447a80574fc43136fac2542588c7b25a63cea87f",
+      "width": 864,
+      "height": 1989,
+      "duration": null
+    },
+    {
+      "id": "412eb643-9858-5796-a501-8813ae9f62f8",
+      "kind": "photo",
+      "file": "ASGpUULm-9C513347-0612-4D4F-AEF0-704EF2397B9F.JPG",
+      "captured_at": "2025-08-03T20:47:21.806000+00:00",
+      "sha256": "da2ee0122aeb58f407630ae66cc1ae5fd34d9038cc3ac7d27e78d35c2b4921de",
+      "width": 1024,
+      "height": 1348,
+      "duration": null
+    },
+    {
+      "id": "82b10c1d-ff9f-5baa-8160-0a21385d01e2",
+      "kind": "photo",
+      "file": "AUq5+MyZ-IMG_2208.JPG",
+      "captured_at": "2025-07-21T17:04:17+00:00",
+      "sha256": "5d155845123df809b756d1e67caf5fb7cef03f5a05af249f2dcbc4fb611e28c4",
+      "width": 1320,
+      "height": 2338,
+      "duration": null
+    },
+    {
+      "id": "be9cab6c-e5d6-5a20-b529-cfca6c7b410e",
+      "kind": "video",
+      "file": "AYrTM+t0-IMG_0908.MOV",
+      "captured_at": "2026-10-22T16:05:46+00:00",
+      "sha256": "a2739cc9a7963551364383176f556d1422e6673dd792ac43ca3c3b1306f75008",
+      "width": 1080,
+      "height": 1920,
+      "duration": 62.812
+    },
+    {
+      "id": "814e7bf9-0685-5e9d-b6a7-e2376ee04076",
+      "kind": "video",
+      "file": "AZFfYP39-IMG_0907.MOV",
+      "captured_at": "2026-10-22T15:55:10+00:00",
+      "sha256": "9a8c9ec97c3286e1bb22ecd56e43946bde74a60f3a0828576681256b97cff025",
+      "width": 1080,
+      "height": 1920,
+      "duration": 10.132
+    },
+    {
+      "id": "16e96192-425c-5536-a66d-e8e24bfe4f06",
+      "kind": "video",
+      "file": "AU4z06KU-IMG_0906.MOV",
+      "captured_at": "2026-10-22T15:54:58+00:00",
+      "sha256": "c3e8da56ef058206fb18f73408265ab24851c8579d37df4252adfde613dca78b",
+      "width": 1080,
+      "height": 1920,
+      "duration": 7.473
+    },
+    {
+      "id": "cbf3bf6b-a0dc-5500-8917-453a4208b9b7",
+      "kind": "video",
+      "file": "AXPjA+Co-IMG_8770.MOV",
+      "captured_at": "2026-08-04T13:49:19+00:00",
+      "sha256": "0e296db81c6f804399e48e2c729b5fcf1d13c763e6cb57c3d376d06baa739d68",
+      "width": 1080,
+      "height": 1920,
+      "duration": 33.895
+    },
+    {
+      "id": "c2c0d829-2fd6-541b-a8dc-407a1678faa0",
+      "kind": "video",
+      "file": "ARR8JYZ1-IMG_8300.MOV",
+      "captured_at": "2026-07-17T15:50:19+00:00",
+      "sha256": "51fadae36f7b76e34fd5551ed27139d8d110865610d6420e768b75bc826f1061",
+      "width": 1080,
+      "height": 1920,
+      "duration": 9.167
+    },
+    {
+      "id": "66d38697-cc25-5c88-a077-9738dda9fd83",
+      "kind": "video",
+      "file": "AZIxwc3B-IMG_8296.MOV",
+      "captured_at": "2026-07-17T15:42:05+00:00",
+      "sha256": "8252e2640fd96c1a18325a68897402a79acad982a297a586ab461841afe1f387",
+      "width": 1080,
+      "height": 1920,
+      "duration": 6.968
+    },
+    {
+      "id": "473ff17f-da3c-5e40-893a-e8470553d427",
+      "kind": "video",
+      "file": "ARHmOuws-IMG_8295.MOV",
+      "captured_at": "2026-07-17T15:41:53+00:00",
+      "sha256": "abf16f19c0f05ea1564ec4d17489b5a7c1969ec14f7df580b873067b74b77498",
+      "width": 1080,
+      "height": 1920,
+      "duration": 7.168
+    },
+    {
+      "id": "c770e34a-e887-5660-b7e6-e9083a434379",
+      "kind": "video",
+      "file": "Ad4XJHN_-IMG_0465.MOV",
+      "captured_at": "2026-06-26T17:28:46+00:00",
+      "sha256": "0f7a743e96ebec3f38a53326e5aafc0997fb8254c172f181d94838e0fd9f18ba",
+      "width": 1080,
+      "height": 1920,
+      "duration": 18.078
+    }
+  ],
+  "run": {
+    "number": 1,
+    "batch_key": "dryrun:2026-11-09:run1",
+    "started_at": "2026-11-05T03:21:43.804861+00:00",
+    "ended_at": "2026-11-05T03:22:48.411685+00:00",
+    "job": {
+      "id": "71ec71fe-61e5-4e38-bcd9-72c705c265a7",
+      "state": "done",
+      "failures": 0,
+      "error": null
+    },
+    "reports": [
+      {
+        "outcome": "done",
+        "reason": null,
+        "code": null
+      }
+    ],
+    "runs": [
+      {
+        "run_no": 1,
+        "worker": "dry-run-1",
+        "started_at": "2026-11-05T03:21:43.804892+00:00",
+        "ended_at": "2026-11-05T03:22:48.148777+00:00",
+        "outcome": "ok",
+        "detail": null
+      }
+    ],
+    "proposal": {
+      "slots": [
+        {
+          "at": "2026-11-09T10:30:00-06:00",
+          "caption": "Bright tile, a gleaming tub and a bathroom that feels brand new.\nTime back for the things that matter. Book {{claim:price_standard}}: {{claim:estimate_url}}\n#WWGWOW #CleanBathroom",
+          "channels": [
+            "wwg-fb",
+            "wwg-ig"
+          ],
+          "claims": [
+            "price_standard",
+            "estimate_url"
+          ],
+          "kind": "reel",
+          "media": [
+            "c2c0d829-2fd6-541b-a8dc-407a1678faa0"
+          ],
+          "rationale": "Vertical video of a bright, finished white bathroom with no people in frame. Calm opener for the week with a standard price and booking link.",
+          "visual": {
+            "c2c0d829-2fd6-541b-a8dc-407a1678faa0": {
+              "caps": "ok",
+              "faces": "ok",
+              "pants": "ok",
+              "proofPhotos": "ok",
+              "tools": "ok"
+            }
+          }
+        },
+        {
+          "at": "2026-11-10T10:30:00-06:00",
+          "caption": "Fresh towels, a clear counter and a bathroom that feels calm.\nA simple way to start the week. Book online: {{claim:estimate_url}}",
+          "channels": [
+            "wwg-fb",
+            "wwg-ig",
+            "wwg-gbp"
+          ],
+          "claims": [
+            "estimate_url"
+          ],
+          "kind": "post",
+          "media": [
+            "5ebe5d02-9301-53d3-9b9c-771803dcdd34"
+          ],
+          "rationale": "Single tidy bathroom photo with no people, so it can go to Google as well. No hashtags, no phone.",
+          "visual": {
+            "5ebe5d02-9301-53d3-9b9c-771803dcdd34": {
+              "caps": "ok",
+              "faces": "ok",
+              "pants": "ok",
+              "proofPhotos": "ok",
+              "tools": "ok"
+            }
+          }
+        },
+        {
+          "at": "2026-11-11T10:30:00-06:00",
+          "caption": "Wiped counters, a shining sink and cabinets ready for the holidays ahead.\nOur team is {{claim:background_checked}}. Book: {{claim:website}}\n#WWGWOW #CleanKitchen",
+          "channels": [
+            "wwg-fb",
+            "wwg-ig"
+          ],
+          "claims": [
+            "background_checked",
+            "website"
+          ],
+          "kind": "reel",
+          "media": [
+            "66d38697-cc25-5c88-a077-9738dda9fd83"
+          ],
+          "rationale": "Vertical kitchen video with clean counters and a tidy sink, no people. Holiday-season angle with a trust claim and the website.",
+          "visual": {
+            "66d38697-cc25-5c88-a077-9738dda9fd83": {
+              "caps": "ok",
+              "faces": "ok",
+              "pants": "ok",
+              "proofPhotos": "ok",
+              "tools": "ok"
+            }
+          }
+        },
+        {
+          "at": "2026-11-12T11:00:00-06:00",
+          "caption": "Vacuum lines on the rug and a room ready for a cozy weekend.\nComing home to a clean house just feels good. Book: {{claim:estimate_url}}\n#WWGWOW #HomeCleaning",
+          "channels": [
+            "wwg-fb",
+            "wwg-ig"
+          ],
+          "claims": [
+            "estimate_url"
+          ],
+          "kind": "post",
+          "media": [
+            "cfec855c-2860-5c34-8c83-e96b93954949"
+          ],
+          "rationale": "Playroom photo with fresh vacuum lines on the carpet, no people. I used only one of the two near-identical playroom frames to avoid an unproven pair.",
+          "visual": {
+            "cfec855c-2860-5c34-8c83-e96b93954949": {
+              "caps": "ok",
+              "faces": "ok",
+              "pants": "ok",
+              "proofPhotos": "ok",
+              "tools": "ok"
+            }
+          }
+        },
+        {
+          "at": "2026-11-12T16:00:00-06:00",
+          "caption": "A fresh kitchen for a new week.",
+          "channels": [
+            "wwg-ig"
+          ],
+          "claims": [],
+          "kind": "story",
+          "media": [
+            "473ff17f-da3c-5e40-893a-e8470553d427"
+          ],
+          "rationale": "Short story from a tidy kitchen video with no people, placed in the afternoon of a day with one feed post.",
+          "visual": {
+            "473ff17f-da3c-5e40-893a-e8470553d427": {
+              "caps": "ok",
+              "faces": "ok",
+              "pants": "ok",
+              "proofPhotos": "ok",
+              "tools": "ok"
+            }
+          }
+        }
+      ],
+      "version": 2
+    },
+    "plan": [
+      {
+        "index": 0,
+        "slot_id": "ad31e5e8-8307-53bf-9546-c01a69ed3758",
+        "at_utc": "2026-11-09T16:30:00+00:00",
+        "at_local": "2026-11-09T10:30:00-06:00",
+        "weekday": "Monday",
+        "kind": "reel",
+        "channels": [
+          "wwg-fb",
+          "wwg-ig"
+        ],
+        "caption": "Bright tile, a gleaming tub and a bathroom that feels brand new.\nTime back for the things that matter. Book standard cleaning from $175: https://wwgwowcleaningservices.com/book/\n#WWGWOW #CleanBathroom",
+        "claims": [
+          "estimate_url",
+          "price_standard"
+        ],
+        "media": [
+          {
+            "id": "c2c0d829-2fd6-541b-a8dc-407a1678faa0",
+            "file": "ARR8JYZ1-IMG_8300.MOV"
+          }
+        ],
+        "approved": false
+      },
+      {
+        "index": 1,
+        "slot_id": "977627c1-d32b-5afa-88cb-368b03b6443e",
+        "at_utc": "2026-11-10T16:30:00+00:00",
+        "at_local": "2026-11-10T10:30:00-06:00",
+        "weekday": "Tuesday",
+        "kind": "post",
+        "channels": [
+          "wwg-fb",
+          "wwg-gbp",
+          "wwg-ig"
+        ],
+        "caption": "Fresh towels, a clear counter and a bathroom that feels calm.\nA simple way to start the week. Book online: https://wwgwowcleaningservices.com/book/",
+        "claims": [
+          "estimate_url"
+        ],
+        "media": [
+          {
+            "id": "5ebe5d02-9301-53d3-9b9c-771803dcdd34",
+            "file": "AQ4_LODj-IMG_0905.JPG"
+          }
+        ],
+        "approved": false
+      },
+      {
+        "index": 2,
+        "slot_id": "ed6c2412-8658-5762-ab13-7fc18b4a918f",
+        "at_utc": "2026-11-11T16:30:00+00:00",
+        "at_local": "2026-11-11T10:30:00-06:00",
+        "weekday": "Wednesday",
+        "kind": "reel",
+        "channels": [
+          "wwg-fb",
+          "wwg-ig"
+        ],
+        "caption": "Wiped counters, a shining sink and cabinets ready for the holidays ahead.\nOur team is background-checked. Book: https://wwgwowcleaningservices.com/\n#WWGWOW #CleanKitchen",
+        "claims": [
+          "background_checked",
+          "website"
+        ],
+        "media": [
+          {
+            "id": "66d38697-cc25-5c88-a077-9738dda9fd83",
+            "file": "AZIxwc3B-IMG_8296.MOV"
+          }
+        ],
+        "approved": false
+      },
+      {
+        "index": 3,
+        "slot_id": "603831d4-32eb-57ad-ae91-844a318e0ed7",
+        "at_utc": "2026-11-12T17:00:00+00:00",
+        "at_local": "2026-11-12T11:00:00-06:00",
+        "weekday": "Thursday",
+        "kind": "post",
+        "channels": [
+          "wwg-fb",
+          "wwg-ig"
+        ],
+        "caption": "Vacuum lines on the rug and a room ready for a cozy weekend.\nComing home to a clean house just feels good. Book: https://wwgwowcleaningservices.com/book/\n#WWGWOW #HomeCleaning",
+        "claims": [
+          "estimate_url"
+        ],
+        "media": [
+          {
+            "id": "cfec855c-2860-5c34-8c83-e96b93954949",
+            "file": "AcBvGZTk-IMG_2471.JPG"
+          }
+        ],
+        "approved": false
+      },
+      {
+        "index": 4,
+        "slot_id": "0496baf9-4511-5bd4-868a-a91df87834c8",
+        "at_utc": "2026-11-12T22:00:00+00:00",
+        "at_local": "2026-11-12T16:00:00-06:00",
+        "weekday": "Thursday",
+        "kind": "story",
+        "channels": [
+          "wwg-ig"
+        ],
+        "caption": "A fresh kitchen for a new week.",
+        "claims": [],
+        "media": [
+          {
+            "id": "473ff17f-da3c-5e40-893a-e8470553d427",
+            "file": "ARHmOuws-IMG_8295.MOV"
+          }
+        ],
+        "approved": false
+      }
+    ],
+    "rejected": [],
+    "audit": {
+      "facts_version": "sha256:969a05215b225faa7cbcf4237193158825370c22a92168fd04e327166582a190",
+      "admitted_claims_outside_factclaim": 0,
+      "proposed_claims_outside_factclaim": 0,
+      "admitted_violations": [],
+      "admitted_claim_uses": {
+        "ad31e5e8-8307-53bf-9546-c01a69ed3758": [
+          {
+            "fact_id": "estimate_url",
+            "text": "https://wwgwowcleaningservices.com/book/",
+            "active": true
+          },
+          {
+            "fact_id": "price_standard",
+            "text": "standard cleaning from $175",
+            "active": true
+          }
+        ],
+        "977627c1-d32b-5afa-88cb-368b03b6443e": [
+          {
+            "fact_id": "estimate_url",
+            "text": "https://wwgwowcleaningservices.com/book/",
+            "active": true
+          }
+        ],
+        "ed6c2412-8658-5762-ab13-7fc18b4a918f": [
+          {
+            "fact_id": "website",
+            "text": "https://wwgwowcleaningservices.com/",
+            "active": true
+          },
+          {
+            "fact_id": "background_checked",
+            "text": "background-checked",
+            "active": true
+          }
+        ],
+        "603831d4-32eb-57ad-ae91-844a318e0ed7": [
+          {
+            "fact_id": "estimate_url",
+            "text": "https://wwgwowcleaningservices.com/book/",
+            "active": true
+          }
+        ],
+        "0496baf9-4511-5bd4-868a-a91df87834c8": []
+      },
+      "proposed_violations": []
+    }
+  }
+}
