@@ -9,7 +9,8 @@ so any edit of the file changes the version and every approval bound to the old 
 This is a deterministic floor, not a semantic fact checker: prose that asserts something without using the
 vocabulary below (a place name, a negated claim) is out of reach and is covered by the owner's approval and the
 media QA, see docs/facts.md. Errors in loading are `FactsError` (fail-fast at startup); errors while checking a
-text deny it (`internal_error`), they are never read as "no violations".
+text deny it (`internal_error`), they are never read as "no violations". A policy whose facts file has changed since it
+was compiled denies everything (`facts_changed`) until `reload()`.
 """
 
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from string import Formatter
 from typing import Any, Literal
 import unicodedata
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 import yaml
 from yaml.constructor import ConstructorError
 
@@ -50,12 +51,26 @@ _QUOTES = {0x2018: "'", 0x2019: "'", 0x201B: "'", 0x2032: "'", 0x02BC: "'", 0x20
 _DASHES = {cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212)}
 
 
-def _fold(text: str) -> str:
-    """NFKC (fullwidth digits, ligatures), drop invisible format characters, casefold, one kind of quote and dash."""
+_BLANKS = frozenset("\u115f\u1160\u2800\u3164\uffa0")  # render as nothing, yet are letters or symbols to Unicode
+
+
+def _is_invisible(ch: str) -> bool:
+    """Characters a reader does not see but a regex does: they could split a word and hide it from the checks."""
+    category = unicodedata.category(ch)
+    if category == "Cc":
+        return not ch.isspace()  # NUL, C1 controls; real whitespace is collapsed later. NUL is also the claim mask.
+    return category in ("Cf", "Co", "Mn", "Me") or ch in _BLANKS  # format, private use, combining marks, variation selectors
+
+
+def _normalise(text: str) -> str:
+    """NFKC (fullwidth digits, ligatures), drop invisible characters, one kind of quote, dash and space. Case is kept."""
     text = unicodedata.normalize("NFKC", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    text = text.casefold().translate(_QUOTES).translate(_DASHES)
+    text = "".join(ch for ch in text if not _is_invisible(ch)).translate(_QUOTES).translate(_DASHES)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _fold(text: str) -> str:
+    return _normalise(text).casefold()
 
 
 def _tokens(folded: str) -> list[str]:
@@ -176,6 +191,13 @@ class ClaimSpec(Model):
             return {k: {"path": v} if isinstance(v, str) else v for k, v in value.items()}
         return value
 
+    @model_validator(mode="after")
+    def has_a_source(self) -> "ClaimSpec":
+        # A wording with no path into the facts file has no provenance: typing it here would approve it.
+        if not self.slots and self.requires is None:
+            raise ValueError("a claim needs a slot or a `requires` path into the facts file")
+        return self
+
 
 class ClaimsFile(Model):
     schema_version: Literal[1]
@@ -291,10 +313,16 @@ def _compile(tenant: str, fact_id: str, spec: ClaimSpec, facts: FactsFile, block
 
 
 def _rendering_regex(rendering: str, kind: str) -> re.Pattern[str]:
-    folded = _fold(rendering)
+    """Text claims are matched on casefolded text. A url claim is matched on text that keeps its case, because
+    only the scheme and host are case-insensitive: /BOOK/ is not the approved /book/."""
     if kind == "url":
-        body = re.escape(folded.rstrip("/")) + r"/?(?:[?#]\S*)?(?!\w|[/-]|\.\w)"
+        exact = _normalise(rendering).rstrip("/")
+        head = re.match(r"[a-z][a-z0-9+.-]*://[^/?#\s]*", exact, re.IGNORECASE)
+        end = head.end() if head else len(exact)
+        # the optional tail is a query or fragment (utm tags); `_check` still reads its words
+        body = (f"(?i:{re.escape(exact[:end])})" + re.escape(exact[end:]) + r"/?(?P<tail>[?#]\S*)?(?!\w|[/-]|\.\w)")
     else:
+        folded = _fold(rendering)
         body = r"[\s-]+".join(re.escape(t) for t in re.split(r"[\s-]+", folded) if t) + r"(?!\w)"
     return re.compile(r"(?<!\w)" + body)
 
@@ -304,23 +332,30 @@ def _rendering_regex(rendering: str, kind: str) -> re.Pattern[str]:
 
 _NUMBER_WORDS = (
     r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|"
-    r"eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|dozens?)\b"
+    r"eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|dozens?|zero)\b"
 )
-_NUMBER_PATTERNS = tuple(re.compile(p) for p in (r"\d(?:[\d.,]*\d)?\+?", r"[%$€£¢]", r"\bpercent\b", _NUMBER_WORDS))
+# "one" alone is a pronoun; it counts as a number next to money or a span of time ("one dollar", "one hour").
+_NUMBER_PATTERNS = tuple(re.compile(p) for p in (
+    r"\d(?:[\d.,]*\d)?\+?", r"[%$€£¢]", r"\bpercent\b", _NUMBER_WORDS,
+    r"\b(?:dollars?|bucks?|cents?|usd)\b", r"\bone[- ](?:year|month|week|day|hour|minute)s?\b",
+))
 
 _LEXICON: dict[str, tuple[str, ...]] = {
     "guarantee": (
         r"\bguarant(?:ee|eed|ees|eeing|y|ies)\b", r"\bwarrant(?:y|ies|ed)\b", r"\bpromis(?:e|es|ed|ing)\b",
         r"\bmoney[- ]?back\b", r"\brefund\w*", r"\bsatisfaction\b", r"\bsatisfied\b", r"\brisk[- ]?free\b",
-        r"\bno[- ]risk\b", r"\bno questions asked\b", r"\bor (?:it'?s )?free\b",
+        r"\bno[- ]risk\b", r"\bno questions asked\b", r"\bor (?:it'?s )?free\b", r"\bre-?clean\w*", r"\bmake it right\b",
+        r"\b(?:returned|reimburs\w*|compensat\w*|deposits?|money)\b",
     ),
     "credential": (
         r"\blicen[sc]ed?\b", r"\bbonded\b", r"\bcertifi(?:ed|cations?)\b", r"\baccredited\b", r"\binsured\b",
         r"\binsurance\b", r"\bbbb\b", r"\bbetter business bureau\b", r"\baward[- ]winning\b", r"\bawards?\b",
         r"\bbackground[- ]?check\w*", r"\bvetted\b", r"\bscreened\b", r"\btrained\b", r"\b(?:epa|osha|cdc|iicrc)\b",
+        r"\bcoverage\b", r"\bliabilit\w*", r"\bcovered (?:by|against)\b",
     ),
     "product": (
-        r"\beco[- ]?(?:safe|friendly|conscious)\b", r"\bnon[- ]?toxic\b", r"\b(?:toxin|chemical|fragrance|allergen)[- ]free\b",
+        r"\b(?:eco|environment\w*)[- ]?(?:safe|friendly|conscious)\b", r"\bnon[- ]?toxic\b",
+        r"\b(?:detergents?|chemicals?|disinfectants?|cleaning (?:agents?|products?|solutions?))\b", r"\b(?:toxin|chemical|fragrance|allergen)[- ]free\b",
         r"\bgreen[- ]clean\w*", r"\borganic\b", r"\bnatural (?:products?|ingredients?|cleaners?|cleaning)\b",
         r"\bplant[- ]based\b", r"\bbiodegradable\b", r"\bhypoallergenic\b", r"\b(?:pet|kid|child|baby|family)[- ](?:safe|friendly)\b",
         r"\bsafe (?:for|around) (?:kids|children|pets|babies|families|your family)\b",
@@ -353,8 +388,19 @@ _LEXICON: dict[str, tuple[str, ...]] = {
         r"\b(?:serving|serves|we serve)\b", r"\b(?:located|based|headquartered)\b", r"\bservice areas?\b",
         r"\bneighbou?rhoods?\b", r"\b(?:same|next)[- ]day\b", r"\bemergency\b", r"\bon[- ]time\b",
     ),
+    # A price is bound to its unit and its floor: "$175 per bedroom" is not the approved "from $175".
+    "pricing": (
+        r"\bper\b", r"\bhourly\b", r"\band up\b", r"\bstarting (?:at|from|price)\b", r"\bhalf[- ](?:price|off)\b",
+        r"/\s?(?:hr|hour|mo|month|visit|room|bedroom|bathroom|sq\w*|ft)\b",
+    ),
+    # A claim set aside as `_MASK` may not be negated, narrowed or made conditional by the words around it.
+    "qualifier": (
+        r"\b(?:not|never|no longer|isn't|aren't|wasn't|weren't|without|almost|nearly|mostly|partly|partially|soon|pending|barely)"
+        r"\b[ ,]+(?:[\w'-]+[ ,]+){0,2}" + _MASK,
+        _MASK + r"[ ,]+(?:against|only|except|excluding|unless|beyond|up to|but)\b",
+    ),
     "contact": (
-        r"https?://", r"\bwww\.", r"[\w.+-]+@[\w-]+\.[\w.]+", r"(?<![\w@])@\w", r"\b[a-z0-9-]+\.(?:com|net|org|io|co|us|info|biz)\b",
+        r"https?://", r"\bwww\.", r"(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.]+", r"(?<![\w@])@\w", r"\b[a-z0-9-]+\.(?:com|net|org|io|co|us|info|biz)\b",
     ),
 }
 _LEXICON_RE = {category: tuple(re.compile(p) for p in patterns) for category, patterns in _LEXICON.items()}
@@ -369,7 +415,9 @@ class ClaimUse(Model):
 
 
 class Violation(Model):
-    code: Literal["prohibited_phrase", "claim_on_hold", "claim_unsupported", "unknown_number", "unapproved_claim", "internal_error"]
+    code: Literal[
+        "prohibited_phrase", "claim_on_hold", "claim_unsupported", "unknown_number", "unapproved_claim", "facts_changed", "internal_error"
+    ]
     match: str
     category: str | None = None
     message: str
@@ -394,9 +442,11 @@ class FactsReport(Model):
 
 
 class FactsPolicy:
-    def __init__(self, tenant_slug: str, facts: FactsFile, claims: list[FactClaim], blocked: list[str], claims_digest: str):
+    def __init__(self, tenant_slug: str, facts: FactsFile, claims: list[FactClaim], blocked: list[str], claims_digest: str,
+                 claims_path: Path):
         self.tenant_slug = tenant_slug
         self.facts = facts
+        self.claims_path = claims_path
         self.claims = {c.fact_id: c for c in claims}
         self.claims_digest = claims_digest
         self._blocked = [(p, _tokens(_fold(p))) for p in blocked]
@@ -409,11 +459,17 @@ class FactsPolicy:
                     raise FactsError(f"claims {seen[key]!r} and {claim.fact_id!r} render the same text {text!r}")
                 matchers.append((len(key), claim, _rendering_regex(text, claim.kind)))
         # Longest first, so "you pay after the clean" is taken whole before "pay after the clean".
-        self._matchers = [(c, rx) for _, c, rx in sorted(matchers, key=lambda m: -m[0])]
+        ordered = [(c, rx) for _, c, rx in sorted(matchers, key=lambda m: -m[0])]
+        self._url_matchers = [m for m in ordered if m[0].kind == "url"]  # run on text that keeps its case
+        self._text_matchers = [m for m in ordered if m[0].kind == "text"]  # run on casefolded text
 
     @property
     def version(self) -> str:
         return self.facts.version
+
+    def reload(self) -> "FactsPolicy":
+        """A new policy from the same files. The answer to a `facts_changed` violation."""
+        return load_facts_policy(self.claims_path, self.facts.path, tenant_slug=self.tenant_slug)
 
     def catalog(self) -> dict[str, tuple[str, ...]]:
         """The wording the curator may use: fact_id -> approved texts. Held and unsupported claims are absent."""
@@ -440,7 +496,10 @@ class FactsPolicy:
         return template.format(**values)
 
     def check_text(self, text: str) -> FactsReport:
-        """Admit or deny one text. Never raises: an error while checking is a denial, not a pass."""
+        """Admit or deny one text. Never raises: an error while checking is a denial, not a pass.
+
+        The facts file is read again on every call. A policy compiled from an older file denies everything
+        (`facts_changed`) until `reload()`, so a withdrawn fact cannot be published from a long-lived process."""
         try:
             return self._check(text)
         except Exception as exc:  # noqa: BLE001 - fail closed on anything unexpected, including a non-str input
@@ -461,9 +520,13 @@ class FactsPolicy:
     def _check(self, text: str) -> FactsReport:
         if not isinstance(text, str):
             raise TypeError(f"text must be str, got {type(text).__name__}")
+        if load_facts(self.facts.path).digest != self.facts.digest:  # an unreadable file raises: denied as internal_error
+            return self._report([], [Violation(code="facts_changed", match=self.facts.path.name,
+                                               message="the facts file changed after this policy was loaded, reload it")])
         folded = _fold(text)
         violations: list[Violation] = []
         uses: list[ClaimUse] = []
+        tails: list[str] = []
 
         # Prohibited phrases are matched on the whole text, before claim spans are set aside,
         # so a rendered claim can never hide one.
@@ -472,33 +535,43 @@ class FactsPolicy:
             if _has_run(tokens, run):
                 violations.append(Violation(code="prohibited_phrase", match=phrase, message=f"{phrase!r} is on the prohibited list"))
 
-        work = folded
-        for claim, regex in self._matchers:
-            def set_aside(match: re.Match[str], claim: FactClaim = claim) -> str:
-                if claim.status == "active":
-                    uses.append(ClaimUse(fact_id=claim.fact_id, text=match.group(0)))
-                else:
-                    code = "claim_on_hold" if claim.status == "hold" else "claim_unsupported"
-                    violations.append(Violation(code=code, match=match.group(0),
-                                                message=f"claim {claim.fact_id!r} cannot be used: {claim.reason}"))
-                return _MASK
+        def set_aside(claim: FactClaim, match: re.Match[str]) -> str:
+            if claim.status == "active":
+                uses.append(ClaimUse(fact_id=claim.fact_id, text=match.group(0)))
+            else:
+                code = "claim_on_hold" if claim.status == "hold" else "claim_unsupported"
+                violations.append(Violation(code=code, match=match.group(0),
+                                            message=f"claim {claim.fact_id!r} cannot be used: {claim.reason}"))
+            if match.groupdict().get("tail"):
+                tails.append(match.group("tail"))
+            return _MASK
 
-            work = regex.sub(set_aside, work)
+        exact = _normalise(text)
+        for claim, regex in self._url_matchers:
+            exact = regex.sub(lambda m, claim=claim: set_aside(claim, m), exact)
+        work = exact.casefold()
+        for claim, regex in self._text_matchers:
+            work = regex.sub(lambda m, claim=claim: set_aside(claim, m), work)
 
         for pattern in _NUMBER_PATTERNS:
             for match in pattern.finditer(work):
                 violations.append(Violation(code="unknown_number", match=match.group(0),
                                             message=f"{match.group(0)!r} is not a number from an approved claim"))
+        # A link may carry utm tags, not wording: the words of a query or fragment get the same vocabulary check.
+        for tail in tails:
+            work += " " + re.sub(r"[\W_]+", " ", tail.casefold())
         for category, patterns in _LEXICON_RE.items():
             for pattern in patterns:
-                for match in pattern.finditer(work):
-                    violations.append(Violation(code="unapproved_claim", category=category, match=match.group(0),
-                                                message=f"{match.group(0)!r} makes a {category} claim outside the approved claims"))
+                for found in pattern.finditer(work):
+                    shown = found.group(0).replace(_MASK, "[claim]")
+                    violations.append(Violation(code="unapproved_claim", category=category, match=shown,
+                                                message=f"{shown!r} makes a {category} claim outside the approved claims"))
         return self._report(uses, violations)
 
 
-def load_facts_policy(claims_path: str | Path, facts_path: str | Path, *, tenant_slug: str | None = None) -> FactsPolicy:
-    """Compile `claims.yaml` against the facts file. Anything inconsistent raises `FactsError`."""
+def load_facts_policy(claims_path: str | Path, facts_path: str | Path, *, tenant_slug: str) -> FactsPolicy:
+    """Compile `claims.yaml` against the facts file. Anything inconsistent raises `FactsError`.
+    The tenant is stated by the caller and must be the one the claims file is written for."""
     claims_path = Path(claims_path)
     facts = load_facts(facts_path)
     try:
@@ -506,7 +579,7 @@ def load_facts_policy(claims_path: str | Path, facts_path: str | Path, *, tenant
         claims_file = ClaimsFile.model_validate(parsed)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise FactsError(f"invalid claims file {claims_path}: {exc}") from exc
-    if tenant_slug is not None and claims_file.tenant != tenant_slug:
+    if claims_file.tenant != tenant_slug:
         raise FactsError(f"{claims_path} is for tenant {claims_file.tenant!r}, expected {tenant_slug!r}")
     if claims_file.facts_schema_version != facts.data["schemaVersion"]:
         raise FactsError(f"{claims_path} expects facts schema {claims_file.facts_schema_version}, file has {facts.data['schemaVersion']}")
@@ -516,4 +589,4 @@ def load_facts_policy(claims_path: str | Path, facts_path: str | Path, *, tenant
         raise FactsError("a blocked phrase has no words")
     compiled = [_compile(claims_file.tenant, fact_id, spec, facts, blocked) for fact_id, spec in claims_file.claims.items()]
     digest = _canonical_digest(claims_file.model_dump(mode="json"))
-    return FactsPolicy(claims_file.tenant, facts, compiled, blocked_phrases, digest)
+    return FactsPolicy(claims_file.tenant, facts, compiled, blocked_phrases, digest, claims_path)

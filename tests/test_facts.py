@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import time
 
 import pytest
 
@@ -33,6 +34,9 @@ def edit_facts(path, change):
 
 def codes(report):
     return {(v.code, v.category) for v in report.violations}
+
+
+SOURCED = "    requires: {path: approvedClaims.fullyInsured, equals: true}\n"  # every claim needs a source in the facts
 
 
 def write_claims(tmp_path, body):
@@ -112,6 +116,71 @@ def test_unknown_numbers_and_money_are_rejected(policy, text):
     assert ("unknown_number", None) in codes(policy.check_text(text))
 
 
+@pytest.mark.parametrize("text", [
+    "We guar\x00antee it",  # NUL is also the mask for a set-aside claim
+    "We guar\u034fantee it",  # combining grapheme joiner
+    "We guar\ufe0fantee it",  # variation selector
+    "We guar\x7fantee it",  # DEL
+    "We guar\x9fantee it",  # C1 control
+    "We guar\u3164antee it",  # hangul filler
+    "We guar\u00adantee it",  # soft hyphen
+    "2\x000 reviews",
+])
+def test_invisible_characters_cannot_split_a_word(policy, text):
+    assert not policy.check_text(text).ok
+
+
+@pytest.mark.parametrize("text,category", [
+    ("We use environmentally safe detergents", "product"),
+    ("Your deposit is always returned if we miss a spot", "guarantee"),
+    ("We will re-clean it if needed", "guarantee"),
+    ("Standard cleaning from $175 per bedroom.", "pricing"),
+    ("Standard cleaning from $175/hour", "pricing"),
+    ("Standard cleaning from $175 and up", "pricing"),
+    ("We are fully insured against floods", "qualifier"),
+    ("We are not fully insured yet", "qualifier"),
+    ("Fully insured only in Illinois", "qualifier"),
+    ("Full liability coverage included", "credential"),
+])
+def test_wording_around_a_claim_cannot_stretch_it(policy, text, category):
+    assert ("unapproved_claim", category) in codes(policy.check_text(text))
+
+
+@pytest.mark.parametrize("text", ["Cleaning costs one dollar", "Zero dollars due today", "Done in one hour", "Zero risk"])
+def test_one_and_zero_count_as_numbers_next_to_money_and_time(policy, text):
+    assert not policy.check_text(text).ok
+
+
+def test_ordinary_prose_around_claims_still_passes(policy):
+    for text in [
+        "Fully insured, background-checked and ID-verified. Not just a clean, a fresh start.",
+        "Questions? Call (555) 010-0199 if you want to talk.",
+        "Book one clean at https://cleaning.example.test/book/ and we handle the rest.",
+    ]:
+        report = policy.check_text(text)
+        assert report.ok, (text, report.violations)
+
+
+def test_a_link_carries_tags_not_wording(policy):
+    base = "https://cleaning.example.test/book/"
+    assert policy.check_text(f"{base}?utm_source=fb&utm_content=20261030-bathroom#top").ok
+    for tail in ["?msg=we-guarantee-satisfaction", "#fully-licensed-and-eco-safe", "?x=best_cleaners_free_estimate"]:
+        assert not policy.check_text(base + tail).ok, tail
+
+
+def test_url_path_keeps_its_case_but_host_does_not(policy):
+    assert policy.check_text("HTTPS://Cleaning.Example.Test/book/").ok
+    assert not policy.check_text("https://cleaning.example.test/BOOK/").ok
+    assert not policy.check_text("https://cleaning.example.test/Book").ok
+
+
+def test_check_time_does_not_grow_with_a_long_unbroken_word(policy):
+    start = time.monotonic()
+    policy.check_text("a" * 60000)
+    policy.check_text("a." * 20000)
+    assert time.monotonic() - start < 5
+
+
 # --- approved claims pass and are reported ------------------------------------------------------------------
 
 
@@ -176,7 +245,7 @@ def test_review_count_is_on_hold_until_a_person_decides(policy):
 
 def test_claim_stops_when_the_facts_file_withdraws_it(tmp_path, facts_path):
     edit_facts(facts_path, lambda d: d["approvedClaims"].update(fullyInsured=False))
-    policy = load_facts_policy(CLAIMS, facts_path)
+    policy = load_facts_policy(CLAIMS, facts_path, tenant_slug="wwg")
     report = policy.check_text("Our team is fully insured")
     assert ("claim_unsupported", None) in codes(report)
     assert "fully_insured" not in policy.catalog()
@@ -200,9 +269,9 @@ def test_version_is_the_digest_of_the_canonical_file(tmp_path, facts_path):
 
 
 def test_editing_the_facts_changes_the_version_in_every_report(tmp_path, facts_path):
-    before = load_facts_policy(CLAIMS, facts_path).check_text("Standard cleaning from $175")
+    before = load_facts_policy(CLAIMS, facts_path, tenant_slug="wwg").check_text("Standard cleaning from $175")
     edit_facts(facts_path, lambda d: d["notes"].append("one more note"))
-    after = load_facts_policy(CLAIMS, facts_path).check_text("Standard cleaning from $175")
+    after = load_facts_policy(CLAIMS, facts_path, tenant_slug="wwg").check_text("Standard cleaning from $175")
     assert before.ok and after.ok
     assert before.facts_version != after.facts_version  # a hash that includes it no longer matches the approval
     assert before.claims_digest == after.claims_digest
@@ -210,18 +279,51 @@ def test_editing_the_facts_changes_the_version_in_every_report(tmp_path, facts_p
 
 def test_price_edit_makes_the_old_text_invalid(facts_path):
     edit_facts(facts_path, lambda d: d["approvedStartingPricesUsd"].update(standard=180))
-    policy = load_facts_policy(CLAIMS, facts_path)
+    policy = load_facts_policy(CLAIMS, facts_path, tenant_slug="wwg")
     assert not policy.check_text("Standard cleaning from $175").ok
     assert policy.check_text("Standard cleaning from $180").ok
 
 
 def test_claims_digest_follows_claims_not_comments(tmp_path, facts_path):
-    base = load_facts_policy(write_claims(tmp_path, "claims:\n  fully_insured:\n    texts: [fully insured]\n"), facts_path)
+    base = load_facts_policy(write_claims(tmp_path, "claims:\n  fully_insured:\n    texts: [fully insured]\n" + SOURCED), facts_path, tenant_slug="wwg")
     commented = tmp_path / "c2.yaml"
     commented.write_text("# a comment\n" + (tmp_path / "claims.yaml").read_text())
-    assert load_facts_policy(commented, facts_path).claims_digest == base.claims_digest
-    other = write_claims(tmp_path, "claims:\n  fully_insured:\n    texts: [fully insured, totally insured]\n")
-    assert load_facts_policy(other, facts_path).claims_digest != base.claims_digest
+    assert load_facts_policy(commented, facts_path, tenant_slug="wwg").claims_digest == base.claims_digest
+    other = write_claims(tmp_path, "claims:\n  fully_insured:\n    texts: [fully insured, totally insured]\n" + SOURCED)
+    assert load_facts_policy(other, facts_path, tenant_slug="wwg").claims_digest != base.claims_digest
+
+
+def test_a_policy_loaded_from_an_older_file_denies_until_reloaded(facts_path, policy):
+    old_version = policy.version
+    assert policy.check_text("Fully insured. Standard cleaning from $175.").ok
+    edit_facts(facts_path, lambda d: (d["approvedClaims"].update(fullyInsured=False), d["approvedStartingPricesUsd"].update(standard=180)))
+    report = policy.check_text("Fully insured. Standard cleaning from $175.")
+    assert not report.ok and ("facts_changed", None) in codes(report)
+    assert not policy.check_text("A freshly cleaned bathroom").ok  # everything waits for the reload, not only the old claims
+    fresh = policy.reload()
+    assert fresh.version != old_version
+    assert ("claim_unsupported", None) in codes(fresh.check_text("Fully insured"))
+    assert fresh.check_text("Standard cleaning from $180").ok
+
+
+def test_whitespace_in_the_facts_file_is_not_a_change(facts_path, policy):
+    Path(facts_path).write_text(json.dumps(json.loads(Path(facts_path).read_text()), indent=8, sort_keys=True))
+    assert policy.check_text("Standard cleaning from $175").ok
+
+
+def test_a_vanished_or_broken_facts_file_denies(facts_path, policy):
+    Path(facts_path).write_text("{broken")
+    report = policy.check_text("Standard cleaning from $175")
+    assert not report.ok and ("internal_error", None) in codes(report)
+    Path(facts_path).unlink()
+    assert not policy.check_text("A freshly cleaned bathroom").ok
+    with pytest.raises(FactsError):
+        policy.reload()
+
+
+def test_the_tenant_must_be_named_by_the_caller(facts_path):
+    with pytest.raises(TypeError):
+        load_facts_policy(CLAIMS, facts_path)  # type: ignore[call-arg]
 
 
 # --- render and catalog -------------------------------------------------------------------------------------
@@ -302,36 +404,38 @@ def test_prohibited_list_is_required(facts_path):
 
 @pytest.mark.parametrize("body,message", [
     ("claims:\n  x:\n    texts: ['{n} things']\n    slots: {n: approvedClaims.nope}\n", "unknown fact path"),
-    ("claims:\n  x:\n    texts: ['over 500 happy homes']\n", "numbers come from facts"),
-    ("claims:\n  x:\n    texts: ['{n} things']\n", "undefined slots"),
+    ("claims:\n  x:\n    texts: ['over 500 happy homes']\n" + SOURCED, "numbers come from facts"),
+    ("claims:\n  x:\n    texts: ['{n} things']\n" + SOURCED, "undefined slots"),
     ("claims:\n  x:\n    texts: ['things']\n    slots: {n: approvedClaims.rating}\n", "not used by any text"),
     ("claims:\n  x:\n    texts: ['{n:>5} things']\n    slots: {n: approvedClaims.rating}\n", "plain"),
     ("claims:\n  x:\n    texts: ['{n.real} things']\n    slots: {n: approvedClaims.rating}\n", "plain"),
     ("claims:\n  x:\n    texts: ['insured {n}']\n    slots: {n: approvedClaims.fullyInsured}\n", "non-empty string or an integer"),
     ("claims:\n  x:\n    texts: ['insured']\n    requires: {path: approvedClaims.gone, equals: true}\n", "unknown fact path"),
-    ("claims:\n  x:\n    texts: ['bonded and insured']\n", "prohibited phrase"),
-    ("claims:\n  x:\n    texts: ['same text']\n  y:\n    texts: ['Same   Text']\n", "render the same text"),
-    ("claims:\n  Bad-Id:\n    texts: ['x']\n", "snake_case"),
+    ("claims:\n  x:\n    texts: ['bonded and insured']\n" + SOURCED, "prohibited phrase"),
+    ("claims:\n  x:\n    texts: ['same text']\n" + SOURCED + "  y:\n    texts: ['Same   Text']\n" + SOURCED, "render the same text"),
+    ("claims:\n  Bad-Id:\n    texts: ['x']\n" + SOURCED, "snake_case"),
     ("claims:\n  x:\n    texts: ['a']\n  x:\n    texts: ['b']\n", "duplicate key"),
     ("claims:\n  x:\n    texts: ['a']\n    colour: red\n", "colour"),
     ("claims:\n  x:\n    texts: []\n", "texts"),
-    ("claims:\n  x:\n    texts: ['a']\nblocked_phrases: ['%%']\n", "no words"),
+    ("claims:\n  x:\n    texts: ['a']\n" + SOURCED + "blocked_phrases: ['%%']\n", "no words"),
+    ("claims:\n  made_up:\n    texts: ['we guarantee an immaculate result']\n", "needs a slot or a `requires`"),
+    ("claims:\n  made_up:\n    texts: ['{n} things']\n    slots: {}\n", "needs a slot or a `requires`"),
 ])
 def test_bad_claims_file_fails_at_load(tmp_path, facts_path, body, message):
     with pytest.raises(FactsError, match=message):
-        load_facts_policy(write_claims(tmp_path, body), facts_path)
+        load_facts_policy(write_claims(tmp_path, body), facts_path, tenant_slug="wwg")
 
 
 def test_claims_for_another_tenant_are_refused(tmp_path, facts_path):
-    path = write_claims(tmp_path, "claims:\n  x:\n    texts: ['a']\n")
+    path = write_claims(tmp_path, "claims:\n  x:\n    texts: ['a']\n" + SOURCED)
     assert load_facts_policy(path, facts_path, tenant_slug="wwg").tenant_slug == "wwg"
     with pytest.raises(FactsError, match="expected 'other'"):
         load_facts_policy(path, facts_path, tenant_slug="other")
 
 
 def test_tenant_blocked_phrase_is_added_to_the_facts_list(tmp_path, facts_path):
-    path = write_claims(tmp_path, "claims:\n  x:\n    texts: ['a claim']\nblocked_phrases: ['miracle shine']\n")
-    policy = load_facts_policy(path, facts_path)
+    path = write_claims(tmp_path, "claims:\n  x:\n    texts: ['a claim']\n" + SOURCED + "blocked_phrases: ['miracle shine']\n")
+    policy = load_facts_policy(path, facts_path, tenant_slug="wwg")
     assert ("prohibited_phrase", None) in codes(policy.check_text("Miracle  shine!"))
     assert ("prohibited_phrase", None) in codes(policy.check_text("Fully bonded"))  # from the facts file
 
