@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://content-factory.invalid/curator/contract/v1",
+  "title": "Curator output, minimal contract v1",
+  "description": "What the curator subprocess prints to stdout: one JSON object, nothing around it. Anything not described here is rejected. T3.3 refines it (claims, per-channel texts); the runner only needs the rules below to turn a proposal into a Slot.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "slots"],
+  "properties": {
+    "version": {"const": 1},
+    "slots": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "at", "channels", "caption", "media"],
+        "properties": {
+          "kind": {"enum": ["post", "reel", "story"]},
+          "at": {
+            "description": "ISO 8601 instant with an explicit offset: a time without one is ambiguous and is rejected.",
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+          },
+          "channels": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"}
+          },
+          "caption": {"type": "string", "maxLength": 2200},
+          "media": {
+            "description": "Asset ids from this batch's input.json, in publishing order.",
+            "type": "array",
+            "maxItems": 10,
+            "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "rationale": {"description": "Why this slot; goes to the journal, never published.", "type": "string", "maxLength": 500}
+        }
+      }
+    }
+  }
+}

@@ -50,8 +50,10 @@ def test_upgrade_from_002_keeps_existing_rows(tmp_path):
             db.db.execute("INSERT INTO slot_channel VALUES('demo','s1','feed')")
             db.db.execute("""INSERT INTO delivery(id,tenant_slug,slot_id,channel_id,state,attempts,delivery_key,created_at)
                 VALUES('d1','demo','s1','feed','published',1,'demo:s1:v1:feed','2026-10-25T10:00:00+00:00')""")
-        db.migrate()  # default source: the checkout, versions 1 and 2 verified by checksum, 3 and 4 applied
-        assert [r[0] for r in db.db.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4]
+        db.migrate()  # default source: the checkout, versions 1 and 2 verified by checksum, the rest applied
+        checkout = sorted(int(path.name[:3]) for path in MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql"))
+        assert checkout[:4] == [1, 2, 3, 4]
+        assert [r[0] for r in db.db.execute("SELECT version FROM schema_migrations ORDER BY version")] == checkout
         assert db.db.execute("SELECT state FROM delivery WHERE id='d1'").fetchone()[0] == "published"
         # A channel that existed before ownership was tracked was always published by the factory.
         assert db.active_publisher("demo", "feed") == ActivePublisher.FACTORY
