@@ -55,6 +55,14 @@ class ActivePublisher(StrEnum):
     LEGACY_AUTOPOST = "legacy_autopost"
 
 
+class AssetOrigin(StrEnum):
+    """Where a library asset came from (PLAN-PLATFORM 4, `Asset.source`). `Asset.source` itself stays the path or URL."""
+    BOT = "bot"
+    IMPORT = "import"
+    ARCHIVE = "archive"
+    HISTORY = "history"
+
+
 class IngressKind(StrEnum):
     MEDIA = "media"
     TEXT = "text"
@@ -94,6 +102,10 @@ class Asset(Model):
     width: int | None = Field(default=None, gt=0)
     height: int | None = Field(default=None, gt=0)
     duration: float | None = Field(default=None, gt=0)
+    # Library fields (PLAN-PLATFORM 4). None = added before the library existed (CLI `slot add`).
+    origin: AssetOrigin | None = None
+    captured_at: AwareDatetime | None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class Slot(Model):

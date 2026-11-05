@@ -28,7 +28,7 @@ import sqlite3
 from typing import Any
 import uuid
 
-from ..models import Asset, IngressKind, Member
+from ..models import Asset, AssetOrigin, IngressKind, Member
 from ..shabbat import Verdict
 from ..storage import Store
 from .dbutil import immediate, parse_stamp, stamp
@@ -315,7 +315,8 @@ class Ingress:
             self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=RETRY_AFTER_S)
             return
         asset = Asset(id=asset_id(row.bot_id, row.update_id), tenant_slug=row.tenant_slug, source=str(dest), kind=file.kind,
-                      width=file.width, height=file.height, duration=file.duration)
+                      width=file.width, height=file.height, duration=file.duration,
+                      origin=AssetOrigin.BOT)
         try:
             self.store.add_asset(asset)
             report.created.append(asset.id)

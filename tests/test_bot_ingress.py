@@ -238,6 +238,7 @@ def test_asset_carries_the_file_and_its_telegram_metadata(world):
     assert (asset.kind, asset.width, asset.height, asset.duration, asset.size) == ("video", 1080, 1920, 12.0, 9)
     assert asset.source.endswith(f"demo/{BOT}-1.mp4") and asset.sha256 and asset.tenant_slug == "demo"
     assert asset.id == asset_id(BOT, 1)
+    assert asset.origin == "bot"  # PLAN 4: the library tells a bot upload from an import, an archive or a history row
 
 
 def test_a_file_over_the_bot_api_limit_is_refused_once_and_the_person_is_told(world):

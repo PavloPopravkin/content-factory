@@ -9,6 +9,9 @@ from urllib.parse import urlparse
 import typer
 
 from .config import Tenant, load_tenant
+from .library.catalog import ensure_digests, stats as library_stats
+from .library.history import import_history
+from .library.import_manifest import import_manifest
 from .models import Asset, Kind, Slot
 from .scheduler import tick as run_tick
 from .storage import LockedError, Store, Via
@@ -18,10 +21,12 @@ tenant_app = typer.Typer(no_args_is_help=True)
 db_app = typer.Typer(no_args_is_help=True)
 slot_app = typer.Typer(no_args_is_help=True)
 approver_app = typer.Typer(no_args_is_help=True)
+library_app = typer.Typer(no_args_is_help=True)
 app.add_typer(tenant_app, name="tenant")
 app.add_typer(approver_app, name="approver")
 app.add_typer(db_app, name="db")
 app.add_typer(slot_app, name="slot")
+app.add_typer(library_app, name="library")
 
 
 @dataclass
@@ -58,6 +63,62 @@ def tenant_config(ctx: typer.Context, slug: str) -> Tenant:
     if tenant.slug != slug:
         raise ValueError("tenant slug differs from directory name")
     return tenant
+
+
+def _library_problems(problems: list[str]) -> None:
+    for problem in problems[:10]:
+        typer.echo(f"  problem: {problem}")
+    if len(problems) > 10:
+        typer.echo(f"  ... and {len(problems) - 10} more")
+
+
+@library_app.command("import-manifest")
+@user_errors
+def library_import_manifest(ctx: typer.Context, manifest: Path, tenant: Annotated[str, typer.Option()]) -> None:
+    config = tenant_config(ctx, tenant)
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        store.register(config)
+        report = import_manifest(store, tenant, manifest)
+    typer.echo(f"imported tenant={tenant} added={report.added} existing={report.existing} problems={len(report.problems)}")
+    _library_problems(report.problems)
+
+
+@library_app.command("import-history")
+@user_errors
+def library_import_history(ctx: typer.Context, export: Path, tenant: Annotated[str, typer.Option()]) -> None:
+    config = tenant_config(ctx, tenant)
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        store.register(config)
+        report = import_history(store, tenant, export)
+    typer.echo(f"imported tenant={tenant} posts={report.posts} added={report.added} existing={report.existing} "
+               f"matched={report.matched} unmatched={report.unmatched} text_only={report.text_only} "
+               f"problems={len(report.problems)}")
+    _library_problems(report.problems)
+
+
+@library_app.command("digest")
+@user_errors
+def library_digest(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        report = ensure_digests(store, tenant)
+    typer.echo(f"digested tenant={tenant} files={report.digested} problems={len(report.problems)}")
+    _library_problems(report.problems)
+
+
+@library_app.command("stats")
+@user_errors
+def library_show_stats(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        report = library_stats(store, tenant)
+    typer.echo(f"{report.tenant} library: {report.photos} photos / {report.videos} videos")
+    typer.echo(f"  size: {report.bytes / 1e9:.2f} GB, sha256 cached: {report.hashed}/{report.photos + report.videos}")
+    typer.echo(f"  history: {report.history_photos} photos / {report.history_videos} videos")
+    origins = ", ".join(f"{label}={n}" for label, n in sorted(report.by_origin.items())) or "none"
+    typer.echo(f"  origin: {origins}")
 
 
 @tenant_app.command("validate")

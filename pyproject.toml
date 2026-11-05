@@ -14,6 +14,7 @@ dev = ["pytest", "respx"]
 
 [project.scripts]
 cf = "content_factory.cli:app"
+factory = "content_factory.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/content_factory"]
