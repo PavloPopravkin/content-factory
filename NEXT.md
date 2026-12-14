@@ -11,14 +11,6 @@
 
 ## Одобрено
 
-### 2. Мост в legacy autopost отстал от движка: апрув v2
-- ведёт к: F7 shadow WWG (мост = путь каналов с `active_publisher: legacy`); инвариант "апрув привязан к хешу контента".
-- факт 14.12: `test_real_engine_contract` на S2 красный. Движок `server-root/scripts/autopost/engine.py` с 11.12 (weekly approval v2, wwgwow) принимает апрув только как запись `{fingerprint, how, contentFingerprint}` со снимком ревью (`approval_matches`, engine.py:1623). Мост пишет в `approvals.json` строку-отпечаток (`bridge_legacy.py:189`). Итог: всё одобренное фабрикой движок считает неодобренным. Fail-closed, публикаций не ломает, но мост мёртв.
-- критерий: мост пишет апрув в формате движка v2 (запись + снимок там, где их ищет `load_snapshot`); `test_real_engine_contract` зелёный на S2; движок не правим (чужой проект); `run.sh` зелёный.
-- бюджет: 3 часа, 2 попытки исполнителя (Sonnet xhigh, ревью Sol).
-- запреты: `~/autopost/*` рантайм и `server-root/scripts/autopost/*` только читать; тесты на временных папках.
-- доказательство: -
-
 ### 3. Контракт guard форка и policy API фабрики
 - ведёт к: цель манифеста "Postiz как исполнитель за адаптером Publisher"; без этого стенд не даст ни одного allow. DECISIONS 2026-12-14.
 - факт 14.12: guard и фабрика расходятся в подписи, теле, ключе и эндпоинтах. Каждая сторона тестировалась против своей заглушки.
@@ -60,10 +52,12 @@
 - T2.3/T2.6 relay callback_query через @croscor_bot (Server 1, прод другого проекта: только через PR и смотрителя server-root).
 - F7 WWG cutover после shadow: от Pavel'я бэкап прод Postiz (T0.2), Caddy forward_auth (T0.3), GBP OAuth (T0.4).
 - T1.7 общий `shabbat` для legacy autopost и YourHelp.
+- Мост в autopost без записи апрувов: фабрика пишет только план, апрув ставит Женя в потоке движка (@wwgwow_bot). Нужен `prepare` движка для `branding.required`. Только если путь через Postiz для WWG задержится.
 
 ## Ждёт Pavel'я
 
 ## Отклонено
 
 ## Сделано
+- 2026-12-14 Мост в legacy autopost: движок перешёл на апрув v2 (11.12), мост теперь отказывает явно до любой записи (DECISIONS 2026-12-14). Попытка писать апрувы v2 отвергнута после ревью Sol (5 P1), лежит в `wt/bridge-v2`. `tests/test_bridge_legacy.py` 71 passed на S2, включая контракт с настоящим движком.
 - 2026-12-14 Скилл verify-content-factory (`.claude/skills/verify-content-factory/`, коммит d0ee0d8). Прогон 06:57 UTC: RESULT OK, 1837 passed на S3, 31 снимок админки, BM00 PASS, прод Postiz 307. Ревью Sol 2 круга, 7 находок исправлено. Попутно: тесты на реальных оригиналах WWG переведены на `~/media/wwg/icloud-20261104` (5 passed на S2).

@@ -384,11 +384,34 @@ def _assemble(target: Path, desired: Desired, media: dict[str, list[MediaCopy]],
                       [copies[k] for k in sorted(copies)], allowed, restriction, desired, media, rejected)
 
 
+# Since 11.12.2026 the engine keeps approvals in a private authority directory beside its runtime
+# (engine.py `authority_root`: `<runtime parent>/.autopost-snapshots/<tenant>`) and reads only v2 records with a
+# frozen snapshot; a fingerprint string in `<target>/approvals.json` is never an approval there. The factory does not
+# become a second writer of that authority (DECISIONS 2026-12-14), so the bridge refuses such an engine outright.
+ENGINE_AUTHORITY_DIR = ".autopost-snapshots"
+
+
+def engine_v2_authority(target: Path) -> Path | None:
+    """The engine's approval authority beside `target`, if the engine there is v2 (it has created the directory).
+
+    The engine takes `runtime.parent` of the path it is configured with; the bridge only has `target`, so both the
+    lexical parent and the parent after resolving symlinks are checked and either one present means v2."""
+    for base in (Path(os.path.abspath(target)), Path(target).resolve()):
+        authority = base.parent / ENGINE_AUTHORITY_DIR
+        if authority.exists():
+            return authority
+    return None
+
+
 def plan_export(store: Store, tenant: Tenant, target: str | Path, *, now: datetime | None = None,
                 legacy: LegacyConfig | None = None, channel_map: dict[str, str] | None = None) -> ExportPlan:
     target = Path(target)
     if not target.is_dir():
         raise ValueError("target must be an existing directory")
+    authority = engine_v2_authority(target)
+    if authority is not None:
+        raise ValueError(f"engine approval v2 at {authority}: the bridge does not write engine approvals "
+                         "(DECISIONS 2026-12-14); publish these channels through Postiz")
     now = datetime.now(timezone.utc) if now is None else now
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")

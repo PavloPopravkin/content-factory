@@ -138,12 +138,31 @@ def test_real_engine_contract(store, tenant, target, make, now, monkeypatch):
         setattr(t, attr, target / filename)
     assert t.plan() == result.slots
     assert len(t.plan()) == 3
-    assert engine.problems(t, t.plan(), t.state()) == []
+    assert engine.problems(t, t.plan(), t.state()) == []  # the slot format still reads as a valid engine plan
     for slot in t.plan():
-        assert t.approved(slot)
-        assert bridge.legacy_fingerprint(slot) == t.fingerprint(slot)
         for relative in slot["files"]:
             assert engine.media_path(t, relative).is_file()
+    # Approval v2 (engine 11.12.2026): approvals live in the engine's own authority directory, at the place the
+    # bridge checks, and a bare fingerprint string (what the bridge wrote) is not an approval record for the engine.
+    assert engine.authority_root(target, "wwg") == target.parent / bridge.ENGINE_AUTHORITY_DIR / "wwg"
+    assert not any(engine.approval_matches(t, {"slot": slot}, bridge.legacy_fingerprint(slot)) for slot in t.plan())
+    # Once the engine has created that authority the bridge refuses, dry or applied, and writes nothing.
+    engine.authority_root(target, "wwg").mkdir(parents=True)
+    before = sorted((p.relative_to(target), p.stat().st_mtime_ns) for p in target.rglob("*"))
+    rows = store.db.execute("SELECT COUNT(*) FROM event_log").fetchone()[0]
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="engine approval v2"):
+            run(store, tenant, target, now, apply=apply)
+    assert sorted((p.relative_to(target), p.stat().st_mtime_ns) for p in target.rglob("*")) == before
+    assert store.db.execute("SELECT COUNT(*) FROM event_log").fetchone()[0] == rows
+    # A ".." through a symlinked directory: collapsed lexically the path points one level too high, resolved it is
+    # the runtime again. The engine would see the real parent, so the bridge must find the authority as well.
+    (target.parent / "a" / "b").mkdir(parents=True)
+    (target.parent / "lnk").symlink_to(target.parent / "a" / "b", target_is_directory=True)
+    linked = Path(f"{target.parent}/lnk/../../{target.name}")
+    assert linked.resolve() == target.resolve()
+    assert not (Path(os.path.abspath(linked)).parent / bridge.ENGINE_AUTHORITY_DIR).exists()
+    assert bridge.engine_v2_authority(linked) is not None
 
 
 def test_handwritten_legacy_json_has_no_semantic_diff(store, tenant, target, make, now):
