@@ -1,0 +1,264 @@
+from collections import Counter
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sqlite3
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid5
+from zoneinfo import ZoneInfo
+
+from ..config import Tenant
+from ..models import IMPORTED_DELIVERY_PREFIX, ActivePublisher, Asset, AssetOrigin, Delivery, Kind, Part, Slot, State
+from ..storage import LegacyOwnershipError, Store, require_legacy_publishers
+
+KINDS = {"photos": Kind.POST, "post": Kind.POST, "carousel": Kind.POST, "slides": Kind.POST,
+         "reel": Kind.REEL, "video": Kind.REEL, "story": Kind.STORY}
+CHANNEL_TYPES = {"fb": "fb_page", "ig": "ig", "tgcamp": "tg_channel", "tg": "tg_channel",
+                 "gbp": "gmb", "yt": "yt", "tt": "tiktok", "tiktok": "tiktok"}
+PART_KINDS = {"post_id": "post", "video_id": "video", "photo_id": "photo", "media_id": "media",
+              "message_id": "message", "message_ids": "message", "story_id": "story", "story_ids": "story",
+              "id": "post", "name": "post"}
+VIDEO = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+
+
+@dataclass
+class Receipt:
+    at: datetime
+    fields: dict[str, Any]
+    state: State = State.PUBLISHED
+
+
+@dataclass
+class Entry:
+    legacy_id: str
+    at: datetime
+    kind: Kind
+    channels: list[str]
+    caption: str
+    media: list[str]
+    receipts: dict[str, Receipt] = field(default_factory=dict)
+    variants: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Report:
+    entries: list[Entry] = field(default_factory=list)
+    skipped: Counter[str] = field(default_factory=Counter)
+    warnings: list[str] = field(default_factory=list)
+    added: int = 0
+    existing: int = 0
+
+    @property
+    def published(self) -> int:
+        return sum(bool(entry.receipts) for entry in self.entries)
+
+    @property
+    def planned(self) -> int:
+        return len(self.entries) - self.published
+
+    @property
+    def total(self) -> int:
+        return len(self.entries) + sum(self.skipped.values())
+
+
+def read_json(path: Path, expected: type) -> Any:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(data, expected):
+        raise ValueError(f"{path}: expected a JSON {expected.__name__}")
+    return data
+
+
+def journal_rows(path: Path):
+    with path.open(encoding="utf-8") as file:
+        for line in file:
+            if not line.strip():
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                yield None
+
+
+def identifier(row: Any) -> str:
+    if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip():
+        return row["id"]
+    raise ValueError("missing or invalid id")
+
+
+def time_at(value: Any, timezone: ZoneInfo) -> datetime:
+    if not isinstance(value, str) or "T" not in value:
+        raise ValueError("missing or invalid timestamp")
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("missing or invalid timestamp") from None
+    return at if at.tzinfo is not None else at.replace(tzinfo=timezone)
+
+
+def strings(value: Any, field_name: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ValueError(f"invalid {field_name}")
+    return value
+
+
+def reference(value: str, parent: Path) -> str:
+    if value.startswith(("http://", "https://")):
+        if not urlsplit(value).hostname:
+            raise ValueError("invalid media URL")
+        return value
+    return os.path.abspath(parent / value)
+
+
+def entry_from_plan(row: dict, parent: Path, timezone: ZoneInfo, media: list[str],
+                    receipts: dict[str, Receipt]) -> Entry:
+    kind = KINDS.get(str(row.get("kind")))
+    if kind is None:
+        raise ValueError("unsupported kind")
+    # Historical slots contain only channels with a receipt, so an incomplete legacy post has no sendable remainder.
+    channels = list(receipts) if receipts else strings(row.get("channels"), "channels")
+    if not channels or len(set(channels)) != len(channels) or not set(channels) <= CHANNEL_TYPES.keys():
+        raise ValueError("missing, duplicate or unsupported channels")
+    caption = row.get("caption", row.get("tg_caption", ""))
+    if not isinstance(caption, str):
+        raise ValueError("invalid caption")
+    at = min(receipt.at for receipt in receipts.values()) if receipts else time_at(row.get("at"), timezone)
+    return Entry(identifier(row), at, kind, channels, caption,
+                 list(dict.fromkeys(reference(value, parent) for value in media)), receipts)
+
+
+def read_receipts(result: Any, at: datetime, *, channel: str | None = None) -> dict[str, Receipt]:
+    if not isinstance(result, dict):
+        return {}
+    receipts = {}
+    for name, fields in result.items():
+        if name not in CHANNEL_TYPES or (channel is not None and name != channel):
+            continue
+        if not isinstance(fields, dict) or not fields or fields.get("error"):
+            continue
+        has_public_receipt = any(fields.get(key) for key in (*PART_KINDS, "url", "permalink"))
+        if not has_public_receipt and not fields.get("container"):
+            continue
+        state = State.PUBLISHED
+        if (not has_public_receipt or (name == "gbp" and fields.get("state") not in (None, "LIVE"))
+                or (name in {"tt", "tiktok"} and fields.get("note") and not fields.get("url"))):
+            state = State.UNKNOWN
+        receipts[name] = Receipt(at, fields, state)
+    return receipts
+
+
+def merge_receipts(target: dict[str, Receipt], incoming: dict[str, Receipt]) -> None:
+    for channel, receipt in incoming.items():
+        previous = target.get(channel)
+        if previous is not None:
+            # Follow-up journal rows may add ids or a permalink to a receipt already present in state.
+            fields = previous.fields | {key: value for key, value in receipt.fields.items() if value not in (None, "")}
+            state = State.PUBLISHED if State.PUBLISHED in (previous.state, receipt.state) else receipt.state
+            receipt = Receipt(min(previous.at, receipt.at), fields, state)
+        target[channel] = receipt
+
+
+def _channel_id(tenant: Tenant, token: str) -> str:
+    matches = [channel.id for channel in tenant.channels if channel.type == CHANNEL_TYPES[token]]
+    for preferred in (token, f"{tenant.slug}-{token}"):
+        if preferred in matches:
+            return preferred
+    if len(matches) == 1:
+        return matches[0]
+    raise ValueError(f"missing or ambiguous tenant channel {token}")
+
+
+def _parts(delivery: Delivery, fields: dict[str, Any]) -> list[Part]:
+    parts = []
+    url = fields.get("url") or fields.get("permalink")
+    for key, kind in PART_KINDS.items():
+        ids = fields.get(key)
+        for external_id in ids if isinstance(ids, list) else [ids]:
+            if isinstance(external_id, (int, str)) and not isinstance(external_id, bool) and str(external_id).strip():
+                parts.append(Part(tenant_slug=delivery.tenant_slug, delivery_id=delivery.id, kind=kind,
+                                  external_id=str(external_id), url=url if isinstance(url, str) else None))
+    return parts
+
+
+def _media_kind(source: str) -> str:
+    path = urlsplit(source).path if source.startswith(("http://", "https://")) else source
+    return "video" if Path(path).suffix.lower() in VIDEO else "photo"
+
+
+def read_channel_owners(path: Path, tenant: str) -> dict[str, ActivePublisher]:
+    uri = f"{path.as_uri()}?mode=ro"
+    # A checkpointed database needs no WAL sidecars. Keep normal WAL reads for an active writer.
+    if not path.with_name(path.name + "-wal").exists():
+        uri += "&immutable=1"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(channel)")}
+            if not columns:
+                return {}
+            # Migration 003 assigns factory to channels already in the database.
+            owner_column = "active_publisher" if "active_publisher" in columns else "'factory'"
+            rows = db.execute(f"SELECT id, {owner_column} FROM channel WHERE tenant_slug=?", (tenant,))
+            return {channel: ActivePublisher(owner) for channel, owner in rows}
+    except sqlite3.Error as exc:
+        raise ValueError(f"cannot read channel owners from database: {exc}") from exc
+
+
+def process_report(tenant: Tenant, importer: str, report: Report, *, store: Store | None = None,
+                   owners: dict[str, ActivePublisher] | None = None) -> None:
+    preview_owners = {channel.id: channel.active_publisher for channel in tenant.channels}
+    if owners is not None:
+        preview_owners.update(owners)
+    accepted = []
+    for entry in report.entries:
+        try:
+            channel_ids = {token: _channel_id(tenant, token) for token in entry.channels}
+            if len(set(channel_ids.values())) != len(channel_ids):
+                raise ValueError("legacy channels map to the same tenant channel")
+            if not entry.receipts:
+                if tenant.approval.mode != "manual" and entry.kind not in tenant.approval.require_for_kinds:
+                    raise ValueError("planned import needs a tenant approval policy for this kind")
+                if store is None:
+                    require_legacy_publishers((preview_owners[channel] for channel in channel_ids.values()), importer)
+        except ValueError as exc:
+            report.skipped[str(exc)] += 1
+            continue
+        if store is None:
+            accepted.append(entry)
+            continue
+        slug = tenant.slug
+        slot_id = str(uuid5(NAMESPACE_URL, f"content-factory:{slug}:legacy:{importer}:{entry.legacy_id}"))
+        assets = [
+            Asset(id=str(uuid5(NAMESPACE_URL, f"{slot_id}:{source}")), tenant_slug=slug, source=source,
+                  kind=_media_kind(source),
+                  origin=AssetOrigin.HISTORY if entry.receipts else AssetOrigin.IMPORT,
+                  captured_at=entry.at if entry.receipts else None,
+                  meta={"legacy_id": entry.legacy_id, "legacy_importer": importer})
+            for source in entry.media
+        ]
+        slot = Slot(id=slot_id, tenant_slug=slug, at=entry.at, kind=entry.kind, caption=entry.caption,
+                    channel_ids=list(channel_ids.values()), media_ids=[a.id for a in assets])
+        deliveries = []
+        for token, receipt in entry.receipts.items():
+            channel_id = channel_ids[token]
+            delivery = Delivery(tenant_slug=slug, slot_id=slot.id, channel_id=channel_id,
+                                delivery_key=f"{IMPORTED_DELIVERY_PREFIX}{slug}:{slot.id}:{channel_id}", state=receipt.state,
+                                external_ids=receipt.fields, created_at=receipt.at)
+            deliveries.append((delivery, _parts(delivery, receipt.fields)))
+        details = {"source": "import_legacy", "legacy_id": entry.legacy_id, "variants": entry.variants}
+        try:
+            added = store.import_legacy_slot(slot, assets, deliveries, importer=importer, details=details)
+        except LegacyOwnershipError as exc:
+            report.skipped[str(exc)] += 1
+            continue
+        accepted.append(entry)
+        if added:
+            report.added += 1
+        else:
+            report.existing += 1
+    report.entries = accepted

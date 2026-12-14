@@ -12,6 +12,9 @@ import typer
 
 from .bot.telegram_io import HttpTelegramIO
 from .config import Tenant, load_tenant
+from .importers.autopost import read_autopost
+from .importers.common import Report, process_report, read_channel_owners
+from .importers.yourhelp import read_yourhelp
 from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
@@ -25,12 +28,14 @@ db_app = typer.Typer(no_args_is_help=True)
 slot_app = typer.Typer(no_args_is_help=True)
 approver_app = typer.Typer(no_args_is_help=True)
 library_app = typer.Typer(no_args_is_help=True)
+import_app = typer.Typer(no_args_is_help=True)
 health_app = typer.Typer(no_args_is_help=True)
 app.add_typer(tenant_app, name="tenant")
 app.add_typer(approver_app, name="approver")
 app.add_typer(db_app, name="db")
 app.add_typer(slot_app, name="slot")
 app.add_typer(library_app, name="library")
+app.add_typer(import_app, name="import")
 app.add_typer(health_app, name="health")
 
 
@@ -61,9 +66,13 @@ def main(ctx: typer.Context,
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
-def tenant_config(ctx: typer.Context, slug: str) -> Tenant:
+def _validate_tenant_slug(slug: str) -> None:
     if not slug or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in slug):
         raise ValueError("invalid tenant slug")
+
+
+def tenant_config(ctx: typer.Context, slug: str) -> Tenant:
+    _validate_tenant_slug(slug)
     tenant = load_tenant(ctx.obj.tenants_root / slug / "tenant.yaml")
     if tenant.slug != slug:
         raise ValueError("tenant slug differs from directory name")
@@ -75,6 +84,71 @@ def _library_problems(problems: list[str]) -> None:
         typer.echo(f"  problem: {problem}")
     if len(problems) > 10:
         typer.echo(f"  ... and {len(problems) - 10} more")
+
+
+def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Report, *,
+                   apply: bool, db: Path | None, inputs: list[Path]) -> None:
+    _validate_tenant_slug(tenant)
+    target = (db if db is not None else ctx.obj.db).resolve()
+    owners_source = ""
+    if apply:
+        config = tenant_config(ctx, tenant)
+        if report.entries:
+            db_files = [target, *(target.with_name(target.name + suffix) for suffix in ("-wal", "-shm", ".lock"))]
+            if any(output.resolve() == source.resolve() or
+                   (output.exists() and source.exists() and output.samefile(source))
+                   for output in db_files for source in inputs):
+                raise ValueError("database path overlaps an import source")
+            with Store(target) as store:
+                store.migrate()
+                store.register(config)
+                process_report(config, importer, report, store=store)
+    elif (ctx.obj.tenants_root / tenant / "tenant.yaml").exists():
+        config = tenant_config(ctx, tenant)
+        if target.exists():
+            owners = read_channel_owners(target, tenant)
+            owners_source = "  channel owners from database (new channels use YAML)"
+        else:
+            owners = {}
+            owners_source = "  channel owners from YAML"
+        process_report(config, importer, report, owners=owners)
+    else:
+        report.warnings.append("tenant.yaml unavailable; --apply will refuse")
+    mode = "applied" if apply else "dry-run"
+    changes = f" added={report.added} existing={report.existing}" if apply else ""
+    typer.echo(f"{mode} importer={importer} tenant={tenant} total={report.total} published={report.published} "
+               f"planned={report.planned} skipped={sum(report.skipped.values())}{changes}")
+    if owners_source:
+        typer.echo(owners_source)
+    for reason, count in sorted(report.skipped.items()):
+        typer.echo(f"  skipped {count}: {reason}")
+    for warning in dict.fromkeys(report.warnings):
+        typer.echo(f"  warning: {warning}")
+
+
+@import_app.command("yourhelp")
+@user_errors
+def import_yourhelp(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
+                    source: Annotated[Path, typer.Option()], apply: Annotated[bool, typer.Option()] = False,
+                    db: Annotated[Path | None, typer.Option()] = None,
+                    state: Annotated[Path | None, typer.Option()] = None,
+                    journal: Annotated[Path | None, typer.Option()] = None) -> None:
+    """Import a YourHelp plan and its available publication receipts."""
+    report = read_yourhelp(source, state_path=state, journal_path=journal)
+    _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db,
+                   inputs=[source, state or source.with_name("slots-state.json"),
+                           journal or source.with_name("posted.jsonl")])
+
+
+@import_app.command("autopost")
+@user_errors
+def import_autopost(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
+                    source: Annotated[Path, typer.Option()], apply: Annotated[bool, typer.Option()] = False,
+                    db: Annotated[Path | None, typer.Option()] = None) -> None:
+    """Import an autopost journal and plan from the same directory."""
+    report = read_autopost(source)
+    _legacy_import(ctx, "autopost", tenant, report, apply=apply, db=db,
+                   inputs=[source, source.with_name("posted.jsonl"), source.with_name("slots.json")])
 
 
 @library_app.command("import-manifest")
@@ -305,3 +379,7 @@ def health_status(ctx: typer.Context) -> None:
         typer.echo("no health state yet: `cf health run` has not run")
     for name, entry in state.items():
         typer.echo(f"{entry['status']:5} {name:9} since {entry['since']} fails={entry['fails']} {entry.get('detail', '')}".rstrip())
+
+
+if __name__ == "__main__":
+    app()

@@ -245,6 +245,15 @@ def test_channel_ownership_and_mapping(store, tenant, target, make, now):
                 "yourhelp", "cannot be exported")
 
 
+def test_tenant_named_legacy_exports_factory_slot(store, tenant, target, make, now, approver):
+    tenant.slug = "legacy"
+    store.register(tenant)
+    store.add_approver(tenant.slug, approver)
+    slot, _ = make(channels=("wwg-fb",))
+    store.begin_delivery(slot, slot.channel_ids[0], at=now)
+    assert [entry["id"] for entry in run(store, tenant, target, now).slots] == [slot.id]
+
+
 @pytest.mark.parametrize("change", ["unapproved", "revise", "bytes", "cancel", "miss", "journal"])
 def test_withdraw_invalid_approval_and_cancel(store, tenant, target, make, now, change):
     slot, assets = make(approve=change != "unapproved")

@@ -1,0 +1,338 @@
+from datetime import datetime, timezone
+from functools import partial
+import json
+from pathlib import Path
+import shutil
+
+from typer.testing import CliRunner
+import pytest
+import yaml
+
+from content_factory.cli import app
+from content_factory.config import load_tenant
+from content_factory.importers.autopost import read_autopost
+from content_factory.importers.yourhelp import read_yourhelp
+from content_factory.library.catalog import available_assets
+from content_factory.models import ActivePublisher, Asset, State
+from content_factory.scheduler import tick
+from content_factory.storage import Store, Via
+
+RUNNER = CliRunner()
+NOW = datetime(2026, 12, 14, 8, tzinfo=timezone.utc)
+ROOT = Path(__file__).parents[1]
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def write_journal(path, rows):
+    path.write_text("".join((json.dumps(row) if not isinstance(row, str) else row) + "\n" for row in rows),
+                    encoding="utf-8")
+    return path
+
+
+def make_tenant(root, slug, fixture):
+    config = yaml.safe_load((ROOT / "tenants/wwg/tenant.yaml").read_text())
+    config.update(slug=slug, name=slug, kind="charity")
+    config.pop("facts_ref")
+    config.pop("facts_version")
+    config["schedule"].pop("per_channel_caps")
+    types = {"fb": "fb_page", "ig": "ig", "gbp": "gmb", "tgcamp": "tg_channel"}
+    config["channels"] = [
+        {"id": f"{slug}-{token}", "type": types[token], "publisher": "dry", "external_id": f"dry-{slug}-{token}",
+         "secret_ref": "TEST_SECRET", "capabilities": ["post", "story", "reel"],
+         "active_publisher": f"legacy_{fixture}"}
+        for token in ("fb", "ig", "gbp" if fixture == "autopost" else "tgcamp")
+    ]
+    directory = root / slug
+    directory.mkdir(parents=True)
+    (directory / "tenant.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    (directory / "policy.md").write_text("Fixture policy", encoding="utf-8")
+
+
+def invoke(tmp_path, importer, source, tenant, *args):
+    result = RUNNER.invoke(app, ["--tenants-root", str(tmp_path / "tenants"), "import", importer,
+                                 "--tenant", tenant, "--source", str(source), "--db",
+                                 str(tmp_path / "db" / "factory.sqlite3"), *args])
+    assert result.exit_code == 0, (result.output, result.exception)
+    return result.output
+
+
+def snapshot(store):
+    return list(store.db.iterdump())
+
+
+def test_yourhelp_import_is_read_only_until_apply_and_idempotent(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    sent = {"id": "sent", "at": "2026-12-10T12:00", "kind": "photos", "channels": ["fb", "ig", "tgcamp"],
+            "urls": ["https://example.test/used.jpg"], "caption": "Sent"}
+    future = {"id": "future", "at": "2026-12-15T12:00", "kind": "reel", "channels": ["ig"],
+              "file": "media/absent.mp4", "urls": [], "caption": "Future"}
+    source = write_json(tmp_path / "slots.json", [sent, future, future | {"id": "bad", "channels": [{}]},
+                                                 sent | {"id": "past"}, future | {"id": "manual", "ask": True}])
+    state = write_json(tmp_path / "slots-state.json", {
+        "sent": {"status": "posted", "ts": "2026-12-10T12:03:00+02:00", "result": {
+            "fb": {"post_id": "page_post", "url": "https://example.test/post"},
+            "tgcamp": {"chat_id": -123, "message_ids": [10, 11]}},
+            "delivery": {"channels": {"ig": {"status": "exhausted", "progress": {}}}}}
+    })
+    originals = {path: path.read_bytes() for path in (source, state)}
+    summary = invoke(tmp_path, "yourhelp", source, "yourhelp")
+    assert "total=5 published=1 planned=1 skipped=3" in summary
+    assert "invalid channels" in summary and "held for manual approval" in summary
+    assert not (tmp_path / "db").exists()
+
+    make_tenant(tmp_path / "tenants", "yourhelp", "yourhelp")
+    make_tenant(tmp_path / "tenants", "other", "yourhelp")
+    db = tmp_path / "db" / "factory.sqlite3"
+    assert "added=2 existing=0" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    assert "added=2 existing=0" in invoke(tmp_path, "yourhelp", source, "other", "--apply")
+    with Store(db) as store:
+        before = snapshot(store)
+        slots = store.slots("yourhelp")
+        historical, future_slot = slots
+        assert historical.at.isoformat() == "2026-12-10T10:03:00+00:00"
+        assert set(historical.channel_ids) == {"yourhelp-fb", "yourhelp-tgcamp"}
+        deliveries = {delivery.channel_id: delivery for delivery in store.deliveries("yourhelp", historical.id)}
+        assert all(delivery.state == State.PUBLISHED for delivery in deliveries.values())
+        fb = deliveries["yourhelp-fb"]
+        assert [(part.external_id, part.url) for part in store.parts("yourhelp", fb.id)] == [
+            ("page_post", "https://example.test/post")]
+        tg = deliveries["yourhelp-tgcamp"]
+        assert [part.external_id for part in store.parts("yourhelp", tg.id)] == ["10", "11"]
+        assert not store.deliveries("yourhelp", future_slot.id)
+        assert not store.approvals("yourhelp", historical.id)
+        approval, = store.approvals("yourhelp", future_slot.id)
+        assert (approval.actor, approval.via) == ("import:yourhelp", Via.IMPORT)
+        assert future_slot.approved_version is None
+        assert json.loads(store.db.execute(
+            "SELECT details FROM event_log WHERE tenant_slug=? AND event='legacy_approval_imported'",
+            ("yourhelp",)).fetchone()[0]) == {
+                "actor": "import:yourhelp", "via": "import", "reason": "legacy approval"}
+        assert store.media(future_slot)[0].source == str(tmp_path / "media/absent.mp4")
+        assert {slot.id for slot in slots}.isdisjoint(slot.id for slot in store.slots("other"))
+        assert not list(store.db.execute("PRAGMA foreign_key_check"))
+    assert "added=0 existing=2" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(db) as store:
+        assert snapshot(store) == before
+        # The curator must also exclude existing or subsequently registered library assets at the same address.
+        old = Asset(tenant_slug="yourhelp", source=sent["urls"][0], kind="photo")
+        other = Asset(tenant_slug="other", source=sent["urls"][0], kind="photo")
+        store.add_asset(old)
+        store.add_asset(other)
+        assert old.id not in {asset.id for asset in available_assets(store, "yourhelp")}
+        assert other.id not in {asset.id for asset in available_assets(store, "other")}
+        # The same address in a tenant without an imported history remains available.
+        fresh = Asset(tenant_slug="yourhelp", source="https://example.test/new.jpg", kind="photo")
+        store.add_asset(fresh)
+        assert fresh.id in {asset.id for asset in available_assets(store, "yourhelp")}
+    assert {path: path.read_bytes() for path in originals} == originals
+    assert not (tmp_path / ".slots.lock").exists()
+
+
+def test_autopost_import_combines_journal_plan_and_partial_receipts(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_autopost", partial(read_autopost, now=NOW))
+    shutil.copytree(ROOT / "tenants/wwg", tmp_path / "tenants/wwg")
+    sent = {"id": "published", "kind": "photos", "channels": ["fb", "ig", "gbp"], "at": "2026-12-10T11:00",
+            "files": ["media/carousel.jpg"], "channel_files": {"gbp": ["media/google.jpg"]}}
+    plan = write_json(tmp_path / "slots.json", [sent, sent | {"id": "next", "at": "2026-12-15T11:00"}])
+    posted = {"id": "published", "ts": "2026-12-10T11:06-06:00", "kind": "photos",
+              "result": {"ig": {"media_id": "123"}, "gbp": {"name": "locations/123/posts/456", "state": "PROCESSING"}}}
+    followup = posted | {"result": {"ig": {"media_id": "123", "url": "https://example.test/ig"}}}
+    journal = write_journal(tmp_path / "posted.jsonl", [posted, followup, "{bad json"])
+    for source in (journal, plan):
+        output = invoke(tmp_path, "autopost", source, "wwg")
+        assert "total=5 published=1 planned=1 skipped=3" in output
+        assert "plan entry covered by journal" in output and "journal follow-up" in output
+    assert not (tmp_path / "db").exists()
+    assert "added=2 existing=0" in invoke(tmp_path, "autopost", journal, "wwg", "--apply")
+    assert "added=0 existing=2" in invoke(tmp_path, "autopost", plan, "wwg", "--apply")
+    with Store(tmp_path / "db" / "factory.sqlite3") as store:
+        past, future = store.slots("wwg")
+        assert past.at.isoformat() == "2026-12-10T17:06:00+00:00"
+        assert [asset.source for asset in store.media(past)] == [
+            str(tmp_path / "media/carousel.jpg"), str(tmp_path / "media/google.jpg")]
+        deliveries = {delivery.channel_id: delivery for delivery in store.deliveries("wwg", past.id)}
+        assert set(deliveries) == {"wwg-ig", "wwg-gbp"}
+        assert deliveries["wwg-ig"].state == State.PUBLISHED
+        assert store.parts("wwg", deliveries["wwg-ig"].id)[0].url == "https://example.test/ig"
+        gbp = deliveries["wwg-gbp"]
+        assert gbp.state == State.UNKNOWN and gbp.external_ids["state"] == "PROCESSING"
+        assert store.parts("wwg", gbp.id)[0].external_id == "locations/123/posts/456"
+        assert future.at.isoformat() == "2026-12-15T17:00:00+00:00"
+        config = load_tenant(tmp_path / "tenants/wwg/tenant.yaml")
+        assert config.kind == "commerce"
+        approval, = store.approvals("wwg", future.id)
+        assert (approval.actor, approval.via) == ("import:autopost", Via.IMPORT)
+        assert approval.nonce is None
+        assert future.approved_version is None
+        # A matching cached approval still needs an authorizing row.
+        with store.db:
+            store.db.execute("UPDATE slot SET approved_version=?, approved_hash=? WHERE tenant_slug=? AND id=?",
+                             (approval.slot_version, approval.content_hash, "wwg", future.id))
+        assert store.check_approval(store.get_slot("wwg", future.id)).approved_version is None
+
+        def unexpected_publisher(*args):
+            raise AssertionError("archived delivery reached the publisher")
+
+        outcome = tick(store, config, clock=lambda: NOW, factory=unexpected_publisher)
+        assert outcome.reconciled == 0 and outcome.published == 0
+
+
+def test_yourhelp_journal_only_archives_public_progress(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    make_tenant(tmp_path / "tenants", "yourhelp", "yourhelp")
+    sent = {"id": "partial", "kind": "photos", "channels": ["fb", "ig", "tgcamp"], "at": "2026-12-10T12:00",
+            "urls": ["https://example.test/used.jpg"], "caption": "Sent"}
+    broken = sent | {"id": "bad", "at": "2026-12-15T12:00", "urls": ["https://["]}
+    plan = write_json(tmp_path / "slots.json", [sent, broken])
+    event = {"id": "partial", "ts": "2026-12-10T12:05:00+02:00", "kind": "photos", "event": "progress"}
+    write_journal(tmp_path / "posted.jsonl", [
+        event | {"ch": "tgcamp", "progress": {"message_ids": [123]}},
+        event | {"ch": "ig", "progress": {"media_id": "456"}},
+        event | {"ch": []},
+    ])
+    assert "total=2 published=1 planned=0 skipped=1" in invoke(tmp_path, "yourhelp", plan, "yourhelp")
+    assert "total=2 published=1 planned=0 skipped=1 added=1" in invoke(
+        tmp_path, "yourhelp", plan, "yourhelp", "--apply")
+    with Store(tmp_path / "db" / "factory.sqlite3") as store:
+        archive = {d.channel_id: d for d in store.deliveries("yourhelp")}
+        assert set(archive) == {"yourhelp-ig", "yourhelp-tgcamp"}
+        instagram, telegram = archive["yourhelp-ig"], archive["yourhelp-tgcamp"]
+        assert instagram.state == State.PUBLISHED
+        assert telegram.state == State.UNKNOWN
+        assert store.parts("yourhelp", instagram.id)[0].external_id == "456"
+        assert store.parts("yourhelp", telegram.id)[0].external_id == "123"
+
+
+def test_planned_import_skips_factory_channels_but_keeps_history(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_autopost", partial(read_autopost, now=NOW))
+    config_dir = tmp_path / "tenants/wwg"
+    shutil.copytree(ROOT / "tenants/wwg", config_dir)
+    tenant_yaml = config_dir / "tenant.yaml"
+    raw = yaml.safe_load(tenant_yaml.read_text())
+    next(channel for channel in raw["channels"] if channel["id"] == "wwg-ig")["active_publisher"] = "factory"
+    tenant_yaml.write_text(yaml.safe_dump(raw))
+    config = load_tenant(tenant_yaml)
+    future = {"id": "future", "kind": "photos", "channels": ["fb"], "at": "2026-12-15T11:00",
+              "files": ["media/carousel.jpg"]}
+    plan = write_json(tmp_path / "slots.json", [
+        future, future | {"id": "mixed", "channels": ["fb", "ig"]},
+        future | {"id": "factory-only", "channels": ["ig"]},
+    ])
+    write_journal(tmp_path / "posted.jsonl", [
+        {"id": "past", "ts": "2026-12-10T11:06-06:00", "kind": "photos", "result": {"ig": {"media_id": "123"}}},
+    ])
+    preview = invoke(tmp_path, "autopost", plan, "wwg")
+    assert "total=4 published=1 planned=1 skipped=2" in preview
+    assert "skipped 2: planned import requires legacy-owned channels" in preview
+    assert "channel owners from YAML" in preview
+    assert not (tmp_path / "db").exists()
+    # The DB owner wins after cutover, even though the YAML still lists legacy_autopost for Facebook.
+    with Store(tmp_path / "db" / "factory.sqlite3") as store:
+        store.migrate()
+        store.register(config)
+        store.set_active_publisher("wwg", "wwg-fb", ActivePublisher.FACTORY,
+                                   expected=ActivePublisher.LEGACY_AUTOPOST)
+    db_dir = tmp_path / "db"
+    before = {path.name: path.read_bytes() for path in db_dir.iterdir()}
+    preview = invoke(tmp_path, "autopost", plan, "wwg")
+    assert "total=4 published=1 planned=0 skipped=3" in preview
+    assert "skipped 3: planned import requires legacy-owned channels" in preview
+    assert "channel owners from database" in preview
+    assert {path.name: path.read_bytes() for path in db_dir.iterdir()} == before
+    applied = invoke(tmp_path, "autopost", plan, "wwg", "--apply")
+    assert "total=4 published=1 planned=0 skipped=3 added=1" in applied
+    assert "skipped 3: planned import requires legacy-owned channels" in applied
+    with Store(tmp_path / "db" / "factory.sqlite3") as store:
+        historical, = store.slots("wwg")
+        delivery, = store.deliveries("wwg", historical.id)
+        assert (delivery.channel_id, delivery.state) == ("wwg-ig", State.PUBLISHED)
+        assert not store.approvals("wwg", historical.id)
+
+
+@pytest.mark.parametrize("published", [0, 1])
+def test_missing_tenant_warns_even_without_planned_slots(tmp_path, published):
+    rows = [{"id": "past", "ts": "2026-12-10T11:06-06:00", "kind": "photos",
+             "result": {"ig": {"media_id": "123"}}}] if published else []
+    journal = write_journal(tmp_path / "posted.jsonl", rows)
+    preview = invoke(tmp_path, "autopost", journal, "wwg")
+    assert f"total={published} published={published} planned=0 skipped=0" in preview
+    assert "warning: tenant.yaml unavailable; --apply will refuse" in preview
+    result = RUNNER.invoke(app, ["--tenants-root", str(tmp_path / "tenants"), "import", "autopost",
+                                 "--tenant", "wwg", "--source", str(journal), "--apply", "--db",
+                                 str(tmp_path / "db" / "factory.sqlite3")])
+    assert result.exit_code == 1
+    assert "Error:" in result.output and "tenant.yaml" in result.output
+    assert not (tmp_path / "db").exists()
+
+
+@pytest.mark.parametrize(("importer", "other"), [("yourhelp", "autopost"), ("autopost", "yourhelp")])
+def test_planned_import_requires_its_own_legacy_owner(tmp_path, monkeypatch, importer, other):
+    reader = read_yourhelp if importer == "yourhelp" else read_autopost
+    monkeypatch.setattr(f"content_factory.cli.read_{importer}", partial(reader, now=NOW))
+    make_tenant(tmp_path / "tenants", "fixture", other)
+    future = {"id": "future", "kind": "photos", "channels": ["fb"], "at": "2026-12-15T11:00",
+              "files": ["media/carousel.jpg"], "urls": ["https://example.test/photo.jpg"]}
+    plan = write_json(tmp_path / "slots.json", [future])
+    for args in ((), ("--apply",)):
+        output = invoke(tmp_path, importer, plan, "fixture", *args)
+        assert "total=1 published=0 planned=0 skipped=1" in output
+        assert f"skipped 1: planned import requires legacy-owned channels for {importer}" in output
+    with Store(tmp_path / "db" / "factory.sqlite3") as store:
+        assert not store.slots("fixture")
+
+
+@pytest.mark.parametrize("legacy_id", ["WWG-1113-livingroom", "WWG-1118-playroom", "WWG-1117-stovetop"])
+def test_autopost_history_keeps_only_receipted_channel_files(tmp_path, legacy_id):
+    channel_files = {channel: [f"{channel}.jpg"] for channel in ("fb", "ig", "gbp")}
+    plan = write_json(tmp_path / "slots.json", [
+        {"id": legacy_id, "kind": "photos", "channels": list(channel_files),
+         "at": "2026-12-10T11:00", "files": ["original.jpg"], "channel_files": channel_files},
+    ])
+    write_journal(tmp_path / "posted.jsonl", [
+        {"id": legacy_id, "ts": "2026-12-10T11:06-06:00", "kind": "photos",
+         "result": {"fb": {"post_id": "123"}, "gbp": {"name": "locations/123/posts/456", "state": "PROCESSING"}}},
+    ])
+    entry, = read_autopost(plan, now=NOW).entries
+    assert entry.channels == ["fb", "gbp"]
+    assert entry.media == [str(tmp_path / path) for path in ("fb.jpg", "gbp.jpg")]
+    assert entry.variants["channel_files"] == {channel: channel_files[channel] for channel in ("fb", "gbp")}
+
+
+@pytest.mark.parametrize(("results", "urls"), [
+    ({"fb": {"post_id": "123"}}, ["https://example.test/social.jpg"]),
+    ({"tgcamp": {"message_ids": [123]}}, ["https://example.test/telegram.jpg"]),
+])
+def test_yourhelp_history_keeps_only_receipted_channel_urls(tmp_path, results, urls):
+    plan = write_json(tmp_path / "slots.json", [
+        {"id": "partial", "kind": "photos", "channels": ["fb", "tgcamp"], "at": "2026-12-10T12:00",
+         "urls": ["https://example.test/social.jpg"], "tg_urls": ["https://example.test/telegram.jpg"]},
+    ])
+    write_journal(tmp_path / "posted.jsonl", [
+        {"id": "partial", "ts": "2026-12-10T12:01+02:00", "result": results},
+    ])
+    entry, = read_yourhelp(plan, now=NOW).entries
+    assert entry.channels == list(results)
+    assert entry.media == urls
+    assert ("tg_urls" in entry.variants) == ("tgcamp" in results)
+
+
+def test_container_only_receipt_is_archived_as_unknown(tmp_path):
+    make_tenant(tmp_path / "tenants", "yourhelp", "yourhelp")
+    plan = write_json(tmp_path / "slots.json", [
+        {"id": "container", "kind": "photos", "channels": ["ig"], "at": "2026-12-10T12:00",
+         "urls": ["https://example.test/photo.jpg"]},
+    ])
+    write_json(tmp_path / "slots-state.json", {
+        "container": {"status": "posted", "result": {"ig": {"container": "123"}}},
+    })
+    assert "total=1 published=1 planned=0 skipped=0 added=1" in invoke(
+        tmp_path, "yourhelp", plan, "yourhelp", "--apply")
+    with Store(tmp_path / "db" / "factory.sqlite3") as store:
+        receipt, = store.deliveries("yourhelp")
+        assert receipt.state == State.UNKNOWN
+        assert receipt.external_ids == {"container": "123"}
+        assert not store.parts("yourhelp", receipt.id)

@@ -169,6 +169,19 @@ def test_crash_fence_recovered_unknown_without_publish(store, tenant, slot, now,
     assert store.deliveries(tenant.slug)[0].state == State.UNKNOWN
 
 
+@pytest.mark.parametrize("state", [State.ACCEPTED, State.UNKNOWN])
+def test_tenant_named_legacy_reconciles_factory_delivery(store, tenant, slot, now, client, state):
+    tenant.slug = "legacy"
+    slot.tenant_slug = tenant.slug
+    store.register(tenant)
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, slot.channel_ids[0], at=now)
+    store.checkpoint(delivery, Result(state=state, external_ids={"dry_id": delivery.delivery_key}))
+    report = tick(store, tenant, clock=lambda: now, client=client)
+    assert report.reconciled == 1 and report.published == 0
+    assert store.deliveries(tenant.slug)[0].state == State.PUBLISHED
+
+
 def test_accepted_reconciles_without_post(respx_mock, store, tenant, slot, now, client, monkeypatch):
     channel = tenant.channels[0]
     channel.publisher = "postiz"

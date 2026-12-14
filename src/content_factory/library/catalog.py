@@ -89,6 +89,8 @@ def published_asset_ids(store: Store, tenant: str) -> set[str]:
     published = store.delivered_asset_ids(tenant) | {
         a.meta[SAME_AS] for a in assets if a.origin == AssetOrigin.HISTORY and SAME_AS in a.meta
     }
+    legacy_sources = {a.source for a in assets if a.origin == AssetOrigin.HISTORY and "legacy_importer" in a.meta}
+    published.update(a.id for a in assets if a.source in legacy_sources)
     # Identical bytes are the same frame, whether the digest comes from a delivered file or from a history export.
     digests = {a.sha256 for a in assets if a.sha256 is not None and (a.origin == AssetOrigin.HISTORY or a.id in published)}
     return published | {a.id for a in assets if a.origin != AssetOrigin.HISTORY and a.sha256 in digests}

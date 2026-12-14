@@ -46,7 +46,7 @@ from zoneinfo import ZoneInfo
 
 from .. import planner, shabbat
 from ..config import Tenant, load_tenant
-from ..models import ActivePublisher, Kind, Slot
+from ..models import ActivePublisher, Kind, Slot, is_imported_delivery_key
 from ..storage import Store
 
 CONTENT = ("at", "kind", "channels", "files", "caption", "ig_caption", "gbp_summary")
@@ -424,11 +424,17 @@ def plan_export(store: Store, tenant: Tenant, target: str | Path, *, now: dateti
     # holds (plan or state.json) comes first, then the earlier time. A slot that will not go out takes nobody's room.
     held = set(current[2]) | {_identity(e) for e in current[0] if _owned(e, tenant.slug)}
     ranked = sorted(store.slots(tenant.slug), key=lambda s: (s.id not in held, s.at.astimezone(timezone.utc), s.id))
+    archived = {delivery.slot_id for delivery in store.deliveries(tenant.slug)
+                if is_imported_delivery_key(delivery.delivery_key)}
     out: set[str] = set()
     for index, slot in enumerate(ranked):
         if slot.id in current[2]:
             # Include a frozen decision even if the engine has already removed its plan entry.
             rejected[slot.id] = "present in state.json"
+            continue
+        if slot.id in archived:
+            rejected[slot.id] = "legacy publication history"
+            out.add(slot.id)
             continue
         try:
             competing = [s for s in ranked[:index] if s.id not in out]
