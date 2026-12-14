@@ -7,7 +7,7 @@ description: Проверить content-factory после каждого при
 
 Сверь цель и правила с [MANIFEST.md](../../../MANIFEST.md), [DECISIONS.md](../../../DECISIONS.md) и [NEXT.md](../../../NEXT.md). Выбери сценарии по затронутому месту из карты. Smoke идёт всегда: [smoke](features/smoke.md), [админка](features/admin.md), [политика и публикация](features/policy.md), [бот](features/bot.md), [библиотека и куратор](features/library-curator.md), [стенд и сквозной прогон](features/stand-e2e.md).
 
-Прода у фабрики пока нет (14.12.2026). Фабрика не запущена ни на одном сервере. Прод Postiz `127.0.0.1:4007` на S2 принадлежит соседям (legacy autopost): его только читаем.
+Фабрика работает на изолированном тестовом стенде S2. Прод Postiz `127.0.0.1:4007` на S2 принадлежит соседям (legacy autopost): его только читаем.
 
 ## Запуск
 
@@ -22,7 +22,7 @@ bash .claude/skills/verify-content-factory/run.sh tests stand # диагност
 
 - `tests`: полный pytest на S3 через `~/bin/s3` (venv в зеркале, ~1.5 мин). На хосте S2 полный pytest не гоняй.
 - `stand`: `scripts/admin_devstand.py` с выдуманными данными на 127.0.0.1 S3, вход как у форка Postiz (`/cf/sso`, HS256 на 60 с), `scripts/shoot_admin.cjs` снимает 15 экранов на 1700 и 390. Скрипт падает на ошибке страницы, нарушении CSP, упавшем запросе и статусе не 200. Chromium на хосте S2 не запускай.
-- `fork`: `~/www/postiz-cf/scripts/behavior-matrix.sh --only BM00` (статика патч-набора, потолок 10 касаний). BM01-BM16 ждут стенда T4.7.
+- `fork`: `~/www/postiz-cf/scripts/behavior-matrix.sh --only BM00` (статика патч-набора, потолок 10 касаний). BM01 отдельно запускается на стенде T4.7. BM02-BM16 ещё в очереди.
 - `neighbors`: один GET корня прод Postiz (ответ ниже 500) и состояние контейнеров `postiz`, `postiz-postgres`, `postiz-redis`, `temporal`.
 
 Переменные: `CF_FORK` (путь форка), `CF_PROD_POSTIZ` (адрес пробы). Весь прогон ~4 минуты.
