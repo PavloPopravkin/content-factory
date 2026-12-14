@@ -11,13 +11,6 @@
 
 ## Одобрено
 
-### 1. Скилл verify-content-factory
-- ведёт к: правило смотрителя п.6; цель манифеста "второй tenant по README на чистой установке" (проверяемый прогон).
-- критерий: `.claude/skills/verify-content-factory/SKILL.md` + `features/*.md` (карта фич) + раннер. Один прогон даёт: pytest зелёный на S3, devstand + браузерный smoke админки на S3 (1700 и 390, exit 0), `cf health run --dry` на devstand, соседи (прод Postiz `127.0.0.1:4007` отвечает <500, `scripts/autopost` не тронут). Прогон выполнен, вывод в отчёте.
-- бюджет: 90 минут, 2 попытки исполнителя.
-- запреты: прод Postiz только GET корня; без реальных токенов, ботов и каналов; Chromium на хосте S2 не запускать; полный pytest на хосте S2 не гонять.
-- доказательство: -
-
 ### 2. Мост в legacy autopost отстал от движка: апрув v2
 - ведёт к: F7 shadow WWG (мост = путь каналов с `active_publisher: legacy`); инвариант "апрув привязан к хешу контента".
 - факт 14.12: `test_real_engine_contract` на S2 красный. Движок `server-root/scripts/autopost/engine.py` с 11.12 (weekly approval v2, wwgwow) принимает апрув только как запись `{fingerprint, how, contentFingerprint}` со снимком ревью (`approval_matches`, engine.py:1623). Мост пишет в `approvals.json` строку-отпечаток (`bridge_legacy.py:189`). Итог: всё одобренное фабрикой движок считает неодобренным. Fail-closed, публикаций не ломает, но мост мёртв.
@@ -55,3 +48,4 @@
 ## Отклонено
 
 ## Сделано
+- 2026-12-14 Скилл verify-content-factory (`.claude/skills/verify-content-factory/`, коммит d0ee0d8). Прогон 06:57 UTC: RESULT OK, 1837 passed на S3, 31 снимок админки, BM00 PASS, прод Postiz 307. Ревью Sol 2 круга, 7 находок исправлено. Попутно: тесты на реальных оригиналах WWG переведены на `~/media/wwg/icloud-20261104` (5 passed на S2).
