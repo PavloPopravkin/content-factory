@@ -263,6 +263,8 @@ def observed_payload(expected: dict[str, Any], view: GuardView, channel_id: str,
 
 def entry_path(post: PostFacts | None) -> str:
     method = (post.creationMethod or "").lower() if post else ""
+    if method == "web":
+        return "ui"  # Postiz stores WEB for posts created in its browser composer.
     return method if method in ENTRY_PATHS else "unknown"
 
 
