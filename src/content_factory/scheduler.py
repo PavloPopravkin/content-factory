@@ -8,7 +8,7 @@ import sqlite3
 import httpx
 
 from .config import Channel, Tenant
-from .models import ActivePublisher, Delivery, Result, Slot, State
+from .models import ActivePublisher, Delivery, Result, Slot, State, is_imported_delivery_key
 from .planner import admit, blackout_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError
@@ -92,7 +92,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             store.checkpoint(delivery, Result(state=State.UNKNOWN, error="interrupted submitting; never auto retry"))
 
     for delivery in store.deliveries(tenant.slug):
-        if delivery.state not in (State.ACCEPTED, State.UNKNOWN):
+        # A legacy receipt can record uncertainty. Reconciliation belongs to the old publisher.
+        if delivery.state not in (State.ACCEPTED, State.UNKNOWN) or is_imported_delivery_key(delivery.delivery_key):
             continue
         def read_gate() -> None:
             violations = blackout_violations(clock(), tenant)
