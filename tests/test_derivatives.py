@@ -675,17 +675,27 @@ def test_clip_keys_are_exact():
     assert d._clip_key(REEL, 0, 59.9999) != d._clip_key(REEL, 0, 60)
 
 
-@pytest.mark.parametrize(("name", "profile"), [
-    ("Aa6nj0mR-IMG_1555.HEIC", "jpeg_full"),
-    ("Aa6nj0mR-IMG_1555.HEIC", "ig_4x5"),
-    ("Aa8hfNVn-IMG_7274.JPG", "ig_4x5"),
-    ("AbV9Lr_t-IMG_8240.MOV", REEL),
-    ("AZ7Ip8BR-IMG_1018.MOV", REEL),
+# The originals left /secure/automation/wwg-content/icloud-20261104/originals on 10.11.2026 (ORIGINALS-ARCHIVE.json there:
+# offloaded to the S3 cold archive); the working copy is the prepared archive, names "<date>_<iCloud id>_<file>".
+WWG_ORIGINALS = Path(os.environ.get("CF_WWG_ORIGINALS", "/Users/pavlopopravkin/media/wwg/icloud-20261104"))
+
+
+@pytest.mark.parametrize(("asset_id", "profile"), [
+    ("Aa6nj0mR", "jpeg_full"),
+    ("Aa6nj0mR", "ig_4x5"),
+    ("Aa8hfNVn", "ig_4x5"),
+    ("AbV9Lr_t", REEL),
+    ("AZ7Ip8BR", REEL),
 ])
-def test_real_wwg_originals_read_only_copied_before_processing(tmp_path, name, profile):
-    original = Path("/secure/automation/wwg-content/icloud-20261104/originals") / name
-    if not original.is_file():
-        pytest.skip(f"WWG original unavailable: {name}")
+def test_real_wwg_originals_read_only_copied_before_processing(tmp_path, asset_id, profile):
+    try:
+        found = sorted(WWG_ORIGINALS.glob(f"*_{asset_id}_*"))
+    except OSError:  # another host: the folder exists but is closed to this user
+        found = []
+    if len(found) != 1 or not found[0].is_file():
+        pytest.skip(f"WWG original unavailable: {asset_id} in {WWG_ORIGINALS}")
+    original = found[0]
+    name = original.name
     source = tmp_path / name
     shutil.copyfile(original, source)
     before = d.sha256_file(source)
@@ -695,7 +705,7 @@ def test_real_wwg_originals_read_only_copied_before_processing(tmp_path, name, p
     if profile == REEL:
         assert probe.width == 1080 and probe.height == 1920
         assert float(Fraction(streams(result.path)["streams"][0]["avg_frame_rate"])) <= 30
-    if name == "AZ7Ip8BR-IMG_1018.MOV":
+    if asset_id == "AZ7Ip8BR":
         with frame(result.path, tmp_path / "mid.png", result.duration_s / 2) as image:
             luma = ImageStat.Stat(image.convert("L")).mean[0]
         assert 40 < luma < 200
