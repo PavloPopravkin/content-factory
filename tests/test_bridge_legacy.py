@@ -109,14 +109,19 @@ def assert_skip(plan, sid, text):
 
 def test_real_engine_contract(store, tenant, target, make, now, monkeypatch):
     path = Path("/Users/pavlopopravkin/www/server-root/scripts/autopost/engine.py")
-    if not path.is_file() or os.environ.get("CF_NO_ENGINE"):
+    try:
+        present = path.is_file()
+    except OSError:  # another host: the home exists but is closed to this user
+        present = False
+    if not present or os.environ.get("CF_NO_ENGINE"):
         pytest.skip("legacy engine unavailable or explicitly disabled")
     spec = importlib.util.spec_from_file_location("cf_test_legacy_engine", path)
     engine = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, engine)  # dataclasses in the engine look their module up here
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     monkeypatch.syspath_prepend(str(path.parent))
     spec.loader.exec_module(engine)
-    monkeypatch.setattr(engine, "in_shabbat", lambda moment: False)
+    monkeypatch.setattr(engine, "in_shabbat", lambda *args, **kwargs: False)
     make("photos", channels=("wwg-fb", "wwg-ig", "wwg-gbp"), kinds=("photo", "photo"))
     make("reel", kind="reel", kinds=("video",))
     make("story", kind="story")
@@ -124,7 +129,9 @@ def test_real_engine_contract(store, tenant, target, make, now, monkeypatch):
     t = object.__new__(engine.Tenant)
     t.name, t.tz, t.run = "wwg", ZoneInfo(tenant.timezone), target
     t.conf = {"require_approval": True, "channels": ["fb", "ig", "gbp"],
-              "hours": [9, 19], "timezone": tenant.timezone}
+              "hours": [9, 19], "timezone": tenant.timezone,
+              # the engine renders every network's text in problems() since 11.2026, so the conf carries the UTM link
+              "link": "https://example.test/book/?utm_source={source}&utm_content={content}"}
     for attr, filename in [("plan_path", "slots.json"), ("state_path", "state.json"),
                            ("approvals_path", "approvals.json"), ("previews_path", "previews.json"),
                            ("posted", "posted.jsonl")]:

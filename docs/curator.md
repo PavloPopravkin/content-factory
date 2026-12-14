@@ -88,7 +88,7 @@
 PYTHONPATH=src .venv/bin/python -m content_factory.curator.dry_run \
   --tenant-dir tenants/wwg \
   --facts ~/www/wwgwow/.planning/facebook-pilot/approved-business-facts.json \
-  --manifest /secure/automation/wwg-content/icloud-20261104/originals/manifest.json \
+  --manifest ~/media/wwg/icloud-20261104/manifest.json \
   --week-start 2026-11-09 --assets 20 --runs 3 \
   --oauth-profile ~/.claude-yia --claude-bin ~/.local/bin/claude \
   --out examples/curator-dry-run/wwg-2026-11-09 --work <scratch>
