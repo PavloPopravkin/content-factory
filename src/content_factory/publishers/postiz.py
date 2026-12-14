@@ -96,6 +96,11 @@ def fingerprint(post: dict[str, Any]) -> str:
                                      ensure_ascii=False).encode()).hexdigest()
 
 
+def guard_doubt_error(doubt: str) -> str:
+    """Describe uncertainty from the guard journal to the delivery operator."""
+    return f"guard journal: an attempt of this post is {doubt}; verify manually, never retry"
+
+
 class PostizPublisher(HttpPublisher):
     def __init__(self, client: httpx.Client, key: str, url: str, **kwargs: Any) -> None:
         super().__init__(client, **kwargs)
@@ -116,9 +121,13 @@ class PostizPublisher(HttpPublisher):
         self.journaled = kwargs.get("checkpoint") is not None
         # Durable lookup of a draft mirrored earlier (Slot.postiz_post_ids, PLAN 4). None means "create inline".
         self.lookup_draft: Callable[[Slot, Channel], DraftRef | None] = lambda slot, channel: None
-        # True only if the factory's journal PROVES the guard denied the SEND step of this post and no send
-        # began (Attempt state denied, none sent/unknown/done; wired by T1.5). Default is fail-closed.
+        # True only if the guard journal PROVES nothing of this post went out (every attempt `none` or `failed`,
+        # guard_journal.no_effect_proven; wired by the scheduler). Default is fail-closed.
         self.guard_denied: Callable[[str], bool] = lambda post_id: False
+        # A live Postiz post remains unknown while the journal has an unknown or partial attempt for it.
+        self.guard_doubt: Callable[[str], str | None] = lambda post_id: None
+        # A late effect means even a confirmed release cannot resolve the post's uncertainty.
+        self.guard_late_effect: Callable[[str], bool] = lambda post_id: False
 
     def _call(self, method: str, path: str, **kwargs: Any) -> Any:
         return self.request(method, self.base + path, headers=self.headers, **kwargs)
@@ -305,6 +314,10 @@ class PostizPublisher(HttpPublisher):
         # Written before the PUT, so a stage still in NOT_PROMOTED proves no promote was ever requested.
         never_promoted = delivery.external_ids.get("stage") in NOT_PROMOTED
         release = post.get("releaseId")
+        if self.guard_late_effect(post_id):
+            parts = [self.part(delivery, "post", release, post.get("releaseURL"))] if release else []
+            return Result(state=State.UNKNOWN, external_ids={"release_id": release} if release else {}, parts=parts,
+                          error=guard_doubt_error("unknown after a late effect"))
         if state == "PUBLISHED":
             if not release:
                 return Result(state=State.UNKNOWN, error="Postiz PUBLISHED without releaseId")
@@ -324,6 +337,9 @@ class PostizPublisher(HttpPublisher):
             if never_promoted:
                 return Result(state=State.UNKNOWN, error=f"Postiz post is {state} but the factory never requested "
                                                          "promote; it was queued by another route")
+            doubt = self.guard_doubt(post_id)
+            if doubt:
+                return Result(state=State.UNKNOWN, error=guard_doubt_error(doubt))
             return Result(state=State.ACCEPTED)
         if state == "DRAFT" and never_promoted:
             return Result(state=State.FAILED, error="promote was never requested and the post is still a DRAFT")

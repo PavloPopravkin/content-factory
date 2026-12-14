@@ -7,6 +7,7 @@ import sqlite3
 
 import httpx
 
+from . import guard_journal
 from .config import Channel, Tenant
 from .models import ActivePublisher, Delivery, Result, Slot, State
 from .planner import admit, blackout_violations
@@ -57,23 +58,41 @@ Factory = Callable[[Channel, httpx.Client, Callable[[], None], Callable[[Result]
 
 def tick(store: Store, tenant: Tenant, *, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
          factory: Factory = publisher_for, client: httpx.Client | None = None,
-         emit: Callable[[str], None] = lambda text: None) -> TickReport:
+         emit: Callable[[str], None] = lambda text: None,
+         decision_clock: Callable[[], datetime] = guard_journal.decision_clock) -> TickReport:
+    """`clock` drives the tick's own gates (due slots, lateness, blackout). `decision_clock` is the clock the policy
+    app wrote the guard attempt journal with (leases): the tick reads that journal by it, never by `clock`. Both
+    default to the real clock; a stand that moves the policy app's decision clock passes the same callable here."""
     with store.lock():
         store.register(tenant)
         # The heartbeat is a diagnostic: failing to write it must not stop a publish tick. The watchdog treats a
         # missing or old beat as "the factory is silent" and says so.
         _beat(lambda: store.beat_start(tenant.slug, BEAT_SERVICE, clock()))
         error: str | None = None
+        wire = lambda adapter: _wire_guard_journal(adapter, store, tenant, decision_clock)  # noqa: E731
         try:
             if client is None:
                 with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as session:
-                    return _tick(store, tenant, clock, factory, session, emit)
-            return _tick(store, tenant, clock, factory, client, emit)
+                    return _tick(store, tenant, clock, factory, session, emit, wire)
+            return _tick(store, tenant, clock, factory, client, emit, wire)
         except BaseException as exc:
             error = type(exc).__name__
             raise
         finally:
             _beat(lambda: store.beat_end(tenant.slug, BEAT_SERVICE, clock(), error))
+
+
+def _wire_guard_journal(adapter: Publisher, store: Store, tenant: Tenant,
+                        decision_clock: Callable[[], datetime]) -> None:
+    """The delivery journal reads the guard's attempt journal (docs/guard-contract.md "Feeding the delivery
+    journal"): a Postiz ERROR is `failed` only when the guard journal proves no effect, and a post still live in Postiz
+    is `unknown` while an attempt of it is in doubt. A late effect keeps the post uncertain even with a release.
+    Leases are read on the decision clock, the one that wrote them."""
+    if isinstance(adapter, PostizPublisher):
+        adapter.guard_denied = lambda post_id: guard_journal.no_effect_proven(store, tenant.slug, post_id,
+                                                                             decision_clock())
+        adapter.guard_doubt = lambda post_id: guard_journal.doubt(store, tenant.slug, post_id, decision_clock())
+        adapter.guard_late_effect = lambda post_id: guard_journal.late_effect(store, tenant.slug, post_id)
 
 
 def _beat(write: Callable[[], None]) -> None:
@@ -84,7 +103,7 @@ def _beat(write: Callable[[], None]) -> None:
 
 
 def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: Factory,
-          client: httpx.Client, emit: Callable[[str], None]) -> TickReport:
+          client: httpx.Client, emit: Callable[[str], None], wire: Callable[[Publisher], None]) -> TickReport:
     report = TickReport()
     # A process may have died at any point after its committed submitting fence.
     for delivery in store.deliveries(tenant.slug):
@@ -102,6 +121,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
         try:
             adapter = factory(tenant.channel(delivery.channel_id), client, read_gate,
                               lambda result, d=delivery: store.checkpoint(d, result))
+            wire(adapter)
             read_gate()
             result = adapter.reconcile(delivery)
             store.checkpoint(delivery, result)
@@ -159,6 +179,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 send_gate()
                 fingerprint = store.content_hash(slot)
                 adapter = factory(channel, client, send_gate, checkpoint)
+                wire(adapter)
                 if isinstance(adapter, PostizPublisher):
                     def reserve_post() -> None:
                         send_gate()

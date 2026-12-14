@@ -44,6 +44,13 @@ def clock():
 
 
 @pytest.fixture
+def org_keys(monkeypatch):
+    """The Postiz organisation API keys the real policy app needs at start (each >= 16 bytes, invented)."""
+    monkeypatch.setenv("POSTIZ_KEY_A", "a" * 40)
+    monkeypatch.setenv("POSTIZ_KEY_B", "b" * 40)
+
+
+@pytest.fixture
 def settings():
     return AuthSettings(jwt_secret=SECRET.encode(), cookie_secure=False, platform_admins=frozenset({"u-root"}))
 
@@ -636,7 +643,7 @@ def test_policy_api_is_mounted_beside_the_admin_pages_and_has_its_own_auth(db_pa
         assert http.post("/policy/admit").status_code == 404  # no app, no answer: the guard reads that as deny
 
 
-def test_the_real_policy_app_mounts_beside_the_admin_pages(db_path, settings, clock, tenant):
+def test_the_real_policy_app_mounts_beside_the_admin_pages(db_path, settings, clock, tenant, org_keys):
     """Runs once T1.5 is in the tree. Its app is whole (own signature check), so the admin side adds nothing to it."""
     policy = pytest.importorskip("content_factory.api.policy")
     app = policy.create_app(db_path=db_path, tenants=[tenant], secret="k" * 40)
@@ -662,7 +669,7 @@ def test_entrypoint_mounts_what_the_policy_module_builds(db_path, monkeypatch):
         assert http.get("/cf/plan").status_code == 401
 
 
-def test_entrypoint_builds_the_app_from_the_environment(db_path, tmp_path, monkeypatch):
+def test_entrypoint_builds_the_app_from_the_environment(db_path, tmp_path, monkeypatch, org_keys):
     # T1.5 is in the tree, so the entrypoint also builds the real policy app from its own environment.
     root = tmp_path / "tenants"
     shutil.copytree(Path(__file__).parents[1] / "examples/tenants/demo", root / "demo")

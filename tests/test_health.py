@@ -28,6 +28,8 @@ from content_factory.storage import LockedError, Store
 
 SECRET = "k" * 40
 ORG = "org-1"
+ORG_KEY = "o" * 40                                                 # the organisation's Postiz API key (invented)
+KEYS = {"POSTIZ_KEY": ORG_KEY}
 BOT, CHAT, TOKEN_REF = "7900", 4242, "CF_ALERT_BOT_TOKEN"
 POLICY, POSTIZ = "http://policy.test", "http://postiz.test/"
 WED = datetime(2026, 11, 4, 10, 0, tzinfo=timezone.utc)           # far from every Shabbat window
@@ -81,15 +83,17 @@ class World:
         scheduler.tick(self.store, self.tenant, clock=lambda: when)
 
     def admit(self, post_id: str = "ghost") -> httpx.Response:
-        """A guard call for a post the factory never made: a real signed admit, answered with a journaled deny."""
-        body = json.dumps({"org_id": ORG, "post_id": post_id, "integration_id": "i", "step": "send", "attempt_id": "a",
-                           "op_id": f"op-{len(self.ops)}", "path": "api", "text": "", "media": [], "settings": {},
-                           "publish_date": self.clock.now.isoformat()}).encode()
+        """A reservation for a post the factory never made: a real signed admit under the organisation's key
+        (docs/guard-contract.md), answered with a journaled deny."""
+        body = json.dumps({"phase": "reserve", "org": ORG,
+                           "integration": {"id": "i", "providerIdentifier": "telegram", "internalId": "c"},
+                           "post": {"id": post_id}, "method": "post", "payload": {"internalId": "c", "posts": []},
+                           "temporal": None, "guard_flags": []}).encode()
         self.ops.append(post_id)
         nonce, stamp = secrets.token_hex(12), int(self.clock.now.timestamp())
         return self.policy.post("/policy/admit", content=body, headers={
-            "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": sign_request(
-                SECRET, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=body)})
+            "X-CF-Key-Id": ORG, "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": sign_request(
+                ORG_KEY, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=body)})
 
     # the watchdog -----------------------------------------------------------------------------------------------
     def run(self, cfg: HealthConfig | None = None) -> health.HealthReport:
@@ -119,7 +123,8 @@ def build(tmp_path, tenant, client, respx_mock) -> World:
     store.migrate()
     store.register(tenant)
     clock = Clock()
-    policy = TestClient(create_app(db_path=store.path, tenants=[tenant], secret=SECRET, clock=clock))
+    policy = TestClient(create_app(db_path=store.path, tenants=[tenant], secret=SECRET, clock=clock, transport_clock=clock,
+                                   keys=KEYS))
     cfg = HealthConfig(store.path, tmp_path / "factory.health.sqlite3", (tenant,), BOT, TOKEN_REF, CHAT,
                        policy_url=POLICY, policy_secret=SECRET, postiz_url=POSTIZ)
     world = World(cfg, tenant, store, clock, FakeTelegramIO(), client, policy)
@@ -168,6 +173,7 @@ def test_the_probe_leaves_no_guard_event_and_is_never_an_allow(world):
     assert world.store.db.execute("SELECT count(*) FROM guard_event").fetchone()[0] == 0
     assert world.store.db.execute("SELECT count(*) FROM policy_nonce").fetchone()[0] == 3  # it did write: the DB is exercised
     assert world.store.db.execute("SELECT count(*) FROM attempt").fetchone()[0] == 0
+    assert world.store.db.execute("SELECT count(*) FROM guard_attempt").fetchone()[0] == 0
 
 
 def test_no_tenant_may_own_the_probe_organisation(world):
@@ -672,7 +678,8 @@ def test_cf_health_run_wires_config_token_and_exit_code(tmp_path, respx_mock, mo
         store.beat_end("demo", "tick", WED - 4 * timedelta(seconds=1))
     clock = Clock()
     monkeypatch.setattr(health, "_utcnow", clock)
-    policy = TestClient(create_app(db_path=db, tenants=[demo], secret=SECRET, clock=clock))
+    policy = TestClient(create_app(db_path=db, tenants=[demo], secret=SECRET, clock=clock, transport_clock=clock,
+                                   keys=KEYS))
     state = {"down": False}
 
     def policy_handler(request):
@@ -731,7 +738,8 @@ def test_stopping_a_real_policy_server_gives_an_alert_within_two_minutes(world, 
     import uvicorn
     respx_mock.route(host="127.0.0.1").pass_through()
     server = uvicorn.Server(uvicorn.Config(
-        create_app(db_path=world.store.path, tenants=[world.tenant], secret=SECRET, clock=world.clock),
+        create_app(db_path=world.store.path, tenants=[world.tenant], secret=SECRET, clock=world.clock,
+                   transport_clock=world.clock, keys=KEYS),
         host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

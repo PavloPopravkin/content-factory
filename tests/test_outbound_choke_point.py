@@ -15,6 +15,9 @@ SENDERS = re.compile(r"sendMessage|sendPhoto|sendVideo|sendMediaGroup|sendDocume
 # bot/cards.py (T2.2) only calls the CardBot interface it is handed and owns no transport (see CARD_FORBIDDEN_IMPORTS);
 # the concrete CardBot must be built over the outbox. That adapter is open work (DEBT, wave B integration).
 ALLOWED = {"bot/outbox.py", "bot/telegram_io.py", "publishers/telegram.py", "bot/cards.py"}
+# Named constants that only LIST Bot API paths for a decision and never call anything: the policy judges the guard's
+# `context: connect` steps by path (docs/guard-contract.md section 5). One exact assignment per file, nothing else.
+ALLOWED_CONSTANTS = {"admission.py": "CONNECT_PATHS = "}
 CARD_FORBIDDEN_IMPORTS = re.compile(r"^\s*(?:import|from)\s+(?:httpx|requests|urllib|http\.client|socket|aiohttp|"
                                     r"(?:\.|content_factory\.)(?:bot\.)?telegram_io)\b", re.M)
 
@@ -24,8 +27,9 @@ def offenders(root: Path) -> list[str]:
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root).as_posix()
         if relative not in ALLOWED:
+            constant = ALLOWED_CONSTANTS.get(relative)
             found += [f"{relative}:{n}: {line.strip()}" for n, line in enumerate(path.read_text().splitlines(), 1)
-                      if SENDERS.search(line)]
+                      if SENDERS.search(line) and not (constant and line.lstrip().startswith(constant))]
     return found
 
 

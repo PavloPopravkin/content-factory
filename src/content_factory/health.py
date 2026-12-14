@@ -7,7 +7,8 @@ cron or a systemd timer) and checks four things:
 * `db`        the factory database opens read-only and holds the tables the factory needs;
 * `ticks`     every tenant's publish tick (`scheduler.tick`, table `service_beat`) started or ended in the last
               `max_tick_lag` (2 minutes, the plan's "silent for more than 2 minutes"), is not stuck, did not crash;
-* `guard_api` a fully signed probe of `POST /policy/admit` is answered, signed back with the shared secret, and denied
+* `guard_api` a fully signed probe of `POST /policy/admit` (`{"phase":"probe"}` under the `platform` key) is answered,
+              signed back with the platform secret, and denied
               (an `allow` answer to the probe is a failure too: that would be a fail-open bug);
 * `postiz`    the Postiz instance answers HTTP. Outside the Public API on purpose: `API_LIMIT` there is 30 an hour per
               organisation, one probe a minute would eat it.
@@ -50,7 +51,7 @@ from urllib.parse import quote
 import httpx
 
 from . import shabbat
-from .api.policy import MIN_SECRET_BYTES, PROBE_ORG, SECRET_ENV, sign_request, sign_response
+from .api.policy import MIN_SECRET_BYTES, PLATFORM_KEY_ID, PROBE_ORG, SECRET_ENV, sign_request, sign_response
 from .bot.dbutil import immediate, parse_stamp, stamp
 from .bot.outbox import FlushReport, Outbox
 from .bot.telegram_io import TelegramIO
@@ -64,8 +65,8 @@ TICK_SERVICE = "tick"  # same value as scheduler.BEAT_SERVICE; not imported to k
 # The probe answers before `decide()` runs (no GuardEvent per minute), so the tables `decide()` and the tick need are
 # checked here instead; a half-migrated or damaged database must not look healthy because the probe is cheap.
 REQUIRED_TABLES = ("tenant", "channel", "slot", "slot_channel", "slot_asset", "asset", "delivery", "attempt", "attempt_op",
-                   "postiz_post", "postiz_post_media", "policy_nonce", "guard_event", "approval", "approver",
-                   "publisher_bucket", "service_beat", "schema_migrations")
+                   "postiz_post", "postiz_post_media", "policy_nonce", "guard_event", "guard_attempt", "guard_step",
+                   "part", "approval", "approver", "publisher_bucket", "service_beat", "schema_migrations")
 DIGEST_LIMIT = 500          # denials read per digest; the rest wait for the next one
 DENIAL_WINDOW = timedelta(hours=24)
 FUTURE_SKEW = timedelta(seconds=60)  # the policy API refuses calls that are further off than this, too
@@ -263,14 +264,14 @@ def check_ticks(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
 
 
 def check_guard_api(client: httpx.Client, url: str, secret: str, now: datetime, timeout: float) -> CheckResult:
-    """The probe is a real signed admit call, so it covers what the guard needs: network, the secret in both
-    directions, clock skew under 60 s, a writable migrated database. See `PROBE_ORG` in api/policy.py."""
-    body = json.dumps({"org_id": PROBE_ORG, "post_id": "probe", "integration_id": "probe", "step": "send",
-                       "attempt_id": "probe", "op_id": "probe", "path": "unknown", "text": "", "media": [],
-                       "settings": {}, "publish_date": now.isoformat()}).encode()
+    """The probe is a real signed admit call under the platform key (docs/guard-contract.md "Probe"), so it covers
+    what the guard needs: network, the platform secret in both directions, clock skew under 60 s, a writable migrated
+    database. It is answered 403 `health_probe` before any decision and is never journaled."""
+    body = json.dumps({"phase": "probe"}).encode()
     nonce, stamp_s = secrets.token_hex(12), int(now.timestamp())
-    headers = {"X-CF-Timestamp": str(stamp_s), "X-CF-Nonce": nonce, "X-CF-Signature": sign_request(
-        secret, timestamp=stamp_s, nonce=nonce, method="POST", path="/policy/admit", body=body)}
+    headers = {"X-CF-Key-Id": PLATFORM_KEY_ID, "X-CF-Timestamp": str(stamp_s), "X-CF-Nonce": nonce,
+               "X-CF-Signature": sign_request(secret, timestamp=stamp_s, nonce=nonce, method="POST",
+                                              path="/policy/admit", body=body)}
     try:
         response = client.post(url.rstrip("/") + "/policy/admit", content=body, headers=headers, timeout=timeout)
     except httpx.HTTPError as exc:
@@ -287,7 +288,8 @@ def check_guard_api(client: httpx.Client, url: str, secret: str, now: datetime, 
         answer = response.json()
     except ValueError:
         return CheckResult("guard_api", Status.FAIL, f"policy API answer (HTTP {status}) is not JSON")
-    if status == 200 or not isinstance(answer, dict) or answer.get("allow") is not False:
+    if (status == 200 or not isinstance(answer, dict) or answer.get("allow") is not False
+            or answer.get("verdict") == "allow"):
         return CheckResult("guard_api", Status.FAIL, f"policy API ALLOWED the probe (HTTP {status}): fail-open")
     if status != 403 or answer.get("reasons") != ["health_probe"]:
         return CheckResult("guard_api", Status.FAIL, f"policy API answered HTTP {status} {answer.get('code')}, not the probe deny")

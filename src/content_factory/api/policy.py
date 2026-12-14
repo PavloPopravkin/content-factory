@@ -1,19 +1,24 @@
-"""POST /policy/admit: the endpoint the Postiz guard (fork patch P1) calls before every external mutation.
+"""`POST /policy/admit` and `POST /policy/report`: the endpoints the Postiz guard (fork patch P1) calls.
 
-PLAN-PLATFORM 7.5. Contract in docs/policy-api.md. Three rules shape this file:
+The wire is docs/guard-contract.md, the single source of truth for both sides. Rules that shape this file:
 
-* Fail closed. Allow is exactly "HTTP 200 and allow=true". A policy deny is 403, a bad or replayed signature
-  401, a malformed body 400, an oversized body 413, any error of ours (database included) 503. All of them
-  carry `allow: false`, and none but 200 is "ok" to a client that forgot to read the body.
-* Authenticate first. The HMAC is checked over the raw bytes before the body is parsed or any tenant is
-  looked up; a replayed nonce is refused; responses to authenticated calls are signed back over the request
-  nonce, so an allow cannot be forged or replayed from another call.
-* No lock of ours. The tick holds the database file lock while it talks to Postiz, and Postiz calls this
-  endpoint in the middle of that: admit uses SQLite transactions only (`Store.lock` here would deadlock).
+* Fail closed. Allow is exactly "HTTP 200, verdict=allow, a valid response signature". A policy deny is 403, a bad or
+  replayed signature 401, a malformed body 400, an oversized body 413, any error of ours (database included) 503.
+  None but 200 is "ok" to a client that forgot to read the body.
+* Authenticate first. `X-CF-Key-Id` picks the key: a Postiz organisation id -> that tenant's `Organization.apiKey`
+  (env var named by `postiz_api_key_ref`), or `platform` -> `CF_POLICY_HMAC_SECRET`. The HMAC is checked over the raw
+  bytes before the body is parsed; a replayed nonce is refused; every answer to an authentic call is signed back
+  with the same key over the request nonce, so an allow cannot be forged or replayed from another call. The
+  platform key never gets an allow for a post.
+* Two clocks. The transport clock checks signature freshness and prunes nonces; the decision clock is the one the
+  Shabbat window, deadlines and the lease are read from. A stand that moves the decision clock into the window gets
+  `deny shabbat_window`, not 401.
+* No lock of ours. The tick holds the database file lock while it talks to Postiz, and Postiz calls these endpoints in
+  the middle of that: only SQLite transactions here (`Store.lock` would deadlock).
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -27,26 +32,31 @@ from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from pydantic import ValidationError
 
-from ..admission import AdmitRequest, decide
+from ..admission import (PLATFORM_KEY_ID, AutomationRequest, ContextRequest, ProbeRequest, ReserveRequest, StepRequest,
+                         decide, decide_automation, decide_context, decide_step, is_connect_call,
+                         is_platform_email_call, parse_admit)
 from ..config import Tenant, load_tenant
+from ..guard_journal import LEASE, ReportRequest, decision_clock as real_decision_clock, record_report
 from ..storage import Store, utc_text
 
 log = logging.getLogger("content_factory.policy")
 
 SECRET_ENV = "CF_POLICY_HMAC_SECRET"
 MIN_SECRET_BYTES = 32
+MIN_ORG_KEY_BYTES = 16
 SKEW_SECONDS = 60
 MAX_BODY_BYTES = 256 * 1024
 NONCE = re.compile(r"[A-Za-z0-9_-]{16,64}")
+KEY_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+TIMESTAMP = re.compile(r"[0-9]{1,12}")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 SCHEME = "cf-policy-v1"
-# The watchdog's probe (health.py, PLAN 7.5 item 6): a fully signed admit call for this organisation id is answered
-# 403 `health_probe` after authentication, parsing and the nonce write, and is neither decided nor journaled. It proves
-# the path the guard depends on (network, shared secret both ways, writable migrated database) without a GuardEvent per
-# minute. It can never be an allow, and no tenant may own this id.
+ADMIT_PATH, REPORT_PATH = "/policy/admit", "/policy/report"
+# Reserved organisation id from the one-phase protocol's probe; the watchdog's filters still name it. No tenant may
+# own it, nor `platform`.
 PROBE_ORG = "cf-health-probe"
+RESERVED_KEY_IDS = (PLATFORM_KEY_ID, PROBE_ORG)
 
 
 def sign_request(secret: str, *, timestamp: int, nonce: str, method: str, path: str, body: bytes) -> str:
@@ -65,41 +75,76 @@ class Unauthorized(Exception):
     pass
 
 
+def _real_clock() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
-               clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-               skew_seconds: int = SKEW_SECONDS) -> FastAPI:
+               clock: Callable[[], datetime] | None = None,
+               transport_clock: Callable[[], datetime] | None = None,
+               keys: Mapping[str, str] | None = None,
+               skew_seconds: int = SKEW_SECONDS,
+               lease_seconds: float = LEASE.total_seconds()) -> FastAPI:
+    """`clock` is the decision clock, `transport_clock` the signature clock; both default to the real clock. The
+    decision clock's default is `guard_journal.decision_clock`, the same one the tick reads the attempt journal with
+    (`scheduler.tick(decision_clock=...)`): a stand that moves it passes the same callable to both.
+    `keys` maps a secret NAME (`postiz_api_key_ref`) to its value; default: the process environment.
+    `tenants` is every tenant of the platform: those without a Postiz organisation still contribute their Shabbat
+    places to the platform window for `context: connect` and `automation` email."""
+    decision_clock = clock or real_decision_clock
+    wire_clock = transport_clock or _real_clock
+    lease = timedelta(seconds=lease_seconds)
     if len(secret.encode()) < MIN_SECRET_BYTES:
         raise ValueError(f"{SECRET_ENV} must be at least {MIN_SECRET_BYTES} bytes")
+    source: Mapping[str, str] = os.environ if keys is None else keys
+    everyone = list(tenants)
     by_org: dict[str, Tenant] = {}
-    for tenant in tenants:
-        if tenant.postiz_org_id is None:
-            continue  # not served by Postiz: nothing to admit
-        if tenant.postiz_org_id == PROBE_ORG:
-            raise ValueError(f"postiz_org_id {PROBE_ORG!r} is reserved for the health probe")
-        if tenant.postiz_org_id in by_org:
-            raise ValueError(f"postiz_org_id {tenant.postiz_org_id!r} belongs to two tenants")
-        by_org[tenant.postiz_org_id] = tenant
+    key_of: dict[str, str] = {PLATFORM_KEY_ID: secret}
+    for tenant in everyone:
+        org = tenant.postiz_org_id
+        if org is None:
+            continue  # no organisation key; its places still count for decisions on the platform window
+        if org in RESERVED_KEY_IDS:
+            raise ValueError(f"postiz_org_id {org!r} is reserved (platform key or health probe)")
+        if not KEY_ID.fullmatch(org):
+            raise ValueError(f"postiz_org_id {org!r} cannot travel as X-CF-Key-Id")
+        if org in by_org:
+            raise ValueError(f"postiz_org_id {org!r} belongs to two tenants")
+        value = source.get(tenant.postiz_api_key_ref or "") or ""
+        if len(value.encode()) < MIN_ORG_KEY_BYTES:
+            raise ValueError(f"tenant {tenant.slug}: {tenant.postiz_api_key_ref} (the Postiz organisation API key) is "
+                             f"missing or shorter than {MIN_ORG_KEY_BYTES} bytes")
+        if value in key_of.values():
+            raise ValueError(f"tenant {tenant.slug}: its organisation key equals another key; the platform and every "
+                             "organisation need their own")
+        by_org[org] = tenant
+        key_of[org] = value
     app = FastAPI(title="content-factory policy", docs_url=None, redoc_url=None, openapi_url=None)
 
-    def verify(headers: Any, body: bytes) -> str:
-        """Signature and freshness only; no database. Returns the nonce."""
+    def verify(headers: Any, body: bytes, path: str) -> tuple[str, str, str]:
+        """Signature and freshness only; no database. Returns (key id, key, nonce)."""
         try:
-            timestamp = int(headers["x-cf-timestamp"])
+            key_id = headers["x-cf-key-id"]
+            stamp = headers["x-cf-timestamp"]
             nonce = headers["x-cf-nonce"]
             signature = headers["x-cf-signature"]
-        except (KeyError, ValueError):
-            raise Unauthorized("missing or malformed auth headers") from None
-        if not NONCE.fullmatch(nonce) or not HEX_SHA256.fullmatch(signature):
-            raise Unauthorized("malformed nonce or signature")
-        expected = sign_request(secret, timestamp=timestamp, nonce=nonce, method="POST", path="/policy/admit", body=body)
+        except KeyError:
+            raise Unauthorized("missing auth headers") from None
+        if (not KEY_ID.fullmatch(key_id) or not TIMESTAMP.fullmatch(stamp) or not NONCE.fullmatch(nonce)
+                or not HEX_SHA256.fullmatch(signature)):
+            raise Unauthorized("malformed auth headers")
+        key = key_of.get(key_id)
+        if key is None:
+            raise Unauthorized("unknown key id")
+        expected = sign_request(key, timestamp=int(stamp), nonce=nonce, method="POST", path=path, body=body)
         if not hmac.compare_digest(expected, signature):
             raise Unauthorized("bad signature")
-        if abs(clock().timestamp() - timestamp) > skew_seconds:
+        if abs(wire_clock().timestamp() - int(stamp)) > skew_seconds:
             raise Unauthorized("timestamp outside the freshness window")
-        return nonce
+        return key_id, key, nonce
 
     def consume_nonce(store: Store, nonce: str) -> None:
-        now = clock()
+        now = wire_clock()
         try:
             with store.db:
                 store.db.execute("DELETE FROM policy_nonce WHERE seen_at < ?",
@@ -108,57 +153,125 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
         except sqlite3.IntegrityError:
             raise Unauthorized("nonce already used") from None
 
-    def reply(status: int, payload: dict[str, Any], nonce: str | None = None) -> Response:
-        payload = {"allow": status == 200, **payload}
+    def reply(status: int, payload: dict[str, Any], nonce: str | None = None, key: str | None = None) -> Response:
         body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        headers = {} if nonce is None else {
-            "X-CF-Response-Signature": sign_response(secret, nonce=nonce, status=status, body=body)}
+        headers = {} if nonce is None or key is None else {
+            "X-CF-Response-Signature": sign_response(key, nonce=nonce, status=status, body=body)}
         return Response(body, status_code=status, media_type="application/json", headers=headers)
 
-    def handle(headers: Any, body: bytes) -> Response:
+    def failure(status: int, code: str, reason: str, nonce: str | None = None, key: str | None = None) -> Response:
+        return reply(status, {"verdict": "deny", "allow": False, "code": code, "reasons": [reason]}, nonce, key)
+
+    def handle_admit(headers: Any, body: bytes) -> Response:
         try:
-            nonce = verify(headers, body)
+            key_id, key, nonce = verify(headers, body, ADMIT_PATH)
         except Unauthorized as exc:
             log.warning("policy call refused: %s", exc)
-            return reply(401, {"code": "unauthorized", "reasons": [str(exc)]})
-        # From here the call is authentic: every answer is signed, including the failures.
+            return failure(401, "unauthorized", str(exc))
+        # From here the call is authentic: every answer is signed with the caller's key, failures included.
         try:
             with Store(db_path) as store:
                 consume_nonce(store, nonce)
                 try:
-                    request = AdmitRequest.model_validate_json(body)
-                except ValidationError as exc:
-                    log.warning("policy call malformed: %d errors", exc.error_count())
-                    return reply(400, {"code": "bad_request", "reasons": ["malformed request body"]}, nonce)
-                if request.org_id == PROBE_ORG:
-                    return reply(403, {"code": "denied", "reasons": ["health_probe"]}, nonce)
-                decision = decide(store, by_org, request, clock)
+                    request = parse_admit(body)
+                except ValueError as exc:  # pydantic's ValidationError and json's JSONDecodeError are ValueErrors
+                    log.warning("policy call malformed: %s", type(exc).__name__)
+                    return failure(400, "bad_request", "malformed request body", nonce, key)
+                if isinstance(request, ProbeRequest):
+                    # The watchdog (health.py): authenticated, nonce written, parsed; never decided nor journaled.
+                    return reply(403, {"verdict": "deny", "allow": False, "code": "denied",
+                                       "reasons": ["health_probe"]}, nonce, key)
+                if isinstance(request, ReserveRequest):
+                    decision = decide(store, by_org, request, decision_clock, key_id=key_id, lease=lease)
+                elif isinstance(request, StepRequest):
+                    decision = decide_step(store, by_org, request, decision_clock, key_id=key_id, lease=lease)
+                elif isinstance(request, AutomationRequest):
+                    decision = decide_automation(store, by_org, everyone, request, decision_clock, key_id=key_id)
+                else:
+                    decision = decide_context(store, everyone, request, decision_clock, key_id=key_id)
         except Unauthorized as exc:
             log.warning("policy call refused: %s", exc)
-            return reply(401, {"code": "unauthorized", "reasons": [str(exc)]}, nonce)
+            return failure(401, "unauthorized", str(exc), nonce, key)
         except Exception:
             # Database down, schema missing, a bug: the guard must read this as "no", never as "maybe".
             log.exception("policy admit failed; answering deny")
-            return reply(503, {"code": "unavailable", "reasons": ["internal_error"]}, nonce)
+            return failure(503, "unavailable", "internal_error", nonce, key)
+        # Only the Telegram connect calls and the org-less, nonpublishing email send may allow under this key.
+        if decision.allow and key_id == PLATFORM_KEY_ID and not (
+                (isinstance(request, ContextRequest) and is_connect_call(request))
+                or (isinstance(request, AutomationRequest) and is_platform_email_call(request))):
+            log.error("an unexpected allow under the platform key was about to leave; answering deny")
+            return failure(503, "unavailable", "internal_error", nonce, key)
+        extra: dict[str, Any] = {}
+        if decision.attempt_id:
+            extra["attempt_id"] = decision.attempt_id
+        if isinstance(request, StepRequest):
+            extra["seq"] = request.seq
         if decision.allow:
-            return reply(200, {"code": "ok", "reasons": [], "tenant": decision.tenant_slug, "slot_id": decision.slot_id,
-                               "attempt_id": request.attempt_id, "content_hash": decision.content_hash}, nonce)
-        log.info("policy deny post=%s step=%s reasons=%s", request.post_id, request.step, list(decision.reasons))
-        return reply(403, {"code": "denied", "reasons": list(decision.reasons)}, nonce)
+            if isinstance(request, ReserveRequest):
+                extra.update(step=decision.step, lease_expires_at=utc_text(decision.lease_until),
+                             tenant=decision.tenant_slug, slot_id=decision.slot_id, content_hash=decision.content_hash)
+            return reply(200, {"verdict": "allow", "allow": True, "code": "ok", "reasons": [], **extra}, nonce, key)
+        log.info("policy deny key=%s phase=%s reasons=%s", key_id, request.phase, list(decision.reasons))
+        return reply(403, {"verdict": "deny", "allow": False, "code": "denied", "reasons": list(decision.reasons),
+                           **extra}, nonce, key)
 
-    @app.post("/policy/admit")
-    async def admit(request: Request) -> Response:
+    def handle_report(headers: Any, body: bytes) -> Response:
+        try:
+            key_id, key, nonce = verify(headers, body, REPORT_PATH)
+        except Unauthorized as exc:
+            log.warning("policy report refused: %s", exc)
+            return failure(401, "unauthorized", str(exc))
+        try:
+            with Store(db_path) as store:
+                consume_nonce(store, nonce)
+                try:
+                    report = ReportRequest.model_validate_json(body)
+                except ValueError as exc:
+                    log.warning("policy report malformed: %s", type(exc).__name__)
+                    return failure(400, "bad_request", "malformed report body", nonce, key)
+                tenant = by_org.get(key_id)
+                if tenant is None:
+                    return reply(403, {"ok": False, "code": "denied", "reasons": ["platform_key"]}, nonce, key)
+                with store.db:
+                    store.db.execute("BEGIN IMMEDIATE")
+                    status, payload = record_report(store, tenant.slug, report, decision_clock())
+        except Unauthorized as exc:
+            log.warning("policy report refused: %s", exc)
+            return failure(401, "unauthorized", str(exc), nonce, key)
+        except Exception:
+            log.exception("policy report failed; not confirmed")
+            return failure(503, "unavailable", "internal_error", nonce, key)
+        if status != 200:
+            log.warning("policy report key=%s attempt=%s refused: %s", key_id, report.attempt_id, payload["code"])
+        return reply(status, {"ok": status == 200, **payload}, nonce, key)
+
+    async def capped(request: Request) -> bytes | None:
         declared = request.headers.get("content-length", "0")
         if not (declared.isascii() and declared.isdigit()) or int(declared) > MAX_BODY_BYTES:
-            return reply(413, {"code": "too_large", "reasons": ["body too large"]})
+            return None
         # Not request.body(): a chunked request has no Content-Length, and nothing is authenticated yet, so the
         # cap must hold while the bytes arrive, not after they were all buffered.
         body = bytearray()
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_BODY_BYTES:
-                return reply(413, {"code": "too_large", "reasons": ["body too large"]})
-        return await run_in_threadpool(handle, request.headers, bytes(body))
+                return None
+        return bytes(body)
+
+    @app.post(ADMIT_PATH)
+    async def admit(request: Request) -> Response:
+        body = await capped(request)
+        if body is None:
+            return failure(413, "too_large", "body too large")
+        return await run_in_threadpool(handle_admit, request.headers, body)
+
+    @app.post(REPORT_PATH)
+    async def report(request: Request) -> Response:
+        body = await capped(request)
+        if body is None:
+            return failure(413, "too_large", "body too large")
+        return await run_in_threadpool(handle_report, request.headers, body)
 
     return app
 
@@ -176,6 +289,8 @@ def app_from_env() -> FastAPI:
         tenants.append(tenant)
     if not any(t.postiz_org_id for t in tenants):
         raise ValueError(f"no tenant under {root} has postiz_org_id: nothing to admit")
+    if len(secret.encode()) < MIN_SECRET_BYTES:
+        raise ValueError(f"{SECRET_ENV} must be at least {MIN_SECRET_BYTES} bytes")
     with Store(db) as store:
         store.migrate()
     return create_app(db_path=db, tenants=tenants, secret=secret)

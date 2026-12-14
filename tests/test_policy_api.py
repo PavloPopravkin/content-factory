@@ -1,126 +1,29 @@
-"""POST /policy/admit (PLAN-PLATFORM 7.5, T1.5): signed, fail-closed, one-shot, recomputes the approved hash."""
-from dataclasses import dataclass, field
+"""POST /policy/admit, phase `reserve` (PLAN-PLATFORM 7.5, docs/guard-contract.md): signed with the organisation's
+key, fail-closed, recomputes the approved hash from what Postiz will send, one reservation per (post, step).
+
+Rewritten on 2026-12-14 from the one-phase protocol (flat AdmitRequest, `op_id`, shared secret) to the guard
+contract: every rule of the old file is kept where it still has a meaning (transport, content, approval, limits,
+delivery fence, Shabbat, races, the real adapter), the one-shot rules moved to tests/test_guard_contract.py.
+"""
 from datetime import datetime, timedelta, timezone
-from functools import cached_property
-import hashlib
-from itertools import count
 import json
 from pathlib import Path
 import secrets
 import shutil
 import sqlite3
-import threading
 
 from fastapi.testclient import TestClient
-import httpx
 import pytest
 
-from content_factory.admission import AdmitRequest, decide, link_post, postiz_wire_settings
+from content_factory.admission import link_post, postiz_wire_settings
 from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.models import ActivePublisher, Asset, Result, Slot, State
 from content_factory.publishers.postiz import PROVIDERS, PostizPublisher
 from content_factory.shabbat import check as shabbat_check
 from content_factory.storage import Store, Via
+from guardkit import (KEYS, ORG, ORG_KEY, OTHER_KEY, OTHER_ORG, PHOTO_SHA, POST, SECRET, WED, build_world, rows,
+                      second_tenant)
 from postiz_fake import FakePostiz
-
-SECRET = "k" * 40
-ORG = "org-1"
-POST = "post-1"
-PHOTO = b"approved-photo-bytes"
-PHOTO_SHA = hashlib.sha256(PHOTO).hexdigest()
-WED = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)  # Wednesday noon UTC: far from any Shabbat window
-BASE = "https://postiz.test/api/public/v1"
-
-
-class Clock:
-    def __init__(self, at: datetime):
-        self.at = at
-
-    def __call__(self) -> datetime:
-        return self.at
-
-
-def rows(store, sql, *params):
-    return [dict(r) for r in store.db.execute(sql, params)]
-
-
-@dataclass
-class World:
-    store: Store
-    tenant: object
-    slot: Slot
-    asset: Asset
-    clock: Clock
-    tmp_path: Path
-    ops: object = field(default_factory=lambda: count(1), init=False, repr=False)
-
-    @cached_property
-    def client(self) -> TestClient:
-        return TestClient(create_app(db_path=self.store.path, tenants=[self.tenant], secret=SECRET, clock=self.clock))
-
-    def body(self, **changes) -> dict:
-        # Every call is a new mutation unless a test pins op_id: repeating an op_id is what a blind retry looks like.
-        body = {"org_id": ORG, "post_id": POST, "integration_id": "integ-1", "step": "send", "attempt_id": "att-1",
-                "op_id": f"op-{next(self.ops)}", "path": "api", "text": "Hello",
-                "media": [{"path": "/uploads/p.jpg", "sha256": PHOTO_SHA}],
-                "settings": {"__type": "instagram", "post_type": "post"}, "publish_date": self.slot.at.isoformat()}
-        return {**body, **changes}
-
-    def post(self, body=None, *, raw: bytes | None = None, nonce: str | None = None, timestamp: int | None = None,
-             secret: str = SECRET, drop: tuple[str, ...] = (), client: TestClient | None = None) -> httpx.Response:
-        content = raw if raw is not None else json.dumps(self.body() if body is None else body).encode()
-        nonce = nonce or secrets.token_hex(12)
-        stamp = int(self.clock().timestamp()) if timestamp is None else timestamp
-        headers = {"X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce,
-                   "X-CF-Signature": sign_request(secret, timestamp=stamp, nonce=nonce, method="POST",
-                                                  path="/policy/admit", body=content)}
-        for name in drop:
-            del headers[name]
-        response = (client or self.client).post("/policy/admit", content=content, headers=headers)
-        response.nonce = nonce
-        return response
-
-    def admit(self, **changes) -> httpx.Response:
-        """A correctly signed call. Every answer to an authentic call must carry a valid, nonce-bound signature."""
-        response = self.post(self.body(**changes))
-        assert response.json()["allow"] is (response.status_code == 200)
-        if response.status_code != 413:
-            expected = sign_response(SECRET, nonce=response.nonce, status=response.status_code, body=response.content)
-            assert response.headers["X-CF-Response-Signature"] == expected
-        return response
-
-    def reasons(self, **changes) -> list[str]:
-        response = self.admit(**changes)
-        assert response.status_code == 403, response.text
-        return response.json()["reasons"]
-
-    def attempts(self) -> list[tuple[str, str, str]]:
-        return [(r["attempt_id"], r["step"], r["state"]) for r in rows(
-            self.store, "SELECT attempt_id,step,state FROM attempt ORDER BY created_at,attempt_id")]
-
-    def events(self) -> list[dict]:
-        return [{**r, "reasons": json.loads(r["reasons"])} for r in rows(self.store, "SELECT * FROM guard_event ORDER BY ts,rowid")]
-
-
-def build_world(store, tenant, tmp_path, *, now=WED, channel_type="ig", kind="post", settings=None, delivery=True,
-                media=True, media_kind="photo") -> World:
-    tenant.postiz_org_id, tenant.postiz_api_key_ref = ORG, "POSTIZ_KEY"
-    channel = tenant.channels[0]
-    channel.type, channel.publisher, channel.external_id = channel_type, "postiz", "integ-1"
-    channel.secret_ref, channel.settings = "POSTIZ_KEY", settings or {}
-    store.register(tenant)
-    photo = tmp_path / "p.jpg"
-    photo.write_bytes(PHOTO)
-    asset = Asset(tenant_slug=tenant.slug, source=str(photo), kind=media_kind)
-    if media:
-        store.add_asset(asset)
-    slot = Slot(tenant_slug=tenant.slug, at=now - timedelta(minutes=5), kind=kind, channel_ids=[channel.id],
-                caption="Hello", media_ids=[asset.id] if media else [])
-    store.add_slot(slot)
-    link_post(store, tenant.slug, slot.id, channel.id, POST, ["/uploads/p.jpg"] if media else [])
-    if delivery:
-        store.begin_delivery(slot, channel.id, at=now)
-    return World(store, tenant, slot, asset, Clock(now), tmp_path)
 
 
 @pytest.fixture
@@ -128,46 +31,44 @@ def world(store, tenant, tmp_path):
     return build_world(store, tenant, tmp_path)
 
 
-def second_tenant(store, tenant, slug="other", org="org-2"):
-    other = tenant.model_copy(deep=True)
-    other.slug, other.postiz_org_id, other.postiz_api_key_ref = slug, org, "OTHER_POSTIZ_KEY"
-    other.channels[0].id, other.channels[0].external_id, other.channels[0].secret_ref = (
-        f"{slug}-feed", "integ-2", "OTHER_POSTIZ_KEY")
-    store.register(other)
-    return other
-
-
 # --- the happy path and what it leaves behind -------------------------------------------------------------------
 
-def test_allow_is_journaled_before_the_guard_can_act(world):
-    response = world.admit()
+def test_a_reservation_is_journaled_before_the_guard_can_act(world):
+    response = world.reserve()
     assert response.status_code == 200
     body = response.json()
-    assert (body["code"], body["reasons"], body["tenant"], body["slot_id"], body["attempt_id"]) == (
-        "ok", [], world.tenant.slug, world.slot.id, "att-1")
+    assert (body["verdict"], body["code"], body["reasons"], body["step"], body["tenant"], body["slot_id"]) == (
+        "allow", "ok", [], "send", world.tenant.slug, world.slot.id)
     assert body["content_hash"] == world.store.content_hash(world.slot)
-    assert world.attempts() == [("att-1", "send", "sent")]
+    assert datetime.fromisoformat(body["lease_expires_at"]) == WED + timedelta(seconds=60)
+    [attempt] = rows(world.store, "SELECT * FROM guard_attempt")
+    assert (attempt["attempt_id"], attempt["state"], attempt["step"], attempt["method"], attempt["path"]) == (
+        body["attempt_id"], "in_flight", "send", "post", "api")
     [event] = world.events()
-    assert (event["verdict"], event["reasons"], event["path"], event["postiz_org_id"], event["slot_id"]) == (
-        "allow", [], "api", ORG, world.slot.id)
+    assert (event["verdict"], event["reasons"], event["path"], event["postiz_org_id"], event["slot_id"],
+            event["attempt_id"]) == ("allow", [], "api", ORG, world.slot.id, body["attempt_id"])
 
 
 def test_recomputed_hash_equals_the_approved_hash(world):
     world.tenant.approval.mode = "manual"
     record = world.store.approve(world.tenant.slug, world.slot.id, actor="tg:1001", via=Via.CLI)
-    response = world.admit()
+    response = world.reserve()
     assert response.status_code == 200
     assert response.json()["content_hash"] == record.content_hash
 
 
 def test_a_fresh_second_of_the_same_minute_is_the_same_date(world):
-    assert world.admit(publish_date=(world.slot.at + timedelta(seconds=41, milliseconds=7)).isoformat()).status_code == 200
+    assert world.reserve(publish_date=world.slot.at + timedelta(seconds=41, milliseconds=7)).status_code == 200
+
+
+def test_post_pending_is_a_send_too(world):
+    assert world.reserve(method="postPending").json()["step"] == "send"
 
 
 def test_admit_does_not_take_the_tick_lock(world):
     # The tick holds this lock while it publishes, and Postiz calls admit in the middle of that publish.
     with world.store.lock():
-        assert world.admit().status_code == 200
+        assert world.reserve().status_code == 200
 
 
 # --- authentication ---------------------------------------------------------------------------------------------
@@ -175,100 +76,114 @@ def test_admit_does_not_take_the_tick_lock(world):
 def refused(world, response):
     assert response.status_code == 401
     assert response.json()["allow"] is False and response.json()["code"] == "unauthorized"
+    assert response.json()["verdict"] == "deny"
     assert "X-CF-Response-Signature" not in response.headers
     assert world.attempts() == [] and world.events() == []
     assert rows(world.store, "SELECT * FROM policy_nonce") == []
 
 
-def test_wrong_secret_is_refused(world):
-    refused(world, world.post(secret="x" * 40))
+def test_a_wrong_key_is_refused(world):
+    refused(world, world.call("/policy/admit", world.reserve_body(), key="x" * 40))
+
+
+def test_another_organisations_key_under_this_key_id_is_refused(world):
+    refused(world, world.call("/policy/admit", world.reserve_body(), key=OTHER_KEY))
+
+
+def test_the_platform_secret_under_an_organisation_key_id_is_refused(world):
+    refused(world, world.call("/policy/admit", world.reserve_body(), key=SECRET))
+
+
+def test_an_unknown_key_id_is_refused_and_not_journaled(world):
+    refused(world, world.call("/policy/admit", world.reserve_body(), key_id="org-stranger"))
 
 
 def test_tampered_body_is_refused(world):
-    body = json.dumps(world.body()).encode()
-    nonce = secrets.token_hex(12)
-    stamp = int(world.clock().timestamp())
-    signature = sign_request(SECRET, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=body)
-    response = world.client.post("/policy/admit", content=body.replace(b"Hello", b"Hullo"), headers={
-        "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": signature})
-    refused(world, response)
+    body = json.dumps(world.reserve_body()).encode()
+    nonce, stamp = secrets.token_hex(16), int(world.wire().timestamp())
+    signature = sign_request(ORG_KEY, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=body)
+    refused(world, world.client.post("/policy/admit", content=body.replace(b"Hello", b"Hullo"), headers={
+        "X-CF-Key-Id": ORG, "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": signature}))
 
 
-def test_signature_for_another_endpoint_is_refused(world):
-    content = json.dumps(world.body()).encode()
-    nonce, stamp = secrets.token_hex(12), int(world.clock().timestamp())
-    signature = sign_request(SECRET, timestamp=stamp, nonce=nonce, method="POST", path="/policy/other", body=content)
-    refused(world, world.client.post("/policy/admit", content=content, headers={
-        "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": signature}))
+@pytest.mark.parametrize("sign_path", ["/policy/report", "/policy/other"])
+def test_a_signature_for_another_endpoint_is_refused(world, sign_path):
+    refused(world, world.call("/policy/admit", world.reserve_body(), sign_path=sign_path))
 
 
-@pytest.mark.parametrize("header", ["X-CF-Timestamp", "X-CF-Nonce", "X-CF-Signature"])
+@pytest.mark.parametrize("header", ["X-CF-Key-Id", "X-CF-Timestamp", "X-CF-Nonce", "X-CF-Signature"])
 def test_missing_auth_header_is_refused(world, header):
-    refused(world, world.post(drop=(header,)))
+    refused(world, world.call("/policy/admit", world.reserve_body(), drop=(header,)))
 
 
 @pytest.mark.parametrize("offset", [-61, 61, -3600, 86400])
 def test_stale_or_future_timestamp_is_refused(world, offset):
-    refused(world, world.post(timestamp=int(world.clock().timestamp()) + offset))
+    refused(world, world.call("/policy/admit", world.reserve_body(), timestamp=int(world.wire().timestamp()) + offset))
+
+
+def test_a_timestamp_in_milliseconds_is_refused(world):
+    # The one-phase fork client sent Date.now(): the contract is whole seconds.
+    refused(world, world.call("/policy/admit", world.reserve_body(), timestamp=int(world.wire().timestamp() * 1000)))
 
 
 @pytest.mark.parametrize("nonce", ["short", "x" * 65, "has space in it!!!"])
 def test_malformed_nonce_is_refused(world, nonce):
-    refused(world, world.post(nonce=nonce))
+    refused(world, world.call("/policy/admit", world.reserve_body(), nonce=nonce))
 
 
 def test_a_replayed_request_is_refused(world):
-    nonce = secrets.token_hex(12)
-    first = world.post(nonce=nonce)
-    assert first.status_code == 200
-    second = world.post(nonce=nonce)
+    nonce = secrets.token_hex(16)
+    assert world.call("/policy/admit", world.reserve_body(), nonce=nonce).status_code == 200
+    second = world.call("/policy/admit", world.reserve_body(), nonce=nonce)
     assert second.status_code == 401 and second.json()["allow"] is False
-    assert world.attempts() == [("att-1", "send", "sent")]
+    world.signed(second)                              # the signature was right, so the refusal is signed
+    assert world.attempts() == [("send", "in_flight")]
 
 
-def test_old_nonces_are_pruned(world):
-    nonce = secrets.token_hex(12)
-    assert world.post(nonce=nonce).status_code == 200
-    world.clock.at += timedelta(seconds=300)
-    world.post()  # any later call prunes nonces older than twice the freshness window
+def test_old_nonces_are_pruned_by_the_transport_clock(world):
+    nonce = secrets.token_hex(16)
+    assert world.call("/policy/admit", world.reserve_body(), nonce=nonce).status_code == 200
+    world.wire.at += timedelta(seconds=300)
+    world.call("/policy/admit", {"phase": "probe"}, key_id="platform", key=SECRET)  # any later call prunes
     assert rows(world.store, "SELECT nonce FROM policy_nonce WHERE nonce=?", nonce) == []
 
 
-def test_the_response_signature_is_bound_to_the_request(world):
-    response = world.admit()
-    other = sign_response(SECRET, nonce=secrets.token_hex(12), status=200, body=response.content)
-    assert response.headers["X-CF-Response-Signature"] != other
+def test_the_response_signature_is_bound_to_the_request_and_the_key(world):
+    response = world.reserve()
+    other_nonce = sign_response(ORG_KEY, nonce=secrets.token_hex(16), status=200, body=response.content)
+    other_key = sign_response(SECRET, nonce=response.nonce, status=200, body=response.content)
+    other_status = sign_response(ORG_KEY, nonce=response.nonce, status=403, body=response.content)
+    assert response.headers["X-CF-Response-Signature"] not in (other_nonce, other_key, other_status)
 
 
 # --- malformed requests -----------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("change", [
-    {"extra": 1}, {"step": "publish"}, {"path": "carrier-pigeon"}, {"publish_date": "2026-11-04T11:55:00"},
-    {"media": [{"path": "/x", "sha256": "ABC"}]}, {"org_id": ""}, {"attempt_id": ""}, {"text": None},
-    {"op_id": ""}, {"op_id": "has space"}, {"op_id": "x" * 129}, {"op_id": None},
+    {"extra": 1}, {"phase": "admit"}, {"method": ""}, {"guard_flags": "none"}, {"org": 5},
+    {"post": {"id": ""}}, {"post": {"id": POST, "publishDate": "2026-11-04T11:55:00"}}, {"post": {"id": POST, "x": 1}},
+    {"integration": {"id": "i"}}, {"temporal": {"workflowId": "w"}},
 ])
-def test_malformed_body_is_a_signed_400_and_writes_nothing(world, change):
-    response = world.post({**world.body(), **change})
+def test_a_malformed_reservation_is_a_signed_400_and_writes_nothing(world, change):
+    response = world.signed(world.call("/policy/admit", {**world.reserve_body(), **change}))
     assert response.status_code == 400 and response.json()["allow"] is False
-    assert response.headers["X-CF-Response-Signature"]
     assert world.attempts() == [] and world.events() == []
 
 
-def test_a_request_without_op_id_is_a_400(world):
-    body = world.body()
-    del body["op_id"]                                                    # a client that does not name its mutation
-    response = world.post(body)
-    assert response.status_code == 400 and response.json()["allow"] is False
+@pytest.mark.parametrize("field", ["phase", "org", "integration", "post", "method", "payload", "temporal", "guard_flags"])
+def test_every_reservation_field_is_required(world, field):
+    body = world.reserve_body()
+    del body[field]
+    assert world.call("/policy/admit", body).status_code == 400
     assert world.attempts() == []
 
 
 def test_not_json_is_a_400(world):
-    response = world.post(raw=b"not json")
+    response = world.call("/policy/admit", raw=b"not json")
     assert response.status_code == 400 and response.json()["allow"] is False
 
 
 def test_oversized_body_is_refused(world):
-    response = world.post(raw=b"{" + b" " * (300 * 1024) + b"}")
+    response = world.call("/policy/admit", raw=b"{" + b" " * (300 * 1024) + b"}")
     assert response.status_code == 413 and response.json()["allow"] is False
 
 
@@ -279,18 +194,18 @@ def chunks(payload: bytes, size: int = 4096):
 
 def test_a_chunked_body_is_capped_while_it_arrives(world):
     # No Content-Length, so only the stream can be counted; nothing is authenticated at this point.
-    response = world.client.post("/policy/admit", content=chunks(b"{" + b" " * (300 * 1024) + b"}"),
-                                 headers={"X-CF-Timestamp": "1", "X-CF-Nonce": "n" * 16, "X-CF-Signature": "0" * 64})
+    response = world.client.post("/policy/admit", content=chunks(b"{" + b" " * (300 * 1024) + b"}"), headers={
+        "X-CF-Key-Id": ORG, "X-CF-Timestamp": "1", "X-CF-Nonce": "n" * 16, "X-CF-Signature": "0" * 64})
     assert response.status_code == 413 and response.json()["allow"] is False
     assert world.attempts() == [] and rows(world.store, "SELECT * FROM policy_nonce") == []
 
 
 def test_a_signed_chunked_body_is_admitted(world):
-    content = json.dumps(world.body()).encode()
-    nonce, stamp = secrets.token_hex(12), int(world.clock().timestamp())
-    signature = sign_request(SECRET, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=content)
+    content = json.dumps(world.reserve_body()).encode()
+    nonce, stamp = secrets.token_hex(16), int(world.wire().timestamp())
+    signature = sign_request(ORG_KEY, timestamp=stamp, nonce=nonce, method="POST", path="/policy/admit", body=content)
     response = world.client.post("/policy/admit", content=chunks(content, 50), headers={
-        "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": signature})
+        "X-CF-Key-Id": ORG, "X-CF-Timestamp": str(stamp), "X-CF-Nonce": nonce, "X-CF-Signature": signature})
     assert response.status_code == 200
 
 
@@ -298,76 +213,88 @@ def test_a_signed_chunked_body_is_admitted(world):
 
 def answered_deny_for_an_error(world, response):
     assert response.status_code == 503
-    assert response.json() == {"allow": False, "code": "unavailable", "reasons": ["internal_error"]}
-    assert response.headers["X-CF-Response-Signature"]
+    assert response.json() == {"allow": False, "verdict": "deny", "code": "unavailable", "reasons": ["internal_error"]}
+    world.signed(response)
 
 
 def test_database_error_is_a_deny(world):
     with world.store.db:
-        world.store.db.execute("DROP TABLE attempt")
-    answered_deny_for_an_error(world, world.post())
+        world.store.db.execute("DROP TABLE guard_attempt")
+    answered_deny_for_an_error(world, world.call("/policy/admit", world.reserve_body()))
 
 
 def test_a_journal_that_cannot_be_written_allows_nothing(world):
-    # The allow and its audit row commit together: if the audit cannot be written, no `sent` row survives either.
+    # The reservation and its audit row commit together: without the audit, no reservation survives either.
     with world.store.db:
         world.store.db.execute("DROP TABLE guard_event")
-    answered_deny_for_an_error(world, world.post())
+    answered_deny_for_an_error(world, world.call("/policy/admit", world.reserve_body()))
     assert world.attempts() == []
 
 
 def test_unreadable_database_is_a_deny(world, tmp_path):
     bad = tmp_path / "garbage.sqlite3"
     bad.write_bytes(b"this is not a database" * 200)
-    client = TestClient(create_app(db_path=bad, tenants=[world.tenant], secret=SECRET, clock=world.clock))
-    answered_deny_for_an_error(world, world.post(client=client))
+    client = world.app_client(db_path=bad)
+    answered_deny_for_an_error(world, world.call("/policy/admit", world.reserve_body(), client=client))
 
 
 def test_unmigrated_database_is_a_deny(world, tmp_path):
     with Store(tmp_path / "empty.sqlite3"):
         pass
-    client = TestClient(create_app(db_path=tmp_path / "empty.sqlite3", tenants=[world.tenant], secret=SECRET,
-                                   clock=world.clock))
-    answered_deny_for_an_error(world, world.post(client=client))
+    client = world.app_client(db_path=tmp_path / "empty.sqlite3")
+    answered_deny_for_an_error(world, world.call("/policy/admit", world.reserve_body(), client=client))
 
 
 def test_a_bug_in_the_decision_is_a_deny(world, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("bug")
     monkeypatch.setattr("content_factory.api.policy.decide", boom)
-    answered_deny_for_an_error(world, world.post())
+    answered_deny_for_an_error(world, world.call("/policy/admit", world.reserve_body()))
 
 
-def test_a_broken_clock_is_a_deny_not_an_allow(world):
+def test_a_broken_decision_clock_is_a_deny_not_an_allow(world):
     # decide() compares the clock with aware datetimes; a naive clock must never end in an allow.
     world.clock.at = world.clock.at.replace(tzinfo=None)
-    response = world.post(timestamp=int(world.clock.at.timestamp()))
+    response = world.call("/policy/admit", world.reserve_body())
     assert response.status_code != 200 and response.json()["allow"] is False
 
 
 # --- who the post belongs to ------------------------------------------------------------------------------------
 
-def test_unknown_post_is_denied_and_creates_no_attempt(world):
-    assert world.reasons(post_id="native-ui-post") == ["unknown_post"]
+def test_unknown_post_is_denied_and_reserves_nothing(world):
+    assert world.reasons(facts={"id": "native-ui-post"}) == ["unknown_post"]
     assert world.attempts() == []
     [event] = world.events()
     assert (event["verdict"], event["tenant_slug"], event["slot_id"], event["postiz_post_id"]) == (
         "deny", world.tenant.slug, None, "native-ui-post")
 
 
-def test_unknown_organisation_is_denied(world):
-    assert world.reasons(org_id="org-stranger") == ["unknown_org"]
-    [event] = world.events()
-    assert (event["tenant_slug"], event["postiz_org_id"]) == (None, "org-stranger")
+def test_a_reservation_without_a_post_is_denied(world):
+    assert world.reasons(no_post=True) == ["unknown_post"]
 
 
 def test_a_post_of_another_tenant_is_denied(world, store, tenant):
     other = second_tenant(store, tenant)
-    client = TestClient(create_app(db_path=store.path, tenants=[tenant, other], secret=SECRET, clock=world.clock))
-    response = world.post(world.body(org_id="org-2"), client=client)   # org-2's key, org-1's post
+    world.tenants = [tenant, other]
+    response = world.reserve(key_id=OTHER_ORG, key=OTHER_KEY, org=OTHER_ORG)   # org-2's key, org-1's post
     assert response.status_code == 403 and response.json()["reasons"] == ["post_tenant_mismatch"]
     assert world.attempts() == []
     assert rows(store, "SELECT tenant_slug,slot_id FROM guard_event")[0] == {"tenant_slug": "other", "slot_id": None}
+
+
+def test_a_body_naming_another_organisation_than_its_key_is_denied(world, store, tenant):
+    world.tenants = [tenant, second_tenant(store, tenant)]
+    assert world.reasons(org=OTHER_ORG) == ["org_key_mismatch"]
+    assert world.attempts() == []
+
+
+@pytest.mark.parametrize("facts,reason", [
+    ({"organizationId": OTHER_ORG}, "post_org_mismatch"),
+    ({"deletedAt": "2026-11-04T11:00:00.000Z"}, "post_deleted"),
+    ({"intervalInDays": 7}, "post_repeat"),
+])
+def test_the_post_row_of_postiz_is_checked(world, facts, reason):
+    assert reason in world.reasons(facts=facts)
 
 
 def test_a_media_link_that_no_longer_matches_the_slot_is_denied(world):
@@ -379,25 +306,44 @@ def test_a_media_link_that_no_longer_matches_the_slot_is_denied(world):
 
 # --- the guard's view against the approved payload --------------------------------------------------------------
 
+IMG = {"type": "image", "path": "/uploads/p.jpg"}
+
+
 @pytest.mark.parametrize("change,reason", [
     ({"text": "Hello!"}, "content_mismatch:channels.demo-feed.text"),
-    ({"publish_date": "2026-11-04T11:56:00+00:00"}, "content_mismatch:when_utc"),
+    ({"text": None}, "content_mismatch:channels.demo-feed.text"),
+    ({"publish_date": WED - timedelta(minutes=4)}, "content_mismatch:when_utc"),
     ({"integration_id": "integ-other"}, "content_mismatch:channels.demo-feed.config.external_id"),
+    ({"integration_id": None}, "content_mismatch:channels.demo-feed.config.external_id"),
     ({"settings": {"__type": "instagram", "post_type": "story"}}, "content_mismatch:channels.demo-feed.config.settings.unverified_wire_settings"),
     ({"settings": {"__type": "instagram"}}, "content_mismatch:channels.demo-feed.config.settings.unverified_wire_settings"),
     ({"settings": {"__type": "instagram", "post_type": "post", "collaborators": ["x"]}},
      "content_mismatch:channels.demo-feed.config.settings.unverified_wire_settings"),
     ({"settings": {"__type": "facebook", "post_type": "post"}}, "content_mismatch:channels.demo-feed.config.settings.unverified_wire_settings"),
-    ({"media": [{"path": "/uploads/other.jpg", "sha256": PHOTO_SHA}]}, "content_mismatch:channels.demo-feed.media[0].postiz_path"),
-    ({"media": [{"path": "/uploads/p.jpg", "sha256": "0" * 64}]}, "content_mismatch:channels.demo-feed.media[0].sha256"),
-    ({"media": [{"path": "/uploads/p.jpg"}]}, "content_mismatch:channels.demo-feed.media[0].sha256"),
+    ({"media": [{"type": "image", "path": "/uploads/other.jpg"}]}, "content_mismatch:channels.demo-feed.media[0].postiz_path"),
+    ({"media": [{"type": "image", "path": "https://evil.test/p.jpg"}]}, "content_mismatch:channels.demo-feed.media[0].postiz_path"),
+    ({"media": [{**IMG, "sha256": "0" * 64}]}, "content_mismatch:channels.demo-feed.media[0].sha256"),
+    ({"media": [{**IMG, "type": "video"}]}, "content_mismatch:channels.demo-feed.media[0].kind"),
+    ({"media": [{**IMG, "alt": "words nobody approved"}]}, "content_mismatch:channels.demo-feed.media[0].alt"),
+    ({"media": [{**IMG, "thumbnail": "/uploads/cover.jpg"}]}, "content_mismatch:channels.demo-feed.media[0].thumbnail"),
     ({"media": []}, "content_mismatch:channels.demo-feed.media"),
-    ({"media": [{"path": "/uploads/p.jpg", "sha256": PHOTO_SHA}, {"path": "/uploads/x.jpg", "sha256": PHOTO_SHA}]},
-     "content_mismatch:channels.demo-feed.media"),
+    ({"media": [IMG, {"type": "image", "path": "/uploads/x.jpg"}]}, "content_mismatch:channels.demo-feed.media"),
+    ({"media": [{"type": "image"}]}, "content_mismatch:media"),
+    ({"payload": {"internalId": "c-1", "posts": []}}, "content_mismatch:posts"),
+    ({"payload": {"internalId": "c-1", "posts": [{"message": "Hello"}, {"message": "a thread"}]}}, "content_mismatch:posts"),
+    ({"payload": {"internalId": "c-1", "posts": [{"id": "v", "message": "Hello", "media": [IMG], "poll": {"options": ["a"]},
+                                                  "settings": {"__type": "instagram", "post_type": "post"}}]}},
+     "content_mismatch:channels.demo-feed.poll"),
+    ({"payload": []}, "content_mismatch:posts"),
+    ({"payload": {"pendingDigest": "0" * 64}}, "content_mismatch:posts"),
 ])
-def test_an_edit_made_in_postiz_is_caught(world, change, reason):
+def test_an_edit_made_in_postiz_is_caught_and_reserves_nothing(world, change, reason):
     assert reason in world.reasons(**change)
-    assert world.attempts() == [("att-1", "send", "denied")]
+    assert world.attempts() == []
+
+
+def test_the_bytes_hash_is_optional_but_must_match_when_sent(world):
+    assert world.reserve(media=[{**IMG, "sha256": PHOTO_SHA}]).status_code == 200
 
 
 def test_an_edit_in_postiz_after_approval_breaks_the_approval_hash(world):
@@ -410,6 +356,7 @@ def test_an_edit_in_postiz_after_approval_breaks_the_approval_hash(world):
 def test_the_reasons_never_contain_the_content(world):
     reasons = world.reasons(text="secret launch text")
     assert all("secret launch text" not in r for r in reasons)
+    assert all("secret launch text" not in json.dumps(e) for e in world.events())
 
 
 # --- approval and planner limits --------------------------------------------------------------------------------
@@ -418,7 +365,7 @@ def test_without_approval_is_denied_and_with_approval_is_allowed(world):
     world.tenant.approval.mode = "manual"
     assert "policy:approval required for current version" in world.reasons()
     world.store.approve(world.tenant.slug, world.slot.id, actor="tg:1001", via=Via.CLI)
-    assert world.admit(attempt_id="att-2").status_code == 200
+    assert world.reserve().status_code == 200
 
 
 def test_a_change_in_the_factory_after_approval_withdraws_it(world):
@@ -436,7 +383,7 @@ def test_a_kind_that_requires_approval_is_denied_while_others_pass(world):
     assert "policy:approval required for current version" in world.reasons()
 
 
-def test_a_cancelled_or_missed_slot_is_denied(world):
+def test_a_cancelled_slot_is_denied(world):
     world.store.cancel(world.tenant.slug, world.slot.id)
     assert "policy:slot cancelled" in world.reasons()
 
@@ -479,178 +426,37 @@ def test_a_post_the_factory_never_promoted_is_denied(store, tenant, tmp_path):
     assert world.reasons() == ["delivery_missing"]
 
 
-@pytest.mark.parametrize("make,state", [
-    (lambda s, d: s.checkpoint(d, Result(state=State.PUBLISHED)), "published"),
-    (lambda s, d: s.checkpoint(d, Result(state=State.UNKNOWN, error="lost")), "unknown"),
-    (lambda s, d: s.checkpoint(d, Result(state=State.FAILED, error="rejected")), "failed"),
-])
-def test_a_finished_delivery_is_never_admitted_again(world, make, state):
+@pytest.mark.parametrize("make", [
+    lambda s, d: s.checkpoint(d, Result(state=State.PUBLISHED)),
+    lambda s, d: s.checkpoint(d, Result(state=State.UNKNOWN, error="lost")),
+    lambda s, d: s.checkpoint(d, Result(state=State.FAILED, error="rejected")),
+    lambda s, d: s.defer(d, at=WED + timedelta(minutes=5), error="rate limit"),
+], ids=["published", "unknown", "failed", "deferred"])
+def test_the_delivery_state_the_tick_writes_decides_nothing_the_guard_journal_does(world, make):
+    # Rewritten 14.12 (steward decision, round 3): these tests asserted `delivery_<state>`, the old rule "a delivery the
+    # tick closed is never admitted again". Now the fence of the pair is the guard journal's alone; the delivery state
+    # is the tick's verdict for the operator and health. A pair that went out is shut by its attempt in the journal.
     [delivery] = world.store.deliveries(world.tenant.slug, world.slot.id)
     make(world.store, delivery)
-    assert f"delivery_{state}" in world.reasons()
-
-
-def test_a_deferred_delivery_is_not_admitted(world):
-    [delivery] = world.store.deliveries(world.tenant.slug, world.slot.id)
-    world.store.defer(delivery, at=WED + timedelta(minutes=5), error="rate limit")
-    assert "delivery_deferred" in world.reasons()
+    first = world.reserved()                                              # nothing in the journal: the state is no fence
+    assert world.step(first, 1).status_code == 200
+    world.report(first, [{"seq": 1, "outcome": "ok"}])
+    assert world.reasons() == ["attempt_already_used"]                    # the journal's fence
 
 
 def test_an_accepted_delivery_is_admitted(world):
     [delivery] = world.store.deliveries(world.tenant.slug, world.slot.id)
     world.store.checkpoint(delivery, Result(state=State.ACCEPTED))
-    assert world.admit().status_code == 200
+    assert world.reserve().status_code == 200
 
 
-def test_comments_are_off_for_factory_organisations(world):
-    assert world.reasons(step="comment") == ["step_disabled:comment"]
-
-
-# --- one-shot attempts ------------------------------------------------------------------------------------------
-
-def test_a_second_attempt_is_never_admitted_after_the_first_began(world):
-    assert world.admit(attempt_id="att-1").status_code == 200
-    assert "attempt_in_effect" in world.reasons(attempt_id="att-2")
-    assert world.attempts() == [("att-1", "send", "sent"), ("att-2", "send", "denied")]
-
-
-def test_the_distinct_mutations_of_one_attempt_are_each_admitted(world):
-    for index in range(3):                                               # three album items, one attempt
-        assert world.admit(attempt_id="att-1", op_id=f"item:{index}").status_code == 200
-    assert world.attempts() == [("att-1", "send", "sent")]
-    assert [r["op_id"] for r in rows(world.store, "SELECT op_id FROM attempt_op ORDER BY rowid")] == [
-        "item:0", "item:1", "item:2"]
-
-
-def test_a_repeat_of_an_allowed_mutation_is_refused_and_the_attempt_becomes_unknown(world):
-    # Lost response, provider 500 or a retry loop: the factory cannot know the first try took no effect.
-    assert world.admit(op_id="item:0").status_code == 200
-    assert "op_repeated" in world.reasons(op_id="item:0")
-    assert world.attempts() == [("att-1", "send", "unknown")]
-    assert "attempt_closed" in world.reasons(op_id="item:1")             # and the rest of the attempt stays closed
-    assert "attempt_in_effect" in world.reasons(attempt_id="att-2", op_id="item:0")
-    assert len(rows(world.store, "SELECT * FROM attempt_op")) == 1
-
-
-def test_a_refused_mutation_is_not_recorded_as_allowed(world):
-    assert "content_mismatch:channels.demo-feed.text" in world.reasons(op_id="item:0", text="edited")
-    assert rows(world.store, "SELECT * FROM attempt_op") == []
-    assert world.admit(attempt_id="att-2", op_id="item:0").status_code == 200   # a denial proves no effect
-
-
-def test_the_same_mutation_asked_twice_at_once_is_admitted_once(world):
-    count = 8
-    barrier = threading.Barrier(count)
-    outcomes, failures = [], []
-
-    def worker():
-        request = AdmitRequest.model_validate(world.body(op_id="item:0"))
-        try:
-            with Store(world.store.path) as store:
-                barrier.wait(timeout=30)
-                outcomes.append(decide(store, {ORG: world.tenant}, request, world.clock))
-        except Exception as exc:  # pragma: no cover - the assertion below reports it
-            failures.append(exc)
-
-    threads = [threading.Thread(target=worker) for _ in range(count)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    assert not failures, failures
-    assert [d.allow for d in outcomes].count(True) == 1
-    assert all("op_repeated" in d.reasons for d in outcomes if not d.allow)
-    assert len(rows(world.store, "SELECT * FROM attempt_op")) == 1
-
-
-def test_finalize_needs_the_send_of_the_same_attempt(world):
-    assert "finalize_without_send" in world.reasons(step="finalize", attempt_id="att-0")  # nothing was sent at all
-    assert world.admit(step="send", attempt_id="att-1").status_code == 200
-    assert "finalize_without_send" in world.reasons(step="finalize", attempt_id="att-2")  # another attempt's send
-    assert world.admit(step="finalize", attempt_id="att-1").status_code == 200
-    assert sorted(world.attempts()) == [("att-0", "finalize", "denied"), ("att-1", "finalize", "sent"),
-                                        ("att-1", "send", "sent"), ("att-2", "finalize", "denied")]
-
-
-def test_a_send_in_doubt_stops_every_other_step_of_the_post(world):
-    # The review scenario: send allowed, then refused mid-way (the text was edited in Postiz) -> unknown.
-    assert world.admit(step="send").status_code == 200
-    assert "content_mismatch:channels.demo-feed.text" in world.reasons(step="send", text="edited")
-    assert ("att-1", "send", "unknown") in world.attempts()
-    for attempt_id in ("att-1", "att-2"):                                 # with the old and with a new attempt id
-        reasons = world.reasons(step="finalize", attempt_id=attempt_id)
-        assert "post_unknown" in reasons, reasons
-    assert [state for _, step, state in world.attempts() if step == "finalize"] == ["denied", "denied"]
-
-
-def test_a_refused_finalize_makes_the_sent_step_of_its_attempt_unknown(store, tenant, tmp_path):
-    window = window_of(tenant)
-    world = build_world(store, tenant, tmp_path, now=window.start - timedelta(minutes=40))
-    assert world.admit(step="send").status_code == 200
-    world.clock.at = window.start + timedelta(minutes=1)                  # the window opens between send and finalize
-    assert "shabbat_window" in world.reasons(step="finalize")
-    assert sorted(world.attempts()) == [("att-1", "finalize", "denied"), ("att-1", "send", "unknown")]
-    world.clock.at = window.end + timedelta(minutes=5)
-    assert "post_unknown" in world.reasons(step="finalize", attempt_id="att-2")
-
-
-def test_a_denied_continuation_makes_the_attempt_unknown_and_closes_it(world):
-    assert world.admit().status_code == 200
-    world.tenant.schedule.daily_caps["post"] = 0                        # the world changed between two steps
-    assert "policy:daily cap: post" in world.reasons()
-    assert world.attempts() == [("att-1", "send", "unknown")]
-    world.tenant.schedule.daily_caps["post"] = 10
-    assert "attempt_closed" in world.reasons(attempt_id="att-1")         # no more steps of a partial attempt
-    assert "attempt_in_effect" in world.reasons(attempt_id="att-2")      # and no automatic second attempt
-
-
-def test_a_denied_attempt_id_cannot_be_reused(world):
-    world.tenant.schedule.daily_caps["post"] = 0
-    assert "policy:daily cap: post" in world.reasons()
-    world.tenant.schedule.daily_caps["post"] = 10
-    assert "attempt_denied" in world.reasons()
-    assert world.admit(attempt_id="att-2").status_code == 200           # a denial proves no effect: a new attempt may go
-
-
-def test_only_a_proven_no_effect_frees_the_step(world):
-    assert world.admit(attempt_id="att-1").status_code == 200
-    with world.store.db:
-        world.store.db.execute("UPDATE attempt SET state='denied' WHERE attempt_id='att-1'")  # reconciler proved it
-    assert world.admit(attempt_id="att-2").status_code == 200
-
-
-def test_reserved_attempts_of_another_writer_do_not_block_but_are_settled(world):
-    with world.store.db:
-        world.store.db.execute("""INSERT INTO attempt VALUES(?,?,?,?,?,?,?,?,?)""", (
-            world.tenant.slug, world.slot.id, world.slot.channel_ids[0], "att-0", POST, "send", "reserved",
-            "2026-11-04T11:00:00+00:00", "2026-11-04T11:00:00+00:00"))
-    assert world.admit(attempt_id="att-0").status_code == 200
-    assert world.attempts() == [("att-0", "send", "sent")]
-
-
-def test_concurrent_attempts_admit_exactly_one(world):
-    count = 8
-    barrier = threading.Barrier(count)
-    outcomes, failures = [], []
-
-    def worker(index):
-        request = AdmitRequest.model_validate(world.body(attempt_id=f"race-{index}"))
-        try:
-            with Store(world.store.path) as store:
-                barrier.wait(timeout=30)
-                outcomes.append(decide(store, {ORG: world.tenant}, request, world.clock))
-        except Exception as exc:  # pragma: no cover - the assertion below reports it
-            failures.append(exc)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    assert not failures, failures
-    assert sorted(d.allow for d in outcomes) == [False] * (count - 1) + [True]
-    assert [s for _, _, s in world.attempts()].count("sent") == 1
-    assert all("attempt_in_effect" in d.reasons for d in outcomes if not d.allow)
+@pytest.mark.parametrize("method,reason", [
+    ("comment", "step_disabled:comment"), ("changeNickname", "method_disabled:changeNickname"),
+    ("autoRepostPost", "method_disabled:autoRepostPost"),
+])
+def test_comments_plugs_and_identity_changes_are_off_for_factory_organisations(world, method, reason):
+    assert world.reasons(method=method) == [reason]
+    assert world.attempts() == []
 
 
 # --- Shabbat ----------------------------------------------------------------------------------------------------
@@ -662,10 +468,10 @@ def window_of(tenant):
 
 
 @pytest.mark.parametrize("at", [datetime(2026, 11, 6, 18, tzinfo=timezone.utc), datetime(2026, 11, 7, 12, tzinfo=timezone.utc)])
-def test_admit_denies_inside_window(store, tenant, tmp_path, at):
+def test_a_reservation_inside_the_window_is_denied(store, tenant, tmp_path, at):
     world = build_world(store, tenant, tmp_path, now=at)
     assert "shabbat_window" in world.reasons()
-    assert world.attempts() == [("att-1", "send", "denied")]
+    assert world.attempts() == []
 
 
 @pytest.mark.parametrize("offset,reason", [(-15, "shabbat_deadline"), (-1, "shabbat_deadline"),
@@ -678,50 +484,19 @@ def test_a_photo_is_denied_from_its_send_deadline(store, tenant, tmp_path, offse
 @pytest.mark.parametrize("offset", [-60, -31, -16])
 def test_a_photo_before_its_send_deadline_is_allowed(store, tenant, tmp_path, offset):
     world = build_world(store, tenant, tmp_path, now=window_of(tenant).start + timedelta(minutes=offset))
-    assert world.admit().status_code == 200
+    assert world.reserve().status_code == 200
 
 
 @pytest.mark.parametrize("offset,status", [(-61, 200), (-60, 403), (-16, 403)])
 def test_a_video_has_a_longer_lead(store, tenant, tmp_path, offset, status):
     world = build_world(store, tenant, tmp_path, now=window_of(tenant).start + timedelta(minutes=offset), media_kind="video")
-    assert world.admit().status_code == status
+    assert world.reserve(media=[{"type": "video", "path": "/uploads/p.jpg"}]).status_code == status
 
 
 @pytest.mark.parametrize("offset,status", [(-1, 403), (0, 200), (1, 200)])
 def test_the_window_ends_at_its_end_minute(store, tenant, tmp_path, offset, status):
     world = build_world(store, tenant, tmp_path, now=window_of(tenant).end + timedelta(minutes=offset))
-    assert world.admit().status_code == status
-
-
-def test_the_window_that_starts_between_two_steps_stops_the_next_step(store, tenant, tmp_path):
-    window = window_of(tenant)
-    world = build_world(store, tenant, tmp_path, now=window.start - timedelta(minutes=40))
-    assert world.admit().status_code == 200                              # first HTTP of the step, before the window
-    world.clock.at = window.start + timedelta(minutes=1)                  # the next HTTP of the same activity
-    assert "shabbat_window" in world.reasons()
-    assert world.attempts() == [("att-1", "send", "unknown")]             # partial: never retried automatically
-    world.clock.at = window.end + timedelta(minutes=1)
-    assert "attempt_closed" in world.reasons()
-
-
-@pytest.mark.parametrize("media_kind,lead", [("photo", 15), ("video", 60)])
-def test_a_later_upload_of_the_same_attempt_keeps_the_send_deadline(store, tenant, tmp_path, media_kind, lead):
-    window = window_of(tenant)
-    world = build_world(store, tenant, tmp_path, now=window.start - timedelta(minutes=lead + 1), media_kind=media_kind)
-    assert world.admit(op_id="item:0").status_code == 200                # the first upload starts before the deadline
-    world.clock.at = window.start - timedelta(minutes=lead - 1)           # the next album item would start after it
-    assert "shabbat_deadline" in world.reasons(op_id="item:1")
-    assert world.attempts() == [("att-1", "send", "unknown")]             # partial: stopped, never retried
-
-
-def test_finalize_is_checked_against_the_window_not_the_send_lead(store, tenant, tmp_path):
-    window = window_of(tenant)
-    world = build_world(store, tenant, tmp_path, now=window.start - timedelta(minutes=70), media_kind="video")
-    assert world.admit(step="send").status_code == 200                   # the video upload began before its 60 min lead
-    world.clock.at = window.start - timedelta(minutes=30)                 # processing took long: inside the lead now
-    assert world.admit(step="finalize").status_code == 200                # publishing what was uploaded is not an upload
-    world.clock.at = window.start
-    assert "shabbat_window" in world.reasons(step="finalize", op_id="again")
+    assert world.reserve().status_code == status
 
 
 @pytest.mark.parametrize("break_it,code", [
@@ -729,13 +504,13 @@ def test_finalize_is_checked_against_the_window_not_the_send_lead(store, tenant,
     (lambda t: setattr(t.shabbat_locations[0], "lat", 123.0), "shabbat_error:error_bad_location"),
     (lambda t: setattr(t.shabbat_locations[0], "lat", 89.9), "shabbat_error:error_no_sunset"),
 ])
-def test_admit_denies_when_window_cannot_be_computed(world, break_it, code):
+def test_a_window_that_cannot_be_computed_is_a_deny(world, break_it, code):
     # Kyiv's place is broken after load; the platform baseline alone must not let the call through.
     break_it(world.tenant)
     reasons = world.reasons()
     assert "shabbat_unknown" in reasons and code in reasons
     assert "shabbat_window" not in reasons                    # told apart from a real Shabbat
-    assert world.attempts() == [("att-1", "send", "denied")]
+    assert world.attempts() == []
 
 
 def test_a_channel_owned_by_a_legacy_engine_is_denied(world):
@@ -768,7 +543,7 @@ def test_a_channel_config_changed_between_hash_and_commit_is_not_admitted(world,
             store.register(other)
     race_in_settle(monkeypatch, change_channel)
     assert "slot_changed" in world.reasons()
-    assert world.attempts() == [("att-1", "send", "denied")]              # no `sent` row: nothing may go out
+    assert world.attempts() == []                                         # no reservation: nothing may go out
 
 
 def test_postiz_media_relinked_between_hash_and_commit_is_not_admitted(world, monkeypatch):
@@ -777,7 +552,7 @@ def test_postiz_media_relinked_between_hash_and_commit_is_not_admitted(world, mo
             link_post(store, world.tenant.slug, world.slot.id, world.slot.channel_ids[0], POST, ["/uploads/new.jpg"])
     race_in_settle(monkeypatch, relink)
     assert "slot_changed" in world.reasons()
-    assert world.attempts() == [("att-1", "send", "denied")]
+    assert world.attempts() == []
 
 
 # --- the contract with the real adapter -------------------------------------------------------------------------
@@ -801,8 +576,9 @@ def test_what_the_real_adapter_sends_is_what_admit_expects(store, tenant, tmp_pa
     paths = [i["path"] for i in sent["value"][0]["image"]]
     # Until the adapter links the post itself (DEBT), the test links what the adapter uploaded.
     link_post(store, tenant.slug, world.slot.id, channel.id, POST, paths)
-    response = world.admit(settings=sent["settings"], text=sent["value"][0]["content"], integration_id=sent["integration"]["id"],
-                           media=[{"path": path, "sha256": PHOTO_SHA} for path in paths])
+    response = world.reserve(settings=sent["settings"], text=sent["value"][0]["content"],
+                             integration_id=sent["integration"]["id"], provider=PROVIDERS[channel_type],
+                             media=[{"type": "image", "path": path} for path in paths])
     assert response.status_code == 200, response.text
 
 
@@ -836,7 +612,7 @@ def test_relinking_the_same_post_replaces_its_media_paths(world):
     link_post(world.store, world.tenant.slug, world.slot.id, world.slot.channel_ids[0], POST, ["/uploads/new.jpg"])
     assert [r["media_path"] for r in rows(world.store, "SELECT media_path FROM postiz_post_media")] == ["/uploads/new.jpg"]
     assert "content_mismatch:channels.demo-feed.media[0].postiz_path" in world.reasons()
-    assert world.admit(media=[{"path": "/uploads/new.jpg", "sha256": PHOTO_SHA}], attempt_id="att-2").status_code == 200
+    assert world.reserve(media=[{"type": "image", "path": "/uploads/new.jpg"}]).status_code == 200
     assert [r["event"] for r in rows(world.store, "SELECT event FROM event_log WHERE event='postiz_post_linked'")] == [
         "postiz_post_linked"] * 2
 
@@ -852,26 +628,12 @@ def test_the_schema_keeps_tenants_apart(world, store, tenant):
         ("INSERT INTO postiz_post_media VALUES(?,5,'other',?,'/x')", (POST, foreign.id)),
         ("INSERT INTO guard_event VALUES('e','t','other','o','p',?,'api','send','a','allow','[]')", (world.slot.id,)),
         ("INSERT INTO guard_event VALUES('e','t',NULL,'o','p',NULL,'fax','send','a','allow','[]')", ()),
+        ("INSERT INTO guard_event VALUES('e','t',NULL,'o','p',NULL,'api','publish','a','allow','[]')", ()),
         ("INSERT INTO guard_event VALUES('e','t',NULL,'o','p',NULL,'api','send','a','maybe','[]')", ()),
         ("INSERT INTO guard_event VALUES('e','t',NULL,'o','p',NULL,'api','send','a','allow','not json')", ()),
     ]:
         with pytest.raises(sqlite3.IntegrityError), store.db:
             store.db.execute(sql, params)
-
-
-def test_the_op_journal_is_append_only_and_tied_to_its_tenant(world):
-    world.admit(op_id="item:0")
-    for sql, params in [
-        ("UPDATE attempt_op SET op_id='item:9'", ()),
-        ("DELETE FROM attempt_op", ()),
-        # same attempt, claimed by another tenant
-        ("INSERT INTO attempt_op VALUES('other',?,'send','att-1','item:1','t')", (POST,)),
-        # an op of an attempt that does not exist
-        ("INSERT INTO attempt_op VALUES(?,?,'send','att-ghost','item:1','t')", (world.tenant.slug, POST)),
-    ]:
-        with pytest.raises(sqlite3.IntegrityError), world.store.db:
-            world.store.db.execute(sql, params)
-    assert [r["op_id"] for r in rows(world.store, "SELECT op_id FROM attempt_op")] == ["item:0"]
 
 
 def test_migration_005_upgrades_a_database_in_use(tmp_path):
@@ -885,25 +647,65 @@ def test_migration_005_upgrades_a_database_in_use(tmp_path):
         with db.db:
             db.db.execute("INSERT INTO tenant(tenant_slug,name,config) VALUES('demo','Demo','{}')")
         db.migrate()
-        assert [r[0] for r in db.db.execute("SELECT version FROM schema_migrations ORDER BY version")][-1] >= 5
+        assert [r[0] for r in db.db.execute("SELECT version FROM schema_migrations ORDER BY version")][-1] >= 12
         assert not db.db.execute("PRAGMA foreign_key_check").fetchall()
         assert db.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert db.db.execute("SELECT COUNT(*) FROM tenant").fetchone()[0] == 1
 
 
+def test_migration_012_keeps_every_guard_event(tmp_path):
+    migrations = Path(__file__).parents[1] / "migrations"
+    old = tmp_path / "old"
+    old.mkdir()
+    for path in migrations.glob("0[01][0-9]_*.sql"):
+        if path.name < "012":
+            shutil.copy(path, old / path.name)
+    with Store(tmp_path / "factory.sqlite3") as db:
+        db.migrate(old)
+        with db.db:
+            db.db.execute("INSERT INTO tenant(tenant_slug,name,config) VALUES('demo','Demo','{}')")
+            db.db.execute("INSERT INTO guard_event VALUES('e1','t','demo','org-1','p',NULL,'api','send','a','deny','[\"x\"]')")
+        db.migrate()
+        assert rows(db, "SELECT id,step,reasons FROM guard_event") == [{"id": "e1", "step": "send", "reasons": '["x"]'}]
+        assert db.db.execute("SELECT 1 FROM sqlite_master WHERE name='guard_event_recent'").fetchone()
+        assert not db.db.execute("PRAGMA foreign_key_check").fetchall()
+
+
 # --- start-up configuration fails fast --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("secret", ["", "short", "x" * 31])
-def test_a_weak_secret_stops_the_start(world, secret):
+def test_a_weak_platform_secret_stops_the_start(world, secret):
     with pytest.raises(ValueError, match="at least 32 bytes"):
-        create_app(db_path=world.store.path, tenants=[world.tenant], secret=secret)
+        create_app(db_path=world.store.path, tenants=[world.tenant], secret=secret, keys=KEYS)
+
+
+@pytest.mark.parametrize("keys", [{}, {"POSTIZ_KEY": ""}, {"POSTIZ_KEY": "short"}])
+def test_a_missing_or_weak_organisation_key_stops_the_start(world, keys):
+    with pytest.raises(ValueError, match="POSTIZ_KEY"):
+        create_app(db_path=world.store.path, tenants=[world.tenant], secret=SECRET, keys=keys)
+
+
+@pytest.mark.parametrize("value", [SECRET, OTHER_KEY])
+def test_an_organisation_key_shared_with_the_platform_or_another_organisation_stops_the_start(world, store, tenant, value):
+    other = second_tenant(store, tenant)
+    with pytest.raises(ValueError, match="equals another key"):
+        create_app(db_path=world.store.path, tenants=[tenant, other], secret=SECRET,
+                   keys={"POSTIZ_KEY": value, "OTHER_POSTIZ_KEY": OTHER_KEY} if value == SECRET
+                   else {"POSTIZ_KEY": OTHER_KEY, "OTHER_POSTIZ_KEY": OTHER_KEY})
+
+
+@pytest.mark.parametrize("org", ["platform", "cf-health-probe"])
+def test_reserved_key_ids_cannot_be_an_organisation(world, org):
+    world.tenant.postiz_org_id = org
+    with pytest.raises(ValueError, match="reserved"):
+        create_app(db_path=world.store.path, tenants=[world.tenant], secret=SECRET, keys=KEYS)
 
 
 def test_two_tenants_cannot_share_an_organisation(world, store, tenant):
     other = tenant.model_copy(deep=True)
     other.slug = "other"                                                  # same Postiz organisation, other tenant
     with pytest.raises(ValueError, match="belongs to two tenants"):
-        create_app(db_path=world.store.path, tenants=[tenant, other], secret=SECRET)
+        create_app(db_path=world.store.path, tenants=[tenant, other], secret=SECRET, keys=KEYS)
 
 
 def test_app_from_env(monkeypatch, tmp_path):
@@ -913,6 +715,7 @@ def test_app_from_env(monkeypatch, tmp_path):
     monkeypatch.setenv("CF_TENANTS_ROOT", str(root))
     monkeypatch.setenv("CF_DB", str(tmp_path / "f.sqlite3"))
     monkeypatch.delenv("CF_POLICY_HMAC_SECRET", raising=False)
+    monkeypatch.delenv("POSTIZ_KEY", raising=False)
     with pytest.raises(ValueError, match="no tenant under"):               # the demo tenant has no Postiz organisation
         app_from_env()
     config = root / "demo/tenant.yaml"
@@ -920,6 +723,9 @@ def test_app_from_env(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="at least 32 bytes"):             # and no secret: refuses to start
         app_from_env()
     monkeypatch.setenv("CF_POLICY_HMAC_SECRET", SECRET)
+    with pytest.raises(ValueError, match="POSTIZ_KEY"):                    # and no organisation key: refuses too
+        app_from_env()
+    monkeypatch.setenv("POSTIZ_KEY", ORG_KEY)
     assert app_from_env().routes
     (root / "demo").rename(root / "renamed")
     with pytest.raises(ValueError, match="differs from directory name"):
