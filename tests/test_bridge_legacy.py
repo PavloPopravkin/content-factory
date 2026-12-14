@@ -1,4 +1,5 @@
 """Offline contract tests for the factory-to-autopost bridge."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -47,10 +48,21 @@ def now():
     return datetime(2026, 11, 9, 9, tzinfo=timezone.utc)
 
 
+def authority_of(target):
+    """Where the engine keeps approvals, snapshots, state and locks of its tenant "wwg" (engine.authority_root)."""
+    return target.parent / ".autopost-snapshots" / "wwg"
+
+
 @pytest.fixture
 def target(tmp_path):
     directory = tmp_path / "runtime"
     directory.mkdir()
+    # What the engine's Tenant.initialize() and migrate_authority() leave behind; the bridge refuses a tenant without it.
+    authority = authority_of(directory)
+    (authority / "locks").mkdir(parents=True)
+    for name in ("state.json", "approvals.json"):
+        (authority / name).write_text("{}\n")
+    (authority / "authority-v1.json").write_text('{"version": 1, "approvals": "fresh-review-required"}\n')
     return directory
 
 
@@ -76,25 +88,45 @@ def make(store, tenant, tmp_path, approver):
 
 
 ACCOUNTS = {"page_id": "fb", "ig_id": "ig"}  # what the fixture channels carry as external_id
+LINK = "https://example.test/book/?utm_source={source}&utm_content={content}"
+GBP = {"account": "accounts/1", "location": "locations/2", "action": "BOOK"}
+# The engine side of the fixture tenant: its accounts, link template and Google location, all day open.
+ENGINE_CONF = {"timezone": "America/Chicago", "channels": ["fb", "ig", "gbp"], "hours": [0, 24],
+               "facebook": ACCOUNTS, "link": LINK, "gbp": GBP}
+
+
+def legacy_for(tenant, **changes):
+    legacy = bridge.LegacyConfig(tenant.timezone, ["fb", "ig", "gbp"], (0, 24), "fb", "ig", LINK, GBP)
+    return replace(legacy, **changes)
 
 
 def run(store, tenant, target, now, *, apply=False, **kwargs):
+    kwargs.setdefault("legacy", legacy_for(tenant))
     return bridge.export(store, tenant, target, now=now, apply=apply,
                          channel_map={"wwg-gbp": "gbp"}, **kwargs)
 
 
+def where(target, name):
+    """The engine keeps approvals and state in its authority directory, the plan in the runtime."""
+    return authority_of(target) if name in {"approvals.json", "state.json"} else target
+
+
 def read(target, name="slots.json", default=None):
-    path = target / name
+    path = where(target, name) / name
     return json.loads(path.read_text()) if path.exists() else default
 
 
 def write(target, name, value):
-    (target / name).write_text(json.dumps(value, ensure_ascii=False, indent=4))
+    (where(target, name) / name).write_text(json.dumps(value, ensure_ascii=False, indent=4))
 
 
 def snapshot(target):
-    return {str(p.relative_to(target)): (p.read_bytes() if p.is_file() else None)
-            for p in target.rglob("*")}
+    """Every file and directory of the runtime and of the engine's authority directory."""
+    result = {}
+    for prefix, root in (("", target), ("authority/", authority_of(target))):
+        result.update({prefix + str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None)
+                       for p in root.rglob("*")})
+    return result
 
 
 def events(store):
@@ -107,7 +139,8 @@ def assert_skip(plan, sid, text):
                for d in plan.decisions), plan.decisions
 
 
-def test_real_engine_contract(store, tenant, target, make, now, monkeypatch):
+def load_engine(monkeypatch):
+    """The real legacy engine, loaded read-only from its own checkout; the test is skipped where it is not there."""
     path = Path("/Users/pavlopopravkin/www/server-root/scripts/autopost/engine.py")
     try:
         present = path.is_file()
@@ -122,49 +155,137 @@ def test_real_engine_contract(store, tenant, target, make, now, monkeypatch):
     monkeypatch.syspath_prepend(str(path.parent))
     spec.loader.exec_module(engine)
     monkeypatch.setattr(engine, "in_shabbat", lambda *args, **kwargs: False)
+    return engine
+
+
+def engine_tenant(engine, tenant, target, conf):
+    """The engine's Tenant for runtime `target`, built like Tenant.__init__ (engine.py:150-157) without touching disk;
+    the authority directory comes from the engine's own `private_root`."""
+    t = object.__new__(engine.Tenant)
+    t.name, t.tz, t.run, t.conf = "wwg", ZoneInfo(tenant.timezone), target, conf
+    t.authority = engine.private_root(t)
+    t.plan_path, t.state_path = target / "slots.json", t.authority / "state.json"
+    t.approvals_path, t.previews_path = t.authority / "approvals.json", t.authority / "previews.json"
+    t.attempts_path, t.posted = t.authority / "attempts.json", target / "posted.jsonl"
+    return t
+
+
+def engine_conf_file(tmp_path, conf):
+    path = tmp_path / "tenants" / "wwg" / "config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(conf))
+    return path
+
+
+def test_real_engine_contract(store, tenant, target, make, now, monkeypatch, tmp_path):
+    engine = load_engine(monkeypatch)
+    # One dict is both the engine's tenant config and, read from a file, the bridge's view of it. The engine renders
+    # every network's text in problems() since 11.2026, so the conf carries the UTM link; its accounts and Google
+    # location are in the content every approval fingerprints.
+    conf = {**ENGINE_CONF, "hours": [9, 19], "require_approval": True}
+    legacy = bridge.LegacyConfig.load(engine_conf_file(tmp_path, conf))
+    assert legacy.name == "wwg" and not legacy.branding
     make("photos", channels=("wwg-fb", "wwg-ig", "wwg-gbp"), kinds=("photo", "photo"))
     make("reel", kind="reel", kinds=("video",))
     make("story", kind="story")
-    result = run(store, tenant, target, now, apply=True)
-    t = object.__new__(engine.Tenant)
-    t.name, t.tz, t.run = "wwg", ZoneInfo(tenant.timezone), target
-    t.conf = {"require_approval": True, "channels": ["fb", "ig", "gbp"],
-              "hours": [9, 19], "timezone": tenant.timezone,
-              # the engine renders every network's text in problems() since 11.2026, so the conf carries the UTM link
-              "link": "https://example.test/book/?utm_source={source}&utm_content={content}"}
-    for attr, filename in [("plan_path", "slots.json"), ("state_path", "state.json"),
-                           ("approvals_path", "approvals.json"), ("previews_path", "previews.json"),
-                           ("posted", "posted.jsonl")]:
-        setattr(t, attr, target / filename)
+    result = run(store, tenant, target, now, apply=True, legacy=legacy)
+    t = engine_tenant(engine, tenant, target, conf)
+    assert t.authority == authority_of(target)  # the bridge derives the engine's authority directory by the same rule
+    assert (bridge.ENGINE_CONTENT, bridge.SOURCES) == (engine.CONTENT, engine.SOURCES)
+    assert (bridge.FINGERPRINT_VERSION, bridge.PLAN_LOCK) == (engine.FINGERPRINT_VERSION, engine.PLAN_LOCK)
     assert t.plan() == result.slots
     assert len(t.plan()) == 3
     assert engine.problems(t, t.plan(), t.state()) == []
+    approvals = read(target, "approvals.json")
+    assert set(approvals) == {"photos", "reel", "story"}
     for slot in t.plan():
         assert t.approved(slot)
-        assert bridge.legacy_fingerprint(slot) == t.fingerprint(slot)
+        record = approvals[slot["id"]]
+        assert record["fingerprint"] == t.fingerprint(slot)
+        # The frozen snapshot is the content the engine computes itself, and the record is the one its own writer makes.
+        frozen = engine.load_snapshot(t, slot["id"], record["fingerprint"])
+        assert frozen.content == engine.candidate_content(t, slot)
+        assert record == engine.approval_record(frozen, "approver")
         for relative in slot["files"]:
             assert engine.media_path(t, relative).is_file()
+    # The bridge held the engine's own plan lock (the fixture did not create it).
+    assert (t.authority / "locks" / engine.PLAN_LOCK).is_file()
+
+
+def digest_of(value):
+    """The engine's json_hash, written out here on purpose: the literal tests must not share code with the bridge."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def literal_approval(target, sid, asset, *, caption="Hello, світ!", at="2026-11-09T10:00"):
+    """Hand-written engine approval v2 (record, snapshot.json, frozen files) and slots entry of one fb+ig photo post.
+
+    Returns (entry, record, snapshot directory). Nothing in it comes from the bridge."""
+    data = Path(asset.source).read_bytes()
+    relative = f"media/cf/{asset.sha256}.jpg"
+    media = [{"file": relative, "sha256": asset.sha256, "size": len(data)}]
+    content = {"schema": 2, "tenant": "wwg",
+               "slot": {"id": sid, "at": at, "kind": "photos", "channels": ["fb", "ig"], "files": [relative],
+                        "caption": caption, "ig_caption": None, "gbp_summary": None, "service": None, "slogan": None,
+                        "media_tags": None, "source": None, "channel_files": None, "branding": None,
+                        "video_end_image": None, "video_foreground": None, "video_beats": None,
+                        "video_audio": None, "frames": None},
+               "originals": media, "media": {"fb": media, "ig": media},
+               "texts": {"fb": caption, "ig": caption},
+               "estimate_urls": {"fb": LINK.format(source="facebook", content=sid),
+                                 "ig": LINK.format(source="instagram", content=sid)},
+               "destinations": {"fb": {"page_id": "fb", "ig_id": "ig"}, "ig": {"page_id": "fb", "ig_id": "ig"}}}
+    fingerprint = "v2:" + digest_of(content)
+    reviewed = {**content, "slot": {k: v for k, v in content["slot"].items() if k != "at"}}
+    record = {"fingerprint": fingerprint, "contentFingerprint": "review-v1:" + digest_of(reviewed),
+              "revision": fingerprint[3:23], "how": "approver"}
+    directory = authority_of(target) / "snapshots" / sid / fingerprint[3:]
+    directory.mkdir(parents=True)
+    (directory / "snapshot.json").write_text(json.dumps(content, sort_keys=True, ensure_ascii=False) + "\n")
+    for channel in ("fb", "ig"):
+        (directory / f"{channel}-01-{asset.sha256}.jpg").write_bytes(data)
+    dest = target / relative
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    entry = {"caption": caption, "files": [relative], "channels": ["fb", "ig"], "kind": "photos", "at": at, "id": sid}
+    return entry, record, directory
 
 
 def test_handwritten_legacy_json_has_no_semantic_diff(store, tenant, target, make, now):
     slot, assets = make("literal")
-    asset = assets[0]
-    relative = f"media/cf/{asset.sha256}.jpg"
-    dest = target / relative
-    dest.parent.mkdir(parents=True)
-    dest.write_bytes(Path(asset.source).read_bytes())
-    # Literal legacy format, deliberately not produced by the bridge.
-    literal = {"caption": "Hello, світ!", "files": [relative], "channels": ["fb", "ig"],
-               "kind": "photos", "at": "2026-11-09T10:00", "id": "literal",
-               "cf": {"hash": slot.approved_hash, "version": 1, "slot": "literal", "tenant": "wwg"}}
-    fingerprint = hashlib.sha256(json.dumps({"at": "2026-11-09T10:00", "kind": "photos",
-        "channels": ["fb", "ig"], "files": [relative], "caption": "Hello, світ!",
-        "ig_caption": None, "gbp_summary": None}, sort_keys=True).encode()).hexdigest()
-    write(target, "slots.json", [literal])
-    write(target, "approvals.json", {"literal": fingerprint})
+    # Literal engine format v2, deliberately not produced by the bridge.
+    entry, record, _ = literal_approval(target, "literal", assets[0])
+    entry["cf"] = {"hash": slot.approved_hash, "version": 1, "slot": "literal", "tenant": "wwg"}
+    write(target, "slots.json", [entry])
+    write(target, "approvals.json", {"literal": record})
     before = snapshot(target)
     assert run(store, tenant, target, now).diff() == ""
     assert snapshot(target) == before
+    run(store, tenant, target, now, apply=True)
+    assert {k: v for k, v in snapshot(target).items() if not k.endswith(".plan.lock")} == {
+        k: v for k, v in before.items() if not k.endswith(".plan.lock")}
+
+
+def test_v2_record_and_snapshot_layout(store, tenant, target, make, now):
+    """The bridge's output, checked against the engine's format with no engine and no bridge helper (the engine
+    contract test does the same against the live engine)."""
+    slot, assets = make("literal")
+    result = run(store, tenant, target, now, apply=True)
+    entry, record, directory = literal_approval(target.parent / "reference" / "runtime", "literal", assets[0])
+    assert result.slots[0] == {**entry, "cf": {"tenant": "wwg", "slot": "literal", "version": slot.version,
+                                               "hash": slot.approved_hash}}
+    approvals = read(target, "approvals.json")
+    assert approvals == {"literal": record}
+    mine = authority_of(target) / "snapshots" / "literal" / record["fingerprint"][3:]
+    reference = authority_of(target.parent / "reference" / "runtime") / "snapshots" / "literal" / record["fingerprint"][3:]
+    assert sorted(p.name for p in mine.iterdir()) == sorted(p.name for p in reference.iterdir())
+    for path in mine.iterdir():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o400
+    for path in reference.glob("*.jpg"):
+        assert (mine / path.name).read_bytes() == path.read_bytes()
+    assert json.loads((mine / "snapshot.json").read_text()) == json.loads((reference / "snapshot.json").read_text())
+    assert stat.S_IMODE((authority_of(target) / "approvals.json").stat().st_mode) == 0o600
 
 
 def test_dry_run_has_no_effects(store, tenant, target, make, now):
@@ -175,6 +296,7 @@ def test_dry_run_has_no_effects(store, tenant, target, make, now):
     assert "slots.json (after export)" in plan.diff()
     assert "approvals.json (after export)" in plan.diff()
     assert "+ copy media/cf/" in plan.diff()
+    assert "+ snapshot snapshots/one/" in plan.diff()
     assert snapshot(target) == before
     assert events(store) == logged
 
@@ -186,7 +308,7 @@ def test_cli_dry_run_and_apply(store, tenant, target, make, now, tmp_path, capsy
     (tmp_path / tenant.policy_file).write_text("Only supplied facts.")
     legacy = tmp_path / "legacy.json"
     write(tmp_path, "legacy.json", {"timezone": tenant.timezone, "channels": ["fb", "ig", "gbp"], "hours": [9, 19],
-                                    "facebook": ACCOUNTS})
+                                    "facebook": ACCOUNTS, "link": LINK, "gbp": GBP})
     real_export = bridge.export
     monkeypatch.setattr(bridge, "export", lambda *a, **kw: real_export(*a, **kw, now=now))
     args = ["--db", str(store.path), "--tenant", str(tmp_path), "--target", str(target),
@@ -220,9 +342,10 @@ def test_channel_ownership_and_mapping(store, tenant, target, make, now):
     assert plan.slots[0]["channels"] == ["fb", "ig"]
     store.set_active_publisher(tenant.slug, "wwg-gbp", ActivePublisher.LEGACY_AUTOPOST,
                                expected=ActivePublisher.LEGACY_YOURHELP)
-    plan = bridge.plan_export(store, tenant, target, now=now)
+    legacy = legacy_for(tenant)
+    plan = bridge.plan_export(store, tenant, target, now=now, legacy=legacy)
     assert_skip(plan, "yourhelp", "no legacy token")
-    assert_skip(bridge.plan_export(store, tenant, target, now=now, channel_map={"wwg-gbp": "bad"}),
+    assert_skip(bridge.plan_export(store, tenant, target, now=now, legacy=legacy, channel_map={"wwg-gbp": "bad"}),
                 "yourhelp", "cannot be exported")
 
 
@@ -262,7 +385,12 @@ def test_auto_approval_exemption_and_required_kind(store, tenant, target, make, 
     make("requires", kind="reel", kinds=("video",), approve=False)
     plan = run(store, tenant, target, now, apply=True)
     assert [s["id"] for s in plan.slots] == ["auto"]
-    assert plan.approvals["auto"] == bridge.legacy_fingerprint(plan.slots[0])
+    # The record points at a frozen snapshot of exactly the slot that was exported.
+    record = plan.approvals["auto"]
+    content = read(authority_of(target) / "snapshots" / "auto" / record["fingerprint"][3:], "snapshot.json")
+    assert record["fingerprint"] == "v2:" + digest_of(content) and record["how"] == "approver"
+    assert {k: content["slot"][k] for k in ("id", "at", "kind", "channels", "files", "caption")} == {
+        k: plan.slots[0][k] for k in ("id", "at", "kind", "channels", "files", "caption")}
     assert_skip(plan, "requires", "approval")
 
 
@@ -281,15 +409,16 @@ def test_foreign_frozen_and_collision_preserved(store, tenant, target, make, now
     write(target, "slots.json", before)
     write(target, "approvals.json", approvals)
     write(target, "state.json", {"frozen": {"status": "publishing"}})
-    state_bytes = (target / "state.json").read_bytes()
+    state_bytes = (authority_of(target) / "state.json").read_bytes()
     plan = run(store, tenant, target, now, apply=True)
     assert plan.slots[:5] == before
     assert plan.slots[5]["id"] == "fresh"
     assert {k: plan.approvals[k] for k in approvals} == approvals
-    assert (target / "state.json").read_bytes() == state_bytes
+    assert (authority_of(target) / "state.json").read_bytes() == state_bytes
     assert any(d.slot_id == "foreign" and d.reason == "id used by a foreign slot" for d in plan.decisions)
     assert any(d.slot_id == "frozen" and d.action == "frozen" for d in plan.decisions)
     assert len(list((target / "media/cf").iterdir())) == 1
+    assert [p.name for p in (authority_of(target) / "snapshots").iterdir()] == ["fresh"]  # nothing frozen for the rest
 
 
 def test_frozen_id_without_plan_entry_and_unapproved_collision(store, tenant, target, make, now):
@@ -306,7 +435,7 @@ def test_frozen_id_without_plan_entry_and_unapproved_collision(store, tenant, ta
         assert any(d.slot_id == "collision" and d.action == "skip"
                    and d.reason == "id used by a foreign slot" for d in plan.decisions)
         assert plan.diff() == ""
-    assert {k: v for k, v in snapshot(target).items() if k != ".plan.lock"} == before
+    assert {k: v for k, v in snapshot(target).items() if k != "authority/locks/.plan.lock"} == before
 
 
 def test_immutable_media_copy_and_idempotency(store, tenant, target, make, now):
@@ -316,11 +445,13 @@ def test_immutable_media_copy_and_idempotency(store, tenant, target, make, now):
     assert path.read_bytes() == Path(assets[0].source).read_bytes()
     assert stat.S_IMODE(path.stat().st_mode) == 0o444
     assert first.slots[0]["files"] == [str(path.relative_to(target))]
-    before = {p: p.stat().st_mtime_ns for p in target.rglob("*") if p.is_file()}
+    trees = (target, authority_of(target))
+    before = {p: p.stat().st_mtime_ns for root in trees for p in root.rglob("*") if p.is_file()}
     count = len(events(store))
     assert run(store, tenant, target, now).diff() == ""
     assert run(store, tenant, target, now, apply=True).diff() == ""
     assert {p: p.stat().st_mtime_ns for p in before} == before
+    assert {p for root in trees for p in root.rglob("*") if p.is_file()} == set(before)
     assert len(events(store)) == count
 
 
@@ -443,6 +574,8 @@ def test_dst_fold_and_naive_now(store, tenant, target, make, now):
     ({"channels": ("wwg-gbp",), "caption": "x" * 1501}, "gbp"),
     ({"channels": ("wwg-gbp",), "caption": "{link}"}, "gbp"),
     ({"sid": "bad.id"}, "invalid legacy slot id"),
+    ({"caption": "x" * 2201}, "ig text must be 1-2200"),
+    ({"caption": "From {price:standard}"}, "price placeholders"),
 ])
 def test_engine_checks_mirrored(store, tenant, target, make, now, kwargs, reason):
     slot, _ = make(**kwargs)
@@ -496,7 +629,8 @@ def test_lock_reread_and_write_order(store, tenant, target, make, now, monkeypat
     calls, locked = [], False
     def tracked_lock(fd, operation):
         nonlocal locked
-        assert Path(fd.name) == target / ".plan.lock"
+        # The engine's Tenant.locked(): lock_file(authority / "locks" / PLAN_LOCK). The runtime holds no plan lock.
+        assert Path(fd.name) == authority_of(target) / "locks" / ".plan.lock"
         if operation == fcntl.LOCK_EX:
             assert any(e["event"] == "bridge_export" for e in events(store))
             # Model an engine publishing the slot between planning and lock acquisition.
@@ -517,7 +651,7 @@ def test_lock_reread_and_write_order(store, tenant, target, make, now, monkeypat
     assert not plan.slots
     assert any(d.action == "frozen" for d in plan.decisions)
     assert calls == []
-    (target / "state.json").unlink()
+    (authority_of(target) / "state.json").unlink()
     # This second run verifies the write order with real lock ownership asserted.
     def plain_lock(fd, operation):
         nonlocal locked
@@ -550,7 +684,7 @@ def test_copy_race_drops_slot_and_withdraws(store, tenant, target, make, now, mo
 @pytest.mark.parametrize("filename", ["slots.json", "approvals.json", "state.json"])
 def test_invalid_json_never_overwritten(store, tenant, target, make, now, filename):
     make()
-    (target / filename).write_text("{invalid")
+    (where(target, filename) / filename).write_text("{invalid")
     before, logged = snapshot(target), events(store)
     with pytest.raises(ValueError, match=filename):
         run(store, tenant, target, now, apply=True)
@@ -576,7 +710,7 @@ def test_pure_merge_is_idempotent_and_preserves_inputs():
              "files": ["media/a.jpg"], "caption": "A", "cf": {"tenant": "wwg"}}
     foreign = {"id": "f", "caption": "foreign"}
     initial, approvals = [foreign, entry], {"a": "old", "unrelated": "keep"}
-    desired = {"a": (entry, bridge.legacy_fingerprint(entry))}
+    desired = {"a": (entry, {"fingerprint": "v2:" + "a" * 64, "how": "approver"})}
     before = json.dumps([initial, approvals, desired])
     slots, after, decisions = bridge.merge(desired, initial, approvals, {}, "wwg", True)
     assert json.dumps([initial, approvals, desired]) == before
@@ -638,8 +772,14 @@ def test_cli_reports_a_broken_database(tmp_path, tenant, target, capsys):
     broken.write_bytes(b"this is not a database" * 100)
     (tmp_path / tenant.policy_file).write_text("Only supplied facts.")
     (tmp_path / "tenant.yaml").write_text(yaml.safe_dump(tenant.model_dump(mode="json", by_alias=True)))
+    write(tmp_path, "legacy.json", {**ENGINE_CONF})
+    assert bridge.main(["--db", str(broken), "--tenant", str(tmp_path), "--target", str(target),
+                        "--legacy-config", str(tmp_path / "legacy.json")]) == 1
+    error = capsys.readouterr().err
+    assert error.strip() and "--legacy-config" not in error  # it got as far as the database
+    # Without the engine's config there is nothing to compute an approval from, so no run is allowed.
     assert bridge.main(["--db", str(broken), "--tenant", str(tmp_path), "--target", str(target)]) == 1
-    assert capsys.readouterr().err.strip()
+    assert "--legacy-config" in capsys.readouterr().err
 
 
 def test_window_opening_during_apply_turns_it_into_withdrawals_only(store, tenant, target, make, now, monkeypatch):
@@ -668,9 +808,10 @@ def at_lock(monkeypatch, target, action):
     """Run `action` once, at the moment the bridge takes the engine's plan lock: copying and waiting are over, the
     bridge is about to write, and another process has just changed the world."""
     real, done = bridge.fcntl.flock, []
+    plan_lock = authority_of(target) / "locks" / ".plan.lock"
 
     def hooked(fd, operation):
-        if not done and operation == fcntl.LOCK_EX and Path(getattr(fd, "name", "")) == target / ".plan.lock":
+        if not done and operation == fcntl.LOCK_EX and Path(getattr(fd, "name", "")) == plan_lock:
             done.append(True)
             action()
         return real(fd, operation)
@@ -734,7 +875,7 @@ def test_freed_id_without_copied_media_is_not_written(store, tenant, target, mak
 
 def test_map_cannot_retarget_a_typed_channel(store, tenant, target, make, now):
     def mapped(**channel_map):
-        return bridge.plan_export(store, tenant, target, now=now, channel_map=channel_map)
+        return bridge.plan_export(store, tenant, target, now=now, legacy=legacy_for(tenant), channel_map=channel_map)
     make("fb-only", channels=("wwg-fb",))
     assert_skip(mapped(**{"wwg-fb": "ig"}), "fb-only", "cannot be exported")
     make("ig-only", channels=("wwg-ig",))
@@ -795,3 +936,88 @@ def test_a_slot_that_will_not_go_out_takes_no_room(store, tenant, target, make, 
     make("unapproved", at=datetime(2026, 11, 9, 16, tzinfo=timezone.utc), approve=False)
     make("approved", at=datetime(2026, 11, 9, 17, tzinfo=timezone.utc))
     assert [s["id"] for s in run(store, tenant, target, now).slots] == ["approved"]
+
+
+# --- approval v2 (engine since 11.12.2026): the record, its frozen snapshot, and the withdrawal of both ---
+
+def test_factory_edit_after_export_is_no_longer_approved_for_the_engine(store, tenant, target, make, now, approver,
+                                                                        monkeypatch):
+    engine = load_engine(monkeypatch)
+    t = engine_tenant(engine, tenant, target, {**ENGINE_CONF, "require_approval": True})
+    slot, _ = make("one")
+    run(store, tenant, target, now, apply=True)
+    [old] = t.plan()
+    assert t.approved(old)
+    old_record = read(target, "approvals.json")["one"]
+    # The factory edits the post. Its approval is gone with the new version, so the next run withdraws entry and record.
+    store.revise(tenant.slug, "one", caption="Edited in the factory", at=slot.at)
+    run(store, tenant, target, now, apply=True)
+    assert t.plan() == [] and "one" not in read(target, "approvals.json")
+    assert not t.approved(old)
+    # The old record cannot carry the edit either: the engine binds a record to the exact content it froze.
+    write(target, "approvals.json", {"one": old_record})
+    assert t.approved(old)
+    assert not t.approved({**old, "caption": "Edited in the factory"})
+    write(target, "approvals.json", {})
+    # Approved again, the edit goes out under its own record and snapshot; the old content is not approved any more.
+    store.approve(tenant.slug, "one", actor=approver, via=Via.CLI)
+    run(store, tenant, target, now, apply=True)
+    [new] = t.plan()
+    assert new["caption"] == "Edited in the factory"
+    assert t.approved(new) and not t.approved(old)
+    assert read(target, "approvals.json")["one"]["fingerprint"] == t.fingerprint(new) != t.fingerprint(old)
+    # Snapshots are immutable and content-addressed: the withdrawn one stays on disk, unreferenced.
+    assert len(list((authority_of(target) / "snapshots" / "one").iterdir())) == 2
+
+
+@pytest.mark.parametrize("change, channels, reason", [
+    ({"branding": True}, ("wwg-fb", "wwg-ig"), "branding block"),
+    ({"link": None}, ("wwg-fb", "wwg-ig"), "no link template"),
+    ({"link": "https://x.test/{nope}"}, ("wwg-fb", "wwg-ig"), "does not format"),
+    ({"gbp": None}, ("wwg-gbp",), "no gbp block"),
+])
+def test_engine_config_the_bridge_cannot_reproduce_is_refused(store, tenant, target, make, now, change, channels,
+                                                              reason):
+    make("one", channels=channels)
+    plan = run(store, tenant, target, now, apply=True, legacy=legacy_for(tenant, **change))
+    assert_skip(plan, "one", reason)
+    assert not (target / "media").exists() and not (authority_of(target) / "snapshots").exists()
+    assert read(target, "approvals.json") == {}
+
+
+def test_google_only_slot_needs_no_facebook_account_in_the_engine_config(store, tenant, target, make, now):
+    make("one", channels=("wwg-gbp",))
+    plan = run(store, tenant, target, now, apply=True, legacy=legacy_for(tenant, page_id=None, ig_id=None))
+    assert [s["id"] for s in plan.slots] == ["one"]
+    record = read(target, "approvals.json")["one"]
+    content = read(authority_of(target) / "snapshots" / "one" / record["fingerprint"][3:], "snapshot.json")
+    assert content["destinations"] == {"gbp": GBP} and content["texts"] == {"gbp": "Hello, світ!"}
+
+
+def test_uninitialised_engine_tenant_is_refused(store, tenant, target, make, now):
+    make()
+    (authority_of(target) / "authority-v1.json").unlink()
+    before, logged = snapshot(target), events(store)
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="not initialised"):
+            run(store, tenant, target, now, apply=apply)
+    assert snapshot(target) == before and events(store) == logged
+
+
+def test_legacy_config_is_required(store, tenant, target, make, now):
+    make()
+    before, logged = snapshot(target), events(store)
+    with pytest.raises(ValueError, match="legacy engine config is required"):
+        bridge.export(store, tenant, target, now=now, apply=True, channel_map={"wwg-gbp": "gbp"})
+    assert snapshot(target) == before and events(store) == logged
+
+
+def test_immutable_snapshot_path_conflict(store, tenant, target, make, now):
+    make()
+    directory = authority_of(target) / "snapshots" / "one" / run(store, tenant, target, now).frozen["one"].digest
+    directory.mkdir(parents=True)
+    (directory / "snapshot.json").write_text('{"other": true}\n')
+    plan = run(store, tenant, target, now, apply=True)
+    assert_skip(plan, "one", "immutable snapshot path holds other content")
+    assert (directory / "snapshot.json").read_text() == '{"other": true}\n'
+    assert not (target / "slots.json").exists() and read(target, "approvals.json") == {}

@@ -1,30 +1,51 @@
 """Export approved factory slots to the legacy autopost engine (PLAN T2.5, 4 rule 4, 10 item 5, H01, H02).
 
 The factory owns the plan; channels whose `active_publisher` is `legacy_autopost` are still published by
-`server-root/scripts/autopost/engine.py`. This module writes the legacy runtime directory `target` (always an
-argument, never a default): `slots.json`, `approvals.json` and `media/cf/<sha256><ext>`. It never writes `state.json`.
+`server-root/scripts/autopost/engine.py`. The bridge talks to the engine only through files and never imports it.
+
+Two directories, both derived from the arguments, never defaults:
+  * the runtime `target` (`--target`): `slots.json` and `media/cf/<sha256><ext>`;
+  * the engine's authority directory `<target parent>/.autopost-snapshots/<engine tenant>` (engine.py
+    `authority_root`): `approvals.json`, `snapshots/<id>/<digest>/` (the frozen content and bytes an approval points
+    at) and `locks/.plan.lock`. The engine keeps approval and state outside the runtime on purpose, so that its
+    builder cannot certify what it proposes; the bridge is a second, privileged writer of approvals and of nothing
+    else there. It never writes `state.json` and refuses an engine tenant that was never initialised (the engine's
+    own first start would otherwise stop at "partial authority migration").
+
+An approval is the engine's approval v2 record (engine.py `approval_record`, read by `approval_matches`):
+`{"fingerprint": "v2:<sha256>", "contentFingerprint": "review-v1:<sha256>", "revision": <20 hex>, "how": "approver"}`
+plus a frozen snapshot `snapshots/<id>/<sha256>/snapshot.json` (the content the engine itself computes, see
+`engine_content`) and its media files. `how` is "approver": the factory approval is a human approver's decision, and
+the engine accepts any other value neither while publishing is paused nor for finished kinds.
 
 Guarantees, each proved by tests/test_bridge_legacy.py:
   * only legacy_autopost channels are exported, only slots with a live factory approval (actor-checked, journaled,
     hash current), only slots that pass `planner.admit` and `shabbat.check` at their own time (send_deadline lead
     included); any exception while evaluating Shabbat or policy denies (fail closed);
   * derivatives are copied to immutable sha256 paths (mode 0444, never overwritten, verified while copying), and
-    the entry carries the factory approval hash (`cf.hash`);
-  * the legacy network of a channel follows from its factory type and, with a legacy config, from the account id the
-    channel is configured with (both are inside the approval hash), never from a free-form mapping;
+    the entry carries the factory approval hash (`cf.hash`); snapshot files are content-addressed, mode 0400,
+    verified while copying and never overwritten;
+  * the engine's config is the evidence of what the engine will compute (link template, account ids, Google
+    location). A config the bridge cannot reproduce (a `branding` block: prepared media, prices, credits) is refused
+    with a reason instead of writing an approval the engine would never accept;
+  * the legacy network of a channel follows from its factory type and from the account id the channel is configured
+    with (both are inside the approval hash), never from a free-form mapping;
   * dry-run (the default) writes nothing, not even a lock file or a journal row, and prints a diff; an empty diff
-    means the engine's plan is already as the factory wants it;
-  * apply journals in the factory event log before touching `target`, takes the engine's own `.plan.lock`, re-reads
-    the three files AND the factory facts (cancel, revision, live approval, channel owner) under it, and writes
-    `approvals.json` before `slots.json`, only the files that changed; it never writes an entry whose files are
-    not on disk;
+    means the engine's plan, approvals and snapshots are already as the factory wants them;
+  * apply journals in the factory event log before touching `target`, takes the engine's own plan lock
+    (`locks/.plan.lock` in the authority directory), re-reads the three files AND the factory facts (cancel,
+    revision, live approval, channel owner) under it, and writes `approvals.json` before `slots.json`, only the files
+    that changed; it never writes an entry whose files or snapshot are not on disk;
   * inside the Shabbat window, past a deadline, or when the window cannot be computed, apply only WITHDRAWS: a
     factory cancel or edit still reaches the legacy plan, nothing new is added or copied;
-  * entries without this tenant's `cf` marker, entries malformed, and ids present in `state.json` are never touched.
+  * a factory edit or cancel removes the entry and its approval record; snapshots stay (immutable, content-addressed,
+    useless without a record);
+  * entries without this tenant's `cf` marker, entries malformed, and ids present in the engine's `state.json` are
+    never touched.
 
 Residual limit (PLAN 10 item 5, H02): the engine still checks Shabbat and approval once per slot
-(engine.py:352-368) and fingerprints file paths, not bytes (engine.py:63,141-147). Sha256 paths and the factory hash
-narrow that gap; the full guarantee needs the shared send_gate in the engine before every channel (T8.1).
+(`publish()` in engine.py). Frozen bytes and the factory hash narrow that gap; the full guarantee needs the shared send_gate
+in the engine before every channel (T8.1).
 """
 from __future__ import annotations
 
@@ -49,18 +70,76 @@ from ..config import Tenant, load_tenant
 from ..models import ActivePublisher, Kind, Slot
 from ..storage import Store
 
-CONTENT = ("at", "kind", "channels", "files", "caption", "ig_caption", "gbp_summary")
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TOKENS = {"fb", "ig", "gbp"}
 # The factory has a channel type for Facebook and Instagram only. Any other type reaches the engine as Google Business
 # Profile and only through an explicit `--map` (PLAN section 8 adds the type; until then DEBT.md).
 TYPED_TOKEN = {"fb_page": "fb", "ig": "ig"}
 UNTYPED_TOKEN = "gbp"
-Desired = dict[str, tuple[dict, str]]
+# Engine constants the format depends on (engine.py:90-99). The contract test compares them with the live engine.
+ENGINE_CONTENT = ("at", "kind", "channels", "files", "caption", "ig_caption", "gbp_summary",
+                  "service", "slogan", "media_tags", "source", "channel_files", "branding",
+                  "video_end_image", "video_foreground", "video_beats", "video_audio", "frames")
+SOURCES = {"fb": "facebook", "ig": "instagram", "gbp": "google"}
+TEXT_LIMITS = {"ig": 2200, "gbp": 1500}
+FINGERPRINT_VERSION = "v2:"
+REVIEW_VERSION = "review-v1:"
+PLAN_LOCK = ".plan.lock"
+AUTHORITY_DIR = ".autopost-snapshots"
+APPROVAL_HOW = "approver"
+BRANDING_REFUSAL = ("engine config has a branding block: its prepared media, prices and credits are not "
+                    "reproducible by the bridge")
+Desired =dict[str, tuple[dict, dict]]
 
 
-def legacy_fingerprint(slot: dict) -> str:
-    return hashlib.sha256(json.dumps({k: slot.get(k) for k in CONTENT}, sort_keys=True).encode()).hexdigest()
+def json_hash(value: Any) -> str:
+    """engine.py `json_hash`: the digest every engine fingerprint is made of."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def engine_fingerprint(content: dict) -> str:
+    return FINGERPRINT_VERSION + json_hash(content)
+
+
+def review_fingerprint(content: dict) -> str:
+    """engine.py `review_fingerprint`: the content consent, which leaves the time out."""
+    return REVIEW_VERSION + json_hash({**content, "slot": {k: v for k, v in content["slot"].items() if k != "at"}})
+
+
+def approval_record(content: dict) -> dict:
+    """The record the engine writes for an approver's approval (engine.py `approval_record`)."""
+    fingerprint = engine_fingerprint(content)
+    return {"fingerprint": fingerprint, "contentFingerprint": review_fingerprint(content),
+            "revision": fingerprint.removeprefix(FINGERPRINT_VERSION)[:20], "how": APPROVAL_HOW}
+
+
+def fingerprint_of(approval: Any) -> str | None:
+    return approval.get("fingerprint") if isinstance(approval, dict) else approval if isinstance(approval, str) else None
+
+
+@dataclass(frozen=True)
+class Frozen:
+    """What the engine freezes for one approval: its content and the files of that content."""
+    content: dict
+    sources: dict[str, Path]  # sha256 -> the verified source file
+
+    @property
+    def fingerprint(self) -> str:
+        return engine_fingerprint(self.content)
+
+    @property
+    def digest(self) -> str:
+        return self.fingerprint.removeprefix(FINGERPRINT_VERSION)
+
+    @property
+    def record(self) -> dict:
+        return approval_record(self.content)
+
+    def names(self) -> list[tuple[str, dict]]:
+        """(file name inside the snapshot directory, media record), as engine.py `snapshot_files` expects them."""
+        return [(f"{channel}-{index:02d}-{record['sha256']}{Path(record['file']).suffix.lower()}", record)
+                for channel, records in self.content["media"].items() for index, record in enumerate(records, 1)]
 
 
 @dataclass(frozen=True)
@@ -71,16 +150,28 @@ class LegacyConfig:
     # The accounts the engine publishes to (`facebook.page_id`, `facebook.ig_id` of its tenant config).
     page_id: str | None = None
     ig_id: str | None = None
+    # What the engine renders into a post: the tracked link template and the Google location (`link`, `gbp`).
+    link: str | None = None
+    gbp: dict | None = None
+    # True when the engine config has a `branding` block: prepared media, prices and credits the bridge cannot make.
+    branding: bool = False
+    # The engine's tenant name (the directory under its `tenants/`); None means the factory slug.
+    name: str | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> LegacyConfig:
         try:
-            value = json.loads(Path(path).read_text(encoding="utf-8"))
+            path = Path(path)
+            value = json.loads(path.read_text(encoding="utf-8"))
             facebook = value.get("facebook") or {}
+            name = path.parent.name if path.name == "config.json" and path.parent.parent.name == "tenants" else None
             result = cls(value["timezone"], value["channels"], tuple(value["hours"]),
-                         facebook.get("page_id"), facebook.get("ig_id"))
-            if any(i is not None and not isinstance(i, str) for i in (result.page_id, result.ig_id)):
-                raise ValueError("facebook ids must be strings")
+                         facebook.get("page_id"), facebook.get("ig_id"), value.get("link"), value.get("gbp"),
+                         bool(value.get("branding")), name)
+            if any(i is not None and not isinstance(i, str) for i in (result.page_id, result.ig_id, result.link)):
+                raise ValueError("facebook ids and link must be strings")
+            if result.gbp is not None and not isinstance(result.gbp, dict):
+                raise ValueError("gbp must be an object")
             ZoneInfo(result.timezone)
             if (not isinstance(result.channels, list) or not result.channels
                     or any(c not in TOKENS for c in result.channels)
@@ -121,6 +212,9 @@ class ExportPlan:
     desired: Desired = field(default_factory=dict, repr=False)
     media: dict[str, list[MediaCopy]] = field(default_factory=dict, repr=False)
     rejected: dict[str, str] = field(default_factory=dict, repr=False)
+    authority: Path | None = None
+    frozen: dict[str, Frozen] = field(default_factory=dict, repr=False)
+    snapshots: list[str] = field(default_factory=list)  # snapshot directories still to write, relative to authority
 
     def diff(self) -> str:
         lines = []
@@ -131,6 +225,7 @@ class ExportPlan:
                 lines.extend(difflib.unified_diff(dumps(before), dumps(after),
                                                 fromfile=f"{name} (current)", tofile=f"{name} (after export)"))
         lines.extend(f"+ copy {copy.relative}\n" for copy in self.media_copies)
+        lines.extend(f"+ snapshot {relative}\n" for relative in self.snapshots)
         return "".join(lines)
 
 
@@ -204,11 +299,25 @@ def merge(desired: Desired, current_slots: list, current_approvals: dict, state:
     return slots, approvals, decisions
 
 
-def _read(target: Path) -> tuple[list, dict, dict]:
+def authority_dir(target: Path, name: str) -> Path:
+    """Where the engine keeps approvals, snapshots, state and locks of its tenant `name` (engine.py `authority_root`:
+    `runtime.parent / ".autopost-snapshots" / name`). The directory must be one the engine itself initialised."""
+    if not ID_RE.fullmatch(name):
+        raise ValueError(f"invalid engine tenant name: {name!r}")
+    directory = Path(os.path.abspath(target)).parent / AUTHORITY_DIR / name
+    if not (directory / "authority-v1.json").is_file() or not (directory / "locks").is_dir():
+        # The engine's first start refuses approvals that appeared before its own migration.
+        raise ValueError(f"engine tenant {name} is not initialised: {directory} (start the engine once)")
+    return directory
+
+
+def _read(target: Path, authority: Path) -> tuple[list, dict, dict]:
     values = []
-    for name, default, expected in (("slots.json", [], list), ("approvals.json", {}, dict), ("state.json", {}, dict)):
+    for directory, name, default, expected in ((target, "slots.json", [], list),
+                                               (authority, "approvals.json", {}, dict),
+                                               (authority, "state.json", {}, dict)):
         try:
-            value = json.loads((target / name).read_text(encoding="utf-8"))
+            value = json.loads((directory / name).read_text(encoding="utf-8"))
         except FileNotFoundError:
             value = default
         except (ValueError, UnicodeError) as exc:
@@ -240,6 +349,101 @@ def _destination(target: Path, relative: str) -> Path:
     if not root.is_relative_to(target.resolve()) or root not in path.resolve().parents:
         raise ValueError("media path resolves outside target/media")
     return path
+
+
+def engine_content(entry: dict, records: list[dict], legacy: LegacyConfig, name: str) -> dict:
+    """The engine's `candidate_content` (engine.py:839-862) of an unbranded, unfinished slot: same keys, same values.
+
+    The engine computes this from its config and the files on disk; the bridge computes it from the same inputs
+    without importing the engine, and the contract test compares both. What cannot be reproduced is refused."""
+    if legacy.branding:
+        raise ValueError(BRANDING_REFUSAL)
+    if legacy.link is None:
+        raise ValueError("engine config has no link template")
+    texts, urls, destinations = {}, {}, {}
+    for channel in entry["channels"]:
+        try:
+            urls[channel] = legacy.link.format(source=SOURCES[channel], content=entry["id"])
+        except (KeyError, IndexError, ValueError, AttributeError) as exc:
+            raise ValueError(f"engine link template does not format: {exc!r}") from exc
+        if channel == "fb":
+            text = entry["caption"].replace("{link}", urls[channel])
+        elif channel == "ig":
+            text = (entry.get("ig_caption") or entry["caption"]).replace("{link}", "link in bio")
+        else:
+            text = (entry.get("gbp_summary") or entry.get("caption") or "").replace("{link}", "").strip()
+        if "{price:" in text:
+            raise ValueError("price placeholders need the engine's approved price facts")
+        if channel in TEXT_LIMITS and not 0 < len(text) <= TEXT_LIMITS[channel]:
+            raise ValueError(f"final resolved {channel} text must be 1-{TEXT_LIMITS[channel]} characters")
+        texts[channel] = text
+        if channel in ("fb", "ig"):
+            if legacy.page_id is None or legacy.ig_id is None:
+                raise ValueError("engine config lacks facebook.page_id or facebook.ig_id")
+            destinations[channel] = {"page_id": legacy.page_id, "ig_id": legacy.ig_id}
+        else:
+            if legacy.gbp is None:
+                raise ValueError("engine config has no gbp block")
+            destinations[channel] = {k: legacy.gbp.get(k, "BOOK" if k == "action" else None)
+                                     for k in ("account", "location", "action")}
+    return {"schema": 2, "tenant": name,
+            "slot": {"id": entry["id"], **{k: entry.get(k) for k in ENGINE_CONTENT}},
+            "originals": records, "media": {channel: records for channel in entry["channels"]},
+            "texts": texts, "estimate_urls": urls, "destinations": destinations}
+
+
+def _snapshot_dir(authority: Path, sid: str, frozen: Frozen) -> Path:
+    return authority / "snapshots" / sid / frozen.digest
+
+
+def _snapshot_matches(directory: Path, frozen: Frozen) -> bool:
+    """engine.py `load_snapshot` + `snapshot_files`, as a yes/no: the metadata and every frozen byte are as recorded."""
+    try:
+        if json.loads((directory / "snapshot.json").read_text(encoding="utf-8")) != frozen.content:
+            return False
+        for name, record in frozen.names():
+            path = directory / name
+            if not path.is_file() or _hash(path) != record["sha256"] or path.stat().st_size != record["size"]:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _freeze(authority: Path, sid: str, frozen: Frozen) -> None:
+    """Write the snapshot the way the engine's `freeze` does: a temporary directory renamed into place, files 0400."""
+    directory = _snapshot_dir(authority, sid, frozen)
+    if directory.exists():
+        if not _snapshot_matches(directory, frozen):
+            raise ValueError("immutable snapshot path holds other content")
+        return
+    directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=".freeze-", dir=directory.parent) as temporary:
+        temp = Path(temporary)
+        for name, record in frozen.names():
+            digest, size = hashlib.sha256(), 0
+            with frozen.sources[record["sha256"]].open("rb") as source, (temp / name).open("xb") as output:
+                while block := source.read(1024 * 1024):
+                    digest.update(block)
+                    size += len(block)
+                    output.write(block)
+                output.flush()
+                os.fsync(output.fileno())
+            if digest.hexdigest() != record["sha256"] or size != record["size"]:
+                raise ValueError("media changed since approval")
+            (temp / name).chmod(0o400)
+        with (temp / "snapshot.json").open("x", encoding="utf-8") as output:
+            json.dump(frozen.content, output, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        (temp / "snapshot.json").chmod(0o400)
+        try:
+            os.rename(temp, directory)
+        except OSError:
+            # Another bridge run installed the same snapshot first: fine if it is complete and equal.
+            if not _snapshot_matches(directory, frozen):
+                raise
 
 
 def _approval_required(tenant: Tenant, slot: Slot) -> bool:
@@ -291,8 +495,8 @@ def _stale(store: Store, tenant: Tenant, entry: dict, channel_map: dict[str, str
     return None
 
 
-def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], target: Path,
-           legacy: LegacyConfig | None, channel_map: dict[str, str]) -> tuple[dict, list[MediaCopy]] | None:
+def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], target: Path, authority: Path,
+           legacy: LegacyConfig, channel_map: dict[str, str]) -> tuple[dict, list[MediaCopy], Frozen] | None:
     channels = _tokens(store, tenant, slot, channel_map, legacy)
     if not channels:
         return None
@@ -306,6 +510,8 @@ def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], targ
     # Cheap field check first; hashing every media file of every unapproved or old slot on each run is waste.
     if approval_required and not (slot.approved_version == slot.version and slot.approved_hash is not None):
         raise ValueError("approval required for current version")
+    if legacy.branding:  # no point in hashing media for a config whose approvals the bridge cannot make
+        raise ValueError(BRANDING_REFUSAL)
     try:
         violations = planner.admit(slot, tenant, competing)
     except Exception as exc:
@@ -331,18 +537,18 @@ def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], targ
         raise ValueError("story requires exactly one asset")
     if not slot.caption.strip():
         raise ValueError("caption must not be blank")
-    if not set(channels) <= TOKENS or (legacy and not set(channels) <= set(legacy.channels)):
+    if not set(channels) <= TOKENS or not set(channels) <= set(legacy.channels):
         raise ValueError("channels outside legacy allowed set")
     if "gbp" in channels and (kind != "photos" or not 0 < len(slot.caption.replace("{link}", "").strip()) <= 1500):
         raise ValueError("gbp needs photos and a summary of 1-1500 chars")
-    if legacy and not legacy.hours[0] <= local.hour + local.minute / 60 <= legacy.hours[1]:
+    if not legacy.hours[0] <= local.hour + local.minute / 60 <= legacy.hours[1]:
         raise ValueError("outside legacy hours")
     allowed, reason = _shabbat(instant, tenant, "video" if any(a.kind == "video" for a in assets) else "photo")
     if not allowed:
         raise ValueError(reason)
     if approval_required and not (slot.approved_hash == store.content_hash(slot) and store._journaled(slot)):
         raise ValueError("approval required for current content and live journal row")
-    media = []
+    media, records, sources = [], [], {}
     for asset in assets:
         if asset.source.lower().startswith(("http://", "https://")):
             raise ValueError("http(s) media source is not a local file")
@@ -359,13 +565,21 @@ def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], targ
         if dest.exists() and _hash(dest) != asset.sha256:
             raise ValueError("immutable media path holds other bytes")
         media.append(MediaCopy(source, relative, asset.sha256))
-    return {"id": slot.id, "at": at, "kind": kind, "channels": channels,
-            "files": [m.relative for m in media], "caption": slot.caption,
-            "cf": {"tenant": tenant.slug, "slot": slot.id, "version": slot.version, "hash": slot.approved_hash}}, media
+        records.append({"file": relative, "sha256": asset.sha256, "size": source.stat().st_size})
+        sources[asset.sha256] = source
+    entry = {"id": slot.id, "at": at, "kind": kind, "channels": channels,
+             "files": [m.relative for m in media], "caption": slot.caption,
+             "cf": {"tenant": tenant.slug, "slot": slot.id, "version": slot.version, "hash": slot.approved_hash}}
+    frozen = Frozen(engine_content(entry, records, legacy, legacy.name or tenant.slug), sources)
+    directory = _snapshot_dir(authority, slot.id, frozen)
+    if directory.exists() and not _snapshot_matches(directory, frozen):
+        raise ValueError("immutable snapshot path holds other content")
+    return entry, media, frozen
 
 
 def _assemble(target: Path, desired: Desired, media: dict[str, list[MediaCopy]], current: tuple,
-              slug: str, allowed: bool, restriction: str, rejected: dict[str, str]) -> ExportPlan:
+              slug: str, allowed: bool, restriction: str, rejected: dict[str, str], *,
+              authority: Path, frozen: dict[str, Frozen]) -> ExportPlan:
     before, approvals, state = current
     foreign_ids = {_identity(entry) for entry in before if not _owned(entry, slug)}
     rejected = {sid: "id used by a foreign slot" if sid in foreign_ids else reason
@@ -380,8 +594,11 @@ def _assemble(target: Path, desired: Desired, media: dict[str, list[MediaCopy]],
     active = {d.slot_id for d in decisions if d.action in {"export", "update", "keep"}}
     copies = {m.relative: m for sid in active for m in media.get(sid, [])
               if allowed and not _destination(target, m.relative).exists()}
+    missing = sorted(str(_snapshot_dir(authority, sid, frozen[sid]).relative_to(authority))
+                     for sid in active if allowed and not _snapshot_dir(authority, sid, frozen[sid]).is_dir())
     return ExportPlan(target, before, approvals, after, approved, decisions,
-                      [copies[k] for k in sorted(copies)], allowed, restriction, desired, media, rejected)
+                      [copies[k] for k in sorted(copies)], allowed, restriction, desired, media, rejected,
+                      authority, frozen, missing)
 
 
 def plan_export(store: Store, tenant: Tenant, target: str | Path, *, now: datetime | None = None,
@@ -392,11 +609,15 @@ def plan_export(store: Store, tenant: Tenant, target: str | Path, *, now: dateti
     now = datetime.now(timezone.utc) if now is None else now
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
-    if legacy and legacy.timezone != tenant.timezone:
+    if legacy is None:
+        raise ValueError("a legacy engine config is required: it says which accounts the engine publishes to and "
+                         "how it renders a post, and both are inside the approval")
+    if legacy.timezone != tenant.timezone:
         raise ValueError("legacy timezone differs from tenant timezone")
-    current = _read(target)
+    authority = authority_dir(target, legacy.name or tenant.slug)
+    current = _read(target, authority)
     allowed, restriction = _shabbat(now, tenant, None)
-    desired, media, rejected = {}, {}, {}
+    desired, media, rejected, frozen = {}, {}, {}, {}
     # Caps and gaps are judged in precedence order, so two slots that clash never both lose: what the engine already
     # holds (plan or state.json) comes first, then the earlier time. A slot that will not go out takes nobody's room.
     held = set(current[2]) | {_identity(e) for e in current[0] if _owned(e, tenant.slug)}
@@ -409,17 +630,18 @@ def plan_export(store: Store, tenant: Tenant, target: str | Path, *, now: dateti
             continue
         try:
             competing = [s for s in ranked[:index] if s.id not in out]
-            mapped = _entry(store, tenant, slot, competing, target, legacy, channel_map or {})
+            mapped = _entry(store, tenant, slot, competing, target, authority, legacy, channel_map or {})
             if mapped is not None:
-                entry, media[slot.id] = mapped
-                desired[slot.id] = entry, legacy_fingerprint(entry)
+                entry, media[slot.id], frozen[slot.id] = mapped
+                desired[slot.id] = entry, frozen[slot.id].record
         except (ValueError, OSError) as exc:
             rejected[slot.id] = str(exc)
             out.add(slot.id)
         except Exception as exc:  # noqa: BLE001 - one broken slot must not stop the withdrawal of the others
             rejected[slot.id] = f"{type(exc).__name__}: {exc}"
             out.add(slot.id)
-    return _assemble(target, desired, media, current, tenant.slug, allowed, "" if allowed else restriction, rejected)
+    return _assemble(target, desired, media, current, tenant.slug, allowed, "" if allowed else restriction, rejected,
+                     authority=authority, frozen=frozen)
 
 
 def _copy(target: Path, media: MediaCopy) -> None:
@@ -454,10 +676,13 @@ def _copy(target: Path, media: MediaCopy) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _save(path: Path, value: Any) -> None:
+def _save(path: Path, value: Any, *, private: bool = False) -> None:
+    """The engine's `Tenant.save`: temporary file, then `os.replace`; files of its authority directory are 0600."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        if private:
+            tmp.chmod(0o600)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -479,10 +704,14 @@ def export(store: Store, tenant: Tenant, target: str | Path, *, apply: bool = Fa
             key = (decision.slot_id, event)
             if key in journaled:
                 continue
-            entry = next(s for s in (candidate.current_slots if event == "bridge_withdraw" else candidate.slots)
+            withdraw = event == "bridge_withdraw"
+            entry = next(s for s in (candidate.current_slots if withdraw else candidate.slots)
                          if _identity(s) == decision.slot_id)
+            # The details key stays `legacy_fingerprint`; its value is now the engine's approval fingerprint.
+            fingerprint = fingerprint_of((candidate.current_approvals if withdraw else candidate.approvals)
+                                         .get(decision.slot_id))
             store.event(tenant.slug, event, slot_id=decision.slot_id,
-                        details={"target": str(plan.target), "legacy_fingerprint": legacy_fingerprint(entry),
+                        details={"target": str(plan.target), "legacy_fingerprint": fingerprint,
                                  "files": entry["files"]})
             journaled.add(key)
 
@@ -494,10 +723,11 @@ def export(store: Store, tenant: Tenant, target: str | Path, *, apply: bool = Fa
             try:
                 for media in plan.media[sid]:
                     _copy(plan.target, media)
+                _freeze(plan.authority, sid, plan.frozen[sid])
             except (ValueError, OSError) as exc:
                 desired.pop(sid, None)
                 rejected[sid] = str(exc)
-    with (plan.target / ".plan.lock").open("a") as lock:
+    with (plan.authority / "locks" / PLAN_LOCK).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             # The window may have opened while media was copied or the lock awaited: decide again, right before writing.
@@ -512,20 +742,25 @@ def export(store: Store, tenant: Tenant, target: str | Path, *, apply: bool = Fa
                 if reason:
                     del desired[sid]
                     rejected[sid] = reason
-            current = _read(plan.target)
-            applied = _assemble(plan.target, desired, plan.media, current, tenant.slug, allowed, restriction, rejected)
-            # An id that was blocked at planning time (and so never copied) may have been freed by another writer.
+            current = _read(plan.target, plan.authority)
+            kwargs = {"authority": plan.authority, "frozen": plan.frozen}
+            applied = _assemble(plan.target, desired, plan.media, current, tenant.slug, allowed, restriction, rejected,
+                                **kwargs)
+            # An id that was blocked at planning time (and so never copied, nor frozen) may have been freed by
+            # another writer.
             unready = {d.slot_id for d in applied.decisions if d.action in {"export", "update"}
-                       and not all(_destination(plan.target, m.relative).is_file() for m in plan.media[d.slot_id])}
+                       and not (all(_destination(plan.target, m.relative).is_file() for m in plan.media[d.slot_id])
+                                and (_snapshot_dir(plan.authority, d.slot_id, plan.frozen[d.slot_id])
+                                     / "snapshot.json").is_file())}
             if unready:
                 for sid in unready:
                     del desired[sid]
                     rejected[sid] = "media not copied: the id was blocked when the export was planned"
                 applied = _assemble(plan.target, desired, plan.media, current, tenant.slug,
-                                    allowed, restriction, rejected)
+                                    allowed, restriction, rejected, **kwargs)
             journal(applied)
             if applied.current_approvals != applied.approvals:
-                _save(plan.target / "approvals.json", applied.approvals)
+                _save(plan.authority / "approvals.json", applied.approvals, private=True)
             if applied.current_slots != applied.slots:
                 _save(plan.target / "slots.json", applied.slots)
         finally:
@@ -543,8 +778,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if args.apply and not args.legacy_config:
-            raise ValueError("--apply needs --legacy-config: the engine's own config says which accounts it publishes to")
+        if not args.legacy_config:
+            raise ValueError("--legacy-config is required: the engine's own config says which accounts it publishes "
+                             "to and how it renders a post, and both are inside the approval it will accept")
         mapping = {}
         for item in args.map:
             cid, sep, token = item.partition("=")
