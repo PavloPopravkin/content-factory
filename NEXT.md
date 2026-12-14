@@ -32,13 +32,6 @@
 - что стенд не докажет: чистую сборку `build.sh` (BM16, AGPL), настоящие API соцсетей, Caddy и SSO на настоящих хостах, обновление прод-базы Postiz на форк.
 - доказательство: -
 
-### 6. Импорт истории: YourHelp 78 записей и журнал WWG (T1.6)
-- ведёт к: F7 shadow WWG и F8 YourHelp; слово Pavel'я 05.11 "рабочая система Your Help за образец".
-- критерий: `cf import --dry-run` печатает 78 записей фонда и счёт журнала WWG, совпадает с источником (`~/www/yourhelp/autopost/slots.json`, `~/autopost/wwg/posted.jsonl`); апрувы как `via=grant`; тесты импортёров зелёные на S3.
-- бюджет: 3 часа, 2 попытки исполнителя.
-- запреты: источники только на чтение; без записи в прод-базы YourHelp и autopost.
-- доказательство: -
-
 ## Предложено
 - T4.11 Telegram provider P7 (длинный текст, обложка видео, все message_id) + PR в upstream.
 - T4.8 еженедельный пробный rebase форка на upstream (не в субботу).
@@ -46,6 +39,7 @@
 - T2.3/T2.6 relay callback_query через @croscor_bot (Server 1, прод другого проекта: только через PR и смотрителя server-root).
 - F7 WWG cutover после shadow: от Pavel'я бэкап прод Postiz (T0.2), Caddy forward_auth (T0.3), GBP OAuth (T0.4).
 - T1.7 общий `shabbat` для legacy autopost и YourHelp.
+- `tenants/yourhelp/tenant.yaml` для shadow YourHelp (F8): каналы `legacy_yourhelp`, шабат-места, апрув. Без него импорт `--apply` отказывает.
 - Мост в autopost без записи апрувов: фабрика пишет только план, апрув ставит Женя в потоке движка (@wwgwow_bot). Нужен `prepare` движка для `branding.required`. Только если путь через Postiz для WWG задержится.
 
 ## Ждёт Pavel'я
@@ -53,6 +47,7 @@
 ## Отклонено
 
 ## Сделано
+- 2026-12-14 Импорт истории T1.6 (`cf import yourhelp|autopost`, слияние 84b54cf). Сухой прогон на живых снимках: YourHelp 262 = 257 опубликованных + 4 плановых + 1 пропуск (`GT-1126-ig` failed), WWG 31 = 13 + 18 пропусков, все 33 внешних ID WWG на месте. Апрувы импорта = аудит `via=import`; плановые только на каналах своего legacy-владельца; `--apply` без `tenant.yaml` отказывает. Писал Sol, ревью Sonnet 2 круга. S3: 1854 passed. Для `--apply` YourHelp нужен `tenants/yourhelp/tenant.yaml` (его нет).
 - 2026-12-14 Rebase форка на upstream v2.26.0: ветка `cf-v2.26.0` (2dc65e4a), запушена в backup, старая база `cf-base-v2.25.3-final` (a0d462e5). `rebase.sh --check` PASS, 8 из 10 касаний, jest фабрики 256/256, tsc backend и orchestrator 0 ошибок. Ревью Sol: 3 находки классификации дописаны в FACTORY-PATCHES 16 (LeadJourney вне guard, id восстановления IG 2207051, `linkedin-page`). Исполнитель: Sonnet (2 попытки Sol упали на среде: частичный клон, песочница без записи в `.git`). `cf` не двигал: переведу после стенда.
 - 2026-12-14 Мост в legacy autopost: движок перешёл на апрув v2 (11.12), мост теперь отказывает явно до любой записи (DECISIONS 2026-12-14). Попытка писать апрувы v2 отвергнута после ревью Sol (5 P1), лежит в `wt/bridge-v2`. `tests/test_bridge_legacy.py` 71 passed на S2, включая контракт с настоящим движком.
 - 2026-12-14 Скилл verify-content-factory (`.claude/skills/verify-content-factory/`, коммит d0ee0d8). Прогон 06:57 UTC: RESULT OK, 1837 passed на S3, 31 снимок админки, BM00 PASS, прод Postiz 307. Ревью Sol 2 круга, 7 находок исправлено. Попутно: тесты на реальных оригиналах WWG переведены на `~/media/wwg/icloud-20261104` (5 passed на S2).
