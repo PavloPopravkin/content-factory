@@ -37,7 +37,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, model_validator
 
-from .models import Model, new_id
+from .models import IMPORTED_DELIVERY_PREFIX, Model, new_id
 from .storage import Store, utc_text
 
 STEP_OF_METHOD = {"post": "send", "postPending": "send", "finalizePost": "finalize", "comment": "comment"}
@@ -143,11 +143,29 @@ def continues(row: sqlite3.Row) -> bool:
     return row["step"] == "finalize" and row["state"] == "published" and row["continuation"] in ("pending", "ready")
 
 
+_LATE_EFFECT = """a.state='unknown' AND a.reported_at IS NOT NULL
+    AND (a.superseded_by IS NOT NULL OR a.reported_at >= a.lease_until)"""
+
+
 def late_effect(store: Store, tenant_slug: str, post_id: str) -> bool:
     """A late report left an effect unresolved. It applies to the whole post, including an already reserved finalize."""
-    return store.db.execute("""SELECT 1 FROM guard_attempt WHERE tenant_slug=? AND postiz_post_id=?
-        AND state='unknown' AND reported_at IS NOT NULL AND (superseded_by IS NOT NULL OR reported_at >= lease_until)
+    return store.db.execute(f"""SELECT 1 FROM guard_attempt a WHERE a.tenant_slug=? AND a.postiz_post_id=?
+        AND {_LATE_EFFECT}
         LIMIT 1""", (tenant_slug, post_id)).fetchone() is not None
+
+
+def terminal_deliveries_with_late_effect(store: Store, tenant_slug: str) -> list[sqlite3.Row]:
+    """Terminal Postiz deliveries whose own post has a persisted late effect."""
+    return store.db.execute(f"""SELECT d.id,d.slot_id,d.state,json_extract(d.external_ids,'$.post_id') AS postiz_post_id
+        FROM delivery d JOIN channel c ON c.tenant_slug=d.tenant_slug AND c.id=d.channel_id
+        WHERE d.tenant_slug=? AND d.state IN ('published','failed')
+          AND json_extract(c.config,'$.publisher')='postiz'
+          AND substr(d.delivery_key,1,?)<>?
+          AND EXISTS (
+              SELECT 1 FROM guard_attempt a WHERE a.tenant_slug=d.tenant_slug
+                AND a.slot_id=d.slot_id AND a.channel_id=d.channel_id
+                AND a.postiz_post_id=json_extract(d.external_ids,'$.post_id') AND {_LATE_EFFECT}
+          )""", (tenant_slug, len(IMPORTED_DELIVERY_PREFIX), IMPORTED_DELIVERY_PREFIX)).fetchall()
 
 
 # --- writing it (inside the caller's BEGIN IMMEDIATE) -------------------------------------------------------------
@@ -267,9 +285,9 @@ def derive_state(asked: Sequence[sqlite3.Row], report: ReportRequest, *, late: b
         return "unknown"
     if late and any(s.seq in allowed and s.outcome in ("throttled", "denied") and left(s) for s in report.steps):
         return "unknown"
-    # An ID or release proves an object exists. An allowed success is needed to attribute it to this attempt.
+    # An ID or release needs a timely report and an allowed success to attribute it to this attempt.
     has_external_object = report.release is not None or bool(report.releases) or any(s.ids for s in report.steps)
-    if (has_external_object and "ok" not in seen) or (report.continuation is not None and not allowed):
+    if (has_external_object and (late or "ok" not in seen)) or (report.continuation is not None and not allowed):
         return "unknown"
     if "ok" in seen:
         clean = (all(o in ("ok", "throttled") for o in seen) and report.result == "ok"

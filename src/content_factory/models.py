@@ -133,6 +133,14 @@ class Slot(Model):
         return self
 
 
+# Factory delivery keys start with a tenant slug, which cannot contain '!'.
+IMPORTED_DELIVERY_PREFIX = "!legacy:"
+
+
+def is_imported_delivery_key(key: str) -> bool:
+    return key.startswith(IMPORTED_DELIVERY_PREFIX)
+
+
 class Delivery(Model):
     id: str = Field(default_factory=new_id)
     tenant_slug: str

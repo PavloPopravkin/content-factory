@@ -15,7 +15,7 @@ import httpx
 
 from content_factory.admission import link_post
 from content_factory.api.policy import create_app, sign_request, sign_response
-from content_factory.models import Asset, Slot
+from content_factory.models import Asset, Result, Slot, State
 from content_factory.storage import Store
 
 SECRET = "k" * 40                       # CF_POLICY_HMAC_SECRET, the platform key
@@ -169,7 +169,7 @@ class World:
 
 
 def build_world(store, tenant, tmp_path, *, now=WED, channel_type="ig", kind="post", settings=None, delivery=True,
-                media=True, media_kind="photo") -> World:
+                media=True, media_kind="photo", linked=True) -> World:
     tenant.postiz_org_id, tenant.postiz_api_key_ref = ORG, "POSTIZ_KEY"
     channel = tenant.channels[0]
     channel.type, channel.publisher, channel.external_id = channel_type, "postiz", "integ-1"
@@ -183,9 +183,11 @@ def build_world(store, tenant, tmp_path, *, now=WED, channel_type="ig", kind="po
     slot = Slot(tenant_slug=tenant.slug, at=now - timedelta(minutes=5), kind=kind, channel_ids=[channel.id],
                 caption="Hello", media_ids=[asset.id] if media else [])
     store.add_slot(slot)
-    link_post(store, tenant.slug, slot.id, channel.id, POST, ["/uploads/p.jpg"] if media else [])
+    if linked:
+        link_post(store, tenant.slug, slot.id, channel.id, POST, ["/uploads/p.jpg"] if media else [])
     if delivery:
-        store.begin_delivery(slot, channel.id, at=now)
+        started = store.begin_delivery(slot, channel.id, at=now)
+        store.checkpoint(started, Result(state=State.SUBMITTING, external_ids={"post_id": POST, "stage": "promoting"}))
     return World(store, tenant, slot, asset, Clock(now), Clock(now), tmp_path)
 
 

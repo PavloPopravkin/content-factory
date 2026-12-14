@@ -37,10 +37,10 @@ bash .claude/skills/verify-content-factory/run.sh tests stand # диагност
 
 Доказательства: `.cf/verify/<UTC>/` (pytest.log, stand.log, fork.log, `screens/*.png`). Папка `.cf/` вне git. При правке вёрстки или новой странице открой глазами `screens/<экран>-390.png` затронутого экрана. При редизайне открой и 1700.
 
-Тесты с настоящими оригиналами WWG (`test_derivatives.py::test_real_wwg_originals_*`) и настоящим legacy-движком (`test_bridge_legacy.py::test_real_engine_contract`) на S3 пропускаются: файлы есть только на S2. Правка derivatives или моста: прогони их на S2 точечно через `heavy`:
+Тесты с настоящими оригиналами WWG (`test_derivatives.py::test_real_wwg_originals_*`) и настоящим legacy-движком (`test_bridge_legacy.py::test_real_engine_contract`) на S3 пропускаются: файлы есть только на S2. Правка derivatives или моста: прогони их на S2 точечно через `heavy`. Временные файлы вне `/mnt/s3-cold`: там pytest идёт в 10 раз медленнее.
 
 ```bash
-heavy .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_derivatives.py::test_real_wwg_originals_read_only_copied_before_processing tests/test_bridge_legacy.py::test_real_engine_contract
+heavy .venv/bin/python -m pytest -q -p no:cacheprovider --basetemp="$(mktemp -d)" tests/test_derivatives.py::test_real_wwg_originals_read_only_copied_before_processing tests/test_bridge_legacy.py::test_real_engine_contract
 ```
 
 ## До и после выката

@@ -35,7 +35,7 @@ from .config import Tenant
 from .guard_journal import LEASE, STEP_OF_METHOD
 from .models import ActivePublisher, Asset, Kind, Model, Slot, new_id
 from .planner import admit as plan_admit
-from .publishers.postiz import PROVIDERS
+from .publishers.postiz import PROMOTION_REJECTED, PROMOTION_STAGES, PROVIDERS
 from .shabbat import Code, Verdict, check as shabbat_check
 from .storage import Store, media_digest, payload_hash, utc_text
 
@@ -287,16 +287,22 @@ def _owner_reasons(store: Store, tenant: str, channel_id: str) -> list[str]:
     return [] if owner == ActivePublisher.FACTORY else [f"channel_owner:{owner.value}"]
 
 
-def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, step: str, media: Sequence[Asset],
-                now: datetime) -> list[str]:
+def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, post_id: str, step: str,
+                media: Sequence[Asset], now: datetime) -> list[str]:
     """What can change between two HTTP requests of one attempt, checked before EACH of them (MANIFEST: Shabbat,
     approval and limits before every publishing request): the Shabbat window and lead, the owner of the channel,
-    and the planner (approval of the current version, caps, gap, working hours, blackout, cancel, missed).
+    the promotion evidence, and the planner (approval, caps, gap, working hours, blackout, cancel, missed).
     Runs inside the caller's BEGIN IMMEDIATE, on the decision clock."""
-    # A linked draft alone does not mean the factory started delivery. Its immutable identity is sufficient here.
-    started = store.db.execute("SELECT 1 FROM delivery WHERE tenant_slug=? AND slot_id=? AND channel_id=?",
-                               (tenant.slug, slot.id, channel_id)).fetchone()
-    reasons = [] if started else ["delivery_missing"]
+    row = store.db.execute("SELECT external_ids FROM delivery WHERE tenant_slug=? AND slot_id=? AND channel_id=?",
+                           (tenant.slug, slot.id, channel_id)).fetchone()
+    reasons = []
+    if row is None:
+        reasons.append("delivery_missing")
+    else:
+        ids = json.loads(row["external_ids"])
+        if (not isinstance(ids, dict) or ids.get("post_id") != post_id or ids.get("stage") not in PROMOTION_STAGES
+                or ids.get(PROMOTION_REJECTED, False) is not False):
+            reasons.append("promotion_unproven")
     reasons += _shabbat(now, tenant, step, media)
     reasons += _owner_reasons(store, tenant.slug, channel_id)
     candidate = slot.model_copy(update={"at": now, "channel_ids": [channel_id]})
@@ -416,7 +422,7 @@ def _settle(store: Store, tenant: Tenant, request: ReserveRequest, clock: Callab
         if (store.get_slot(tenant.slug, slot.id) != slot or store.media(slot) != media
                 or store.payload(slot, media=media) != expected or _links(store, post_id) != links):
             reasons.append("slot_changed")
-        reasons += _live_rules(store, tenant, slot, channel_id, step, media, now)
+        reasons += _live_rules(store, tenant, slot, channel_id, post_id, step, media, now)
         if step == "send" and now - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
             reasons.append("max_lateness")  # a late START is refused; a finalize continues what started in time
         reasons += guard_journal.fence_reasons(store, tenant.slug, post_id, step, now)
@@ -459,7 +465,7 @@ def decide_step(store: Store, tenants: Mapping[str, Tenant], request: StepReques
 
     The rules of the reservation that can change between two requests run again here, the same code as `decide`:
     the approval is re-checked against the files (`Store.check_approval`), the content hash of the slot is taken
-    again and compared with the reserved one, and `_live_rules` re-runs Shabbat, owner and the planner.
+    again and compared with the reserved one, and `_live_rules` rechecks promotion, Shabbat, owner and the planner.
 
     Everything the database holds (slot, approval columns and record, asset rows, channel config) is read INSIDE the
     BEGIN IMMEDIATE that journals the step: a write committed after any earlier read cannot slip past (Sol A2). Only
@@ -492,7 +498,8 @@ def decide_step(store: Store, tenants: Mapping[str, Tenant], request: StepReques
                 fresh.approved_version != fresh.version or fresh.approved_hash != row["approved_hash"]
                 or current_hash != fresh.approved_hash or not store._journaled(fresh)):
             reasons.append("approval_withdrawn")  # withdrawn, reset (other bytes), or no longer covering the payload
-        reasons += [r for r in _live_rules(store, tenant, fresh, row["channel_id"], row["step"], media, now)
+        reasons += [r for r in _live_rules(store, tenant, fresh, row["channel_id"], row["postiz_post_id"],
+                                          row["step"], media, now)
                     if r not in reasons]
         allowed = not reasons
         guard_journal.journal_step(store, row, seq=request.seq, method=request.request.method,
@@ -587,14 +594,14 @@ def link_post(store: Store, tenant: str, slot_id: str, channel_id: str, postiz_p
     The factory calls it BEFORE the Postiz workflow can start. Calling it again for the same post replaces the
     media paths (a draft re-upload); a second post for the same slot x channel is refused.
     """
-    slot = store.get_slot(tenant, slot_id)
-    if channel_id not in slot.channel_ids:
-        raise ValueError(f"slot {slot_id} does not target channel {channel_id}")
-    if len(media_paths) != len(slot.media_ids) or any(not p for p in media_paths):
-        raise ValueError("one non-empty Postiz media path per slot asset is required")
     try:
         with store.db:
             store.db.execute("BEGIN IMMEDIATE")
+            slot = store.get_slot(tenant, slot_id)
+            if channel_id not in slot.channel_ids:
+                raise ValueError(f"slot {slot_id} does not target channel {channel_id}")
+            if len(media_paths) != len(slot.media_ids) or any(not p for p in media_paths):
+                raise ValueError("one non-empty Postiz media path per slot asset is required")
             row = store.db.execute("SELECT postiz_post_id FROM postiz_post WHERE tenant_slug=? AND slot_id=? AND channel_id=?",
                                    (tenant, slot_id, channel_id)).fetchone()
             if row is None:

@@ -13,12 +13,14 @@ import shutil
 import sqlite3
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from content_factory.admission import link_post, postiz_wire_settings
 from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.models import ActivePublisher, Asset, Result, Slot, State
-from content_factory.publishers.postiz import PROVIDERS, PostizPublisher
+from content_factory.publishers.postiz import PROVIDERS
+from content_factory.scheduler import tick
 from content_factory.shabbat import check as shabbat_check
 from content_factory.storage import Store, Via
 from guardkit import (KEYS, ORG, ORG_KEY, OTHER_KEY, OTHER_ORG, PHOTO_SHA, POST, SECRET, WED, build_world, rows,
@@ -426,6 +428,29 @@ def test_a_post_the_factory_never_promoted_is_denied(store, tenant, tmp_path):
     assert world.reasons() == ["delivery_missing"]
 
 
+@pytest.mark.parametrize("ids", [
+    {},
+    {"post_id": POST, "stage": "draft"},
+    {"post_id": POST, "stage": "verified"},
+    {"post_id": "different-post", "stage": "promoted"},
+    {"post_id": POST, "stage": "promoting", "promotion_rejected": True},
+], ids=["empty", "draft", "verified", "wrong-post", "rejected"])
+def test_a_delivery_row_without_matching_promotion_evidence_is_denied(store, tenant, tmp_path, ids):
+    world = build_world(store, tenant, tmp_path, delivery=False)
+    delivery = store.begin_delivery(world.slot, world.slot.channel_ids[0], at=WED)
+    store.checkpoint(delivery, Result(state=State.SUBMITTING, external_ids=ids))
+    assert world.reasons() == ["promotion_unproven"]
+    assert world.attempts() == []
+
+
+def test_step_rechecks_promotion_for_the_reserved_post(world):
+    attempt = world.reserved()
+    assert world.step(attempt, 1).status_code == 200
+    [delivery] = world.store.deliveries(world.tenant.slug, world.slot.id)
+    world.store.checkpoint(delivery, Result(state=State.FAILED, external_ids={"promotion_rejected": True}))
+    assert world.step_reasons(attempt, 2, prev="ok") == ["promotion_unproven"]
+
+
 @pytest.mark.parametrize("make", [
     lambda s, d: s.checkpoint(d, Result(state=State.PUBLISHED)),
     lambda s, d: s.checkpoint(d, Result(state=State.UNKNOWN, error="lost")),
@@ -557,29 +582,130 @@ def test_postiz_media_relinked_between_hash_and_commit_is_not_admitted(world, mo
 
 # --- the contract with the real adapter -------------------------------------------------------------------------
 
+def postiz_tick_world(store, tenant, tmp_path, respx_mock, monkeypatch, **options):
+    world = build_world(store, tenant, tmp_path, delivery=False, linked=False, **options)
+    channel = tenant.channels[0]
+    monkeypatch.setenv(channel.secret_ref, ORG_KEY)
+    monkeypatch.setenv("CF_POSTIZ_URL", "https://postiz.test")
+    monkeypatch.setenv("CF_POSTIZ_API_LIMIT", "30")
+    return world, FakePostiz(respx_mock, {channel.external_id: PROVIDERS[channel.type]}, WED)
+
+
+def reserve_uploaded(world, fake, post):
+    # Provider arguments model the last state-neutral update and carry the actual Postiz id and upload paths.
+    sent = fake.requests("POST", "/posts")[-1].body["posts"][0]
+    value = sent["value"][0]
+    return world.reserve(settings=sent["settings"], text=value["content"],
+                         facts={"id": post["id"], "state": post["state"]},
+                         publish_date=post["publishDate"], integration_id=sent["integration"]["id"],
+                         provider=sent["settings"]["__type"],
+                         media=[{"type": "image", "path": image["path"]} for image in value["image"]])
+
+
 @pytest.mark.parametrize("channel_type,kind,settings", [
     ("ig", "post", {}), ("ig", "story", {}), ("fb_page", "post", {}), ("tg_channel", "post", {}),
     ("yt", "post", {"title": "T", "type": "public"}), ("tiktok", "post", {"content_posting_method": "DIRECT_POST"}),
     ("ig", "post", {"collaborators": [{"label": "a"}]}),
 ])
-def test_what_the_real_adapter_sends_is_what_admit_expects(store, tenant, tmp_path, respx_mock, client,
+def test_what_the_real_adapter_sends_is_what_admit_expects(store, tenant, tmp_path, respx_mock, client, monkeypatch,
                                                            channel_type, kind, settings):
-    world = build_world(store, tenant, tmp_path, channel_type=channel_type, kind=kind, settings=settings, delivery=False)
-    channel = tenant.channels[0]
-    delivery = store.begin_delivery(world.slot, channel.id, at=WED)
-    fake = FakePostiz(respx_mock, {channel.external_id: PROVIDERS[channel_type]}, WED)
-    PostizPublisher(client, "key", "https://postiz.test", gate=lambda: None, checkpoint=lambda result: None).publish(
-        delivery, world.slot, channel, store.media(world.slot))
-    # Postiz promotes the post exactly as the last state-neutral update left it: that is what its guard will read.
-    sent = fake.requests("POST", "/posts")[-1].body["posts"][0]
-    assert sent["settings"] == postiz_wire_settings(channel_type, settings, kind)
-    paths = [i["path"] for i in sent["value"][0]["image"]]
-    # Until the adapter links the post itself (DEBT), the test links what the adapter uploaded.
-    link_post(store, tenant.slug, world.slot.id, channel.id, POST, paths)
-    response = world.reserve(settings=sent["settings"], text=sent["value"][0]["content"],
-                             integration_id=sent["integration"]["id"], provider=PROVIDERS[channel_type],
-                             media=[{"type": "image", "path": path} for path in paths])
-    assert response.status_code == 200, response.text
+    world, fake = postiz_tick_world(store, tenant, tmp_path, respx_mock, monkeypatch,
+                                   channel_type=channel_type, kind=kind, settings=settings)
+
+    def at_workflow_start(post):
+        response = reserve_uploaded(world, fake, post)
+        assert response.status_code == 200, response.text
+        step = world.step(response.json()["attempt_id"], 1)
+        assert step.status_code == 200, step.text
+
+    fake.on_workflow_start = at_workflow_start
+    assert tick(store, tenant, clock=world.clock, client=client).accepted == 1
+    [post] = fake.posts.values()
+    assert json.loads(post["settings"]) == postiz_wire_settings(channel_type, settings, kind)
+    assert world.attempts() == [("send", "in_flight")]
+    [delivery] = store.deliveries(tenant.slug, world.slot.id)
+    assert delivery.external_ids["stage"] == "promoted"
+    assert rows(store, "SELECT postiz_post_id, tenant_slug, slot_id, channel_id FROM postiz_post") == [{
+        "postiz_post_id": post["id"], "tenant_slug": tenant.slug, "slot_id": world.slot.id,
+        "channel_id": tenant.channels[0].id,
+    }]
+    assert rows(store, "SELECT asset_id, media_path FROM postiz_post_media") == [
+        {"asset_id": world.asset.id, "media_path": post["image"][0]["path"]}]
+
+
+def test_failed_policy_mapping_blocks_the_schedule_put(store, tenant, tmp_path, respx_mock, client, monkeypatch):
+    world, fake = postiz_tick_world(store, tenant, tmp_path, respx_mock, monkeypatch)
+    with store.db:
+        store.db.execute("""CREATE TRIGGER fail_mapping BEFORE INSERT ON postiz_post
+                           BEGIN SELECT RAISE(ABORT, 'mapping write failed'); END""")
+    assert tick(store, tenant, clock=world.clock, client=client).unknown == 1
+    [post] = fake.posts.values()
+    assert fake.requests("PUT", ".*") == []
+    assert reserve_uploaded(world, fake, post).json()["reasons"] == ["unknown_post"]
+
+
+def test_failed_promoting_checkpoint_blocks_the_schedule_put(store, tenant, tmp_path, respx_mock, client, monkeypatch):
+    world, fake = postiz_tick_world(store, tenant, tmp_path, respx_mock, monkeypatch)
+    with store.db:
+        store.db.execute("""CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF external_ids ON delivery
+                           WHEN json_extract(NEW.external_ids, '$.stage') = 'promoting'
+                           BEGIN SELECT RAISE(ABORT, 'promoting checkpoint failed'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="promoting checkpoint failed"):
+        tick(store, tenant, clock=world.clock, client=client)
+    [post] = fake.posts.values()
+    assert fake.requests("PUT", ".*") == []
+    assert reserve_uploaded(world, fake, post).json()["reasons"] == ["promotion_unproven"]
+
+
+def test_last_gate_refusal_revokes_promotion(store, tenant, tmp_path, respx_mock, client, monkeypatch):
+    world, fake = postiz_tick_world(store, tenant, tmp_path, respx_mock, monkeypatch)
+    tick_at = WED
+    save = store.checkpoint
+
+    def checkpoint(delivery, result):
+        nonlocal tick_at
+        save(delivery, result)
+        if result.external_ids.get("stage") == "promoting":
+            tick_at += timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+
+    monkeypatch.setattr(store, "checkpoint", checkpoint)
+    assert tick(store, tenant, clock=lambda: tick_at, client=client).failed == 1
+    [post] = fake.posts.values()
+    assert fake.requests("PUT", ".*") == []
+    assert reserve_uploaded(world, fake, post).json()["reasons"] == ["promotion_unproven"]
+
+
+@pytest.mark.parametrize("status,expected", [(400, State.FAILED), (502, State.UNKNOWN)])
+def test_schedule_response_controls_promotion_evidence(store, tenant, tmp_path, respx_mock, client, monkeypatch,
+                                                       status, expected):
+    world, fake = postiz_tick_world(store, tenant, tmp_path, respx_mock, monkeypatch)
+    fake.fail("PUT", "/status", response=httpx.Response(status, json={}), after_effect=status == 502)
+    tick(store, tenant, clock=world.clock, client=client)
+    [post] = fake.posts.values()
+    [delivery] = store.deliveries(tenant.slug, world.slot.id)
+    assert delivery.state == expected and delivery.external_ids["stage"] == "promoting"
+    response = reserve_uploaded(world, fake, post)
+    if status == 400:
+        assert delivery.external_ids["promotion_rejected"] is True
+        assert response.status_code == 403 and response.json()["reasons"] == ["promotion_unproven"]
+    else:
+        assert delivery.external_ids["promotion_rejected"] is False
+        assert response.status_code == 200, response.text
+
+
+def test_throttled_schedule_revokes_promotion_and_retries_the_linked_draft(
+        store, tenant, tmp_path, respx_mock, client, monkeypatch):
+    world, fake = postiz_tick_world(store, tenant, tmp_path, respx_mock, monkeypatch)
+    fake.fail("PUT", "/status", response=httpx.Response(429, json={}))
+    assert tick(store, tenant, clock=world.clock, client=client).deferred == 1
+    [post] = fake.posts.values()
+    assert reserve_uploaded(world, fake, post).json()["reasons"] == ["promotion_unproven"]
+    old_paths = [image["path"] for image in post["image"]]
+    world.clock.at += timedelta(minutes=3)
+    assert tick(store, tenant, clock=world.clock, client=client).accepted == 1
+    assert fake.workflows == [post["id"]] and fake.post_types() == ["draft", "update", "update"]
+    assert [image["path"] for image in post["image"]] != old_paths
+    assert reserve_uploaded(world, fake, post).status_code == 200
 
 
 # --- link_post --------------------------------------------------------------------------------------------------

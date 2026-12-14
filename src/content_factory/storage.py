@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -47,6 +47,16 @@ class ApprovalError(ValueError):
 
 class ApprovalDenied(ApprovalError):
     """The actor or channel is not allowed to approve for this tenant; recorded in the event log."""
+
+
+class LegacyOwnershipError(ValueError):
+    """A planned legacy slot includes a channel outside legacy ownership."""
+
+
+def require_legacy_publishers(owners: Iterable[ActivePublisher], importer: str) -> None:
+    expected = ActivePublisher(f"legacy_{importer}")
+    if any(owner != expected for owner in owners):
+        raise LegacyOwnershipError(f"planned import requires legacy-owned channels for {importer} ({expected})")
 
 
 class ApprovalChallenge(Model):
@@ -206,12 +216,16 @@ class Store:
                 self.db.execute("""INSERT INTO tenant(tenant_slug,name,config,postiz_org_id,postiz_api_key_ref)
                     VALUES(?,?,?,?,?) ON CONFLICT(tenant_slug) DO UPDATE SET name=excluded.name,
                     config=excluded.config,postiz_org_id=excluded.postiz_org_id,
-                    postiz_api_key_ref=excluded.postiz_api_key_ref""",
+                    postiz_api_key_ref=excluded.postiz_api_key_ref
+                    WHERE tenant.name IS NOT excluded.name OR tenant.config IS NOT excluded.config
+                        OR tenant.postiz_org_id IS NOT excluded.postiz_org_id
+                        OR tenant.postiz_api_key_ref IS NOT excluded.postiz_api_key_ref""",
                     (tenant.slug, tenant.name, tenant.model_dump_json(by_alias=True, exclude=snapshot),
                      tenant.postiz_org_id, tenant.postiz_api_key_ref))
                 for channel in tenant.channels:
                     self.db.execute("""INSERT INTO channel(tenant_slug,id,config,active_publisher) VALUES(?,?,?,?)
-                        ON CONFLICT(tenant_slug,id) DO UPDATE SET config=excluded.config""",
+                        ON CONFLICT(tenant_slug,id) DO UPDATE SET config=excluded.config
+                        WHERE channel.config IS NOT excluded.config""",
                                     (tenant.slug, channel.id, channel.model_dump_json(exclude={"active_publisher"}),
                                      channel.active_publisher))
         except sqlite3.IntegrityError as exc:
@@ -370,19 +384,57 @@ class Store:
     def add_slot(self, slot: Slot) -> None:
         if any(a.origin == AssetOrigin.HISTORY for a in self.media(slot)):
             raise ValueError("history assets record past posts and cannot be published")
+        with self.db:
+            self._insert_slot(slot)
+
+    def _insert_slot(self, slot: Slot) -> None:
         registered = {r[0] for r in self.db.execute("SELECT id FROM channel WHERE tenant_slug=?", (slot.tenant_slug,))}
         if not set(slot.channel_ids) <= registered:
             raise ValueError("slot references a channel outside its tenant")
+        self.db.execute("""INSERT INTO slot(id,tenant_slug,at,kind,caption,version,approved_version,cancelled)
+            VALUES(?,?,?,?,?,?,?,?)""",
+                        (slot.id, slot.tenant_slug, utc_text(slot.at), slot.kind, slot.caption,
+                         slot.version, slot.approved_version, slot.cancelled))
+        self.db.executemany("INSERT INTO slot_channel VALUES(?,?,?)",
+                            [(slot.tenant_slug, slot.id, c) for c in slot.channel_ids])
+        self.db.executemany("INSERT INTO slot_asset VALUES(?,?,?,?)",
+                            [(slot.tenant_slug, slot.id, a, i) for i, a in enumerate(slot.media_ids)])
+        self._event(slot.tenant_slug, "slot_added", slot_id=slot.id)
+
+    def import_legacy_slot(self, slot: Slot, assets: list[Asset], deliveries: list[tuple[Delivery, list[Part]]],
+                           *, importer: str, details: dict[str, Any]) -> bool:
+        """Insert one legacy slot and its evidence atomically. Imported approvals are audit entries."""
+        tenant = slot.tenant_slug
         with self.db:
-            self.db.execute("""INSERT INTO slot(id,tenant_slug,at,kind,caption,version,approved_version,cancelled)
-                VALUES(?,?,?,?,?,?,?,?)""",
-                            (slot.id, slot.tenant_slug, utc_text(slot.at), slot.kind, slot.caption,
-                             slot.version, slot.approved_version, slot.cancelled))
-            self.db.executemany("INSERT INTO slot_channel VALUES(?,?,?)",
-                                [(slot.tenant_slug, slot.id, c) for c in slot.channel_ids])
-            self.db.executemany("INSERT INTO slot_asset VALUES(?,?,?,?)",
-                                [(slot.tenant_slug, slot.id, a, i) for i, a in enumerate(slot.media_ids)])
-            self._event(slot.tenant_slug, "slot_added", slot_id=slot.id)
+            self.db.execute("BEGIN IMMEDIATE")
+            if not deliveries:
+                require_legacy_publishers(
+                    (self.active_publisher(tenant, channel) for channel in slot.channel_ids), importer)
+            if self.db.execute("SELECT 1 FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot.id)).fetchone():
+                return False
+            if slot.approved_version is not None or any(asset.tenant_slug != tenant for asset in assets):
+                raise ValueError("legacy slot must be unpromoted and reference assets from its tenant")
+            if deliveries and {delivery.channel_id for delivery, _ in deliveries} != set(slot.channel_ids):
+                raise ValueError("legacy history must have a delivery fence for every channel")
+            self.db.executemany("INSERT INTO asset VALUES(?,?,?)",
+                                [(asset.id, tenant, asset.model_dump_json()) for asset in assets])
+            self._insert_slot(slot)
+            for delivery, parts in deliveries:
+                if (delivery.tenant_slug, delivery.slot_id) != (tenant, slot.id):
+                    raise ValueError("legacy delivery tenant/slot mismatch")
+                self._insert_delivery(delivery)
+                self._insert_parts(delivery, parts)
+            self._event(tenant, "legacy_slot_imported", slot_id=slot.id, details=details)
+            if not deliveries:
+                actor = f"import:{importer}"
+                now = datetime.now(timezone.utc)
+                fingerprint = self.content_hash(slot, media=assets)
+                self.db.execute("INSERT INTO approval VALUES(?,?,?,?,?,?,?,?,?)",
+                                (new_id(), tenant, slot.id, slot.version, fingerprint, actor, Via.IMPORT,
+                                 None, utc_text(now)))
+                self._event(tenant, "legacy_approval_imported", slot_id=slot.id,
+                            details={"actor": actor, "via": Via.IMPORT, "reason": "legacy approval"})
+        return True
 
     def get_slot(self, tenant: str, slot_id: str) -> Slot:
         row = self.db.execute("SELECT * FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot_id)).fetchone()
@@ -646,13 +698,14 @@ class Store:
                 DO UPDATE SET tokens=excluded.tokens,updated_at=excluded.updated_at""",
                 (scope, tenant, tokens, utc_text(at)))
 
-    def retry_delivery(self, delivery: Delivery, *, at: datetime) -> Delivery:
+    def retry_delivery(self, delivery: Delivery, *, at: datetime, keep_external_ids: bool = False) -> Delivery:
         # Only an explicit effect-free deferral is retryable. Keep the same unique fence.
         with self.db:
             changed = self.db.execute("""UPDATE delivery SET state='submitting',attempts=attempts+1,
-                next_attempt_at=NULL,error=NULL,external_ids='{}',created_at=?
+                next_attempt_at=NULL,error=NULL,external_ids=CASE WHEN ? THEN external_ids ELSE '{}' END,created_at=?
                 WHERE tenant_slug=? AND id=? AND state='deferred'
-                AND next_attempt_at<=?""", (utc_text(at), delivery.tenant_slug, delivery.id, utc_text(at))).rowcount
+                AND next_attempt_at<=?""",
+                (keep_external_ids, utc_text(at), delivery.tenant_slug, delivery.id, utc_text(at))).rowcount
             if not changed:
                 raise ValueError("delivery is not due for retry")
             self._event(delivery.tenant_slug, "retry_submitting", slot_id=delivery.slot_id, delivery_id=delivery.id)
@@ -703,12 +756,24 @@ class Store:
                             delivery_key=f"{slot.tenant_slug}:{slot.id}:v{slot.version}:{channel_id}",
                             created_at=at or datetime.now(timezone.utc))
         with self.db:
-            self.db.execute("""INSERT INTO delivery(id,tenant_slug,slot_id,channel_id,state,attempts,external_ids,error,delivery_key,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                            (delivery.id, delivery.tenant_slug, slot.id, channel_id, delivery.state,
-                             delivery.attempts, "{}", None, delivery.delivery_key, utc_text(delivery.created_at)))
+            self._insert_delivery(delivery)
             self._event(slot.tenant_slug, "submitting", slot_id=slot.id, delivery_id=delivery.id)
         return delivery
+
+    def _insert_delivery(self, delivery: Delivery) -> None:
+        self.db.execute("""INSERT INTO delivery(id,tenant_slug,slot_id,channel_id,state,attempts,external_ids,error,
+            delivery_key,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (delivery.id, delivery.tenant_slug, delivery.slot_id, delivery.channel_id, delivery.state,
+                         delivery.attempts, json.dumps(delivery.external_ids), delivery.error, delivery.delivery_key,
+                         utc_text(delivery.created_at)))
+
+    def _insert_parts(self, delivery: Delivery, parts: list[Part]) -> None:
+        for part in parts:
+            if (part.tenant_slug, part.delivery_id) != (delivery.tenant_slug, delivery.id):
+                raise ValueError("part tenant/delivery mismatch")
+            self.db.execute("""INSERT INTO part VALUES(?,?,?,?,?,?)
+                ON CONFLICT(tenant_slug,delivery_id,kind,external_id) DO NOTHING""",
+                            (part.id, part.tenant_slug, part.delivery_id, part.kind, part.external_id, part.url))
 
     def checkpoint(self, delivery: Delivery, result: Result) -> None:
         if result.state == State.DEFERRED:
@@ -728,10 +793,7 @@ class Store:
         with self.db:
             self.db.execute("UPDATE delivery SET state=?,external_ids=?,error=? WHERE tenant_slug=? AND id=?",
                             (result.state, json.dumps(merged), result.error, delivery.tenant_slug, delivery.id))
-            for part in result.parts:
-                self.db.execute("""INSERT INTO part VALUES(?,?,?,?,?,?)
-                    ON CONFLICT(tenant_slug,delivery_id,kind,external_id) DO NOTHING""",
-                    (part.id, part.tenant_slug, part.delivery_id, part.kind, part.external_id, part.url))
+            self._insert_parts(delivery, result.parts)
             self._event(delivery.tenant_slug, result.state, slot_id=delivery.slot_id,
                         delivery_id=delivery.id, details={"error": result.error, "external_ids": merged})
         delivery.external_ids = merged

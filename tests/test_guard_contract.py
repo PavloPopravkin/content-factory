@@ -15,7 +15,7 @@ import pytest
 from content_factory import guard_journal, scheduler
 from content_factory.admission import ReserveRequest, StepRequest, decide, decide_step, link_post
 from content_factory.api.policy import create_app, sign_request, sign_response
-from content_factory.models import ActivePublisher, Result, Slot, State
+from content_factory.models import IMPORTED_DELIVERY_PREFIX, ActivePublisher, Result, Slot, State
 from content_factory.publishers.postiz import PostizPublisher
 from content_factory.shabbat import check as shabbat_check
 from content_factory.storage import Store, Via
@@ -579,6 +579,38 @@ def test_a_late_report_frees_the_pair_only_if_nothing_left(world, step, state):
     assert (world.reserve().status_code == 200) is (state == "none")
 
 
+@pytest.mark.parametrize("offset,expected", [(-1, "published"), (0, "unknown"), (1, "unknown")],
+                         ids=["timely", "at_deadline", "after_deadline"])
+@pytest.mark.parametrize("continuation", ["pending", "ready"])
+@pytest.mark.parametrize("object_field,kind", [("ids", "step"), ("release", "post"), ("releases", "post")])
+def test_finalize_with_an_object_and_continuation_needs_a_timely_report(
+        world, offset, expected, continuation, object_field, kind):
+    published_send(world)
+    attempt = world.reserved(method="finalizePost")
+    assert world.step(attempt, 1).status_code == 200
+    late(world)
+    assert world.step(attempt, 2, prev="ok").status_code == 200
+    world.clock.at += timedelta(seconds=LEASE_S + offset)
+    steps = [{"seq": 1, "outcome": "ok"}, {"seq": 2, "outcome": "ok"}]
+    fields = {}
+    release = {"postId": "77", "releaseURL": "https://ig/p/77"}
+    if object_field == "ids":
+        steps[1]["ids"] = ["77"]
+    elif object_field == "release":
+        fields = {"release": release, "releases": []}
+    else:
+        fields = {"releases": [release]}
+    assert world.report(attempt, steps, continuation=continuation, **fields).json()["state"] == expected
+    [delivery] = world.store.deliveries(world.tenant.slug, world.slot.id)
+    assert [(p.kind, p.external_id) for p in world.store.parts(world.tenant.slug, delivery.id)] == [(kind, "77")]
+    next_finalize = world.reserve(method="finalizePost")
+    if expected == "unknown":
+        assert next_finalize.status_code == 403
+        assert next_finalize.json()["reasons"] == ["attempt_already_used"]
+    else:
+        assert next_finalize.status_code == 200
+
+
 # --- when two attempts may have acted, the pair is unknown whatever Postiz shows (round 3, item 5) -----------------------
 
 @pytest.mark.parametrize("method", ["post", "finalizePost"])
@@ -611,6 +643,88 @@ def test_when_both_attempts_may_have_acted_the_pair_is_unknown_whatever_postiz_s
     assert delivery.state == State.UNKNOWN and "late" in delivery.error
     assert {p.external_id for p in world.store.parts(world.tenant.slug, delivery.id)} >= {"77", "88"}
     assert world.reasons(method=method)[0] == "attempt_already_used"
+
+
+def test_tick_repairs_a_terminal_checkpoint_when_a_late_report_commits_after_the_reconcile_read(
+        world, client, respx_mock):
+    published_send(world)
+    attempt = world.reserved(method="finalizePost")
+    assert world.step(attempt, 1).status_code == 200
+    late(world)
+
+    def report_before_checkpoint():
+        assert world.report(attempt, [{"seq": 1, "outcome": "ok", "ids": ["77"]}],
+                            continuation="pending").json()["state"] == "unknown"
+        assert world.store.deliveries(world.tenant.slug)[0].state == State.ACCEPTED
+
+    delivery = reconcile_by_tick(world, client, respx_mock, "PUBLISHED", shown={"releaseId": "88"},
+                                 between=report_before_checkpoint)
+    assert delivery.state == State.UNKNOWN and "late effect" in delivery.error
+    assert delivery.external_ids == {"post_id": POST, "stage": "promoted", "release_id": "88"}
+    assert {(p.kind, p.external_id) for p in world.store.parts(world.tenant.slug, delivery.id)} == {
+        ("step", "77"), ("post", "88")}
+    assert rows(world.store, """SELECT event FROM event_log WHERE delivery_id=? ORDER BY rowid""", delivery.id)[-2:] == [
+        {"event": "published"}, {"event": "delivery_guard_late_effect"}]
+
+
+@pytest.mark.parametrize("postiz_state,terminal,shown", [
+    ("PUBLISHED", State.PUBLISHED, {"releaseId": "88"}),
+    ("ERROR", State.FAILED, {}),
+])
+def test_next_tick_repairs_a_late_report_after_a_previous_terminal_checkpoint(
+        world, client, respx_mock, postiz_state, terminal, shown):
+    attempt = world.reserved()
+    late(world)
+    before = reconcile_by_tick(world, client, respx_mock, postiz_state, shown=shown)
+    assert before.state == terminal
+    assert world.report(attempt, [], release={"postId": "77", "releaseURL": "https://ig/p/77"}).json()["state"] == "unknown"
+    [after_report] = world.store.deliveries(world.tenant.slug)
+    assert after_report == before
+
+    def unexpected_publisher(*args):
+        pytest.fail("the terminal-delivery sweep should neither reconcile nor send")
+
+    scheduler.tick(world.store, world.tenant, clock=world.clock, decision_clock=world.clock, client=client,
+                   factory=unexpected_publisher)
+    [repaired] = world.store.deliveries(world.tenant.slug)
+    assert repaired.state == State.UNKNOWN and "late effect" in repaired.error
+    assert repaired.external_ids == before.external_ids
+    assert {p.external_id for p in world.store.parts(world.tenant.slug, repaired.id)} == {"77", *shown.values()}
+    assert reconcile_by_tick(world, client, respx_mock, postiz_state, shown=shown).state == State.UNKNOWN
+    [event] = rows(world.store, "SELECT * FROM event_log WHERE event='delivery_guard_late_effect'")
+    assert (event["tenant_slug"], event["slot_id"], event["delivery_id"]) == (
+        repaired.tenant_slug, repaired.slot_id, repaired.id)
+    assert json.loads(event["details"])["previous_state"] == terminal
+
+
+@pytest.mark.parametrize("case", ["different_post", "different_slot", "different_publisher", "legacy_import",
+                                 "silence", "timely_unknown"])
+def test_terminal_sweep_requires_a_matching_persisted_late_effect(world, client, case):
+    attempt = world.reserved()
+    assert world.step(attempt, 1).status_code == 200
+    if case == "timely_unknown":
+        assert world.report(attempt, [{"seq": 1, "outcome": "ambiguous"}]).json()["state"] == "unknown"
+    else:
+        late(world)
+        if case != "silence":
+            assert world.report(attempt, [{"seq": 1, "outcome": "ok", "ids": ["77"]}]).json()["state"] == "unknown"
+    [delivery] = world.store.deliveries(world.tenant.slug)
+    ids = {"post_id": "other" if case == "different_post" else POST}
+    if case == "legacy_import":
+        with world.store.db:
+            world.store.db.execute("UPDATE delivery SET delivery_key=? WHERE tenant_slug=? AND id=?",
+                                   (IMPORTED_DELIVERY_PREFIX + delivery.delivery_key, delivery.tenant_slug, delivery.id))
+    elif case == "different_publisher":
+        world.tenant.channels[0].publisher = "dry"
+    elif case == "different_slot":
+        slot = world.slot.model_copy(update={"id": "other-slot", "at": world.slot.at + timedelta(days=1)})
+        world.store.add_slot(slot)
+        world.store.checkpoint(delivery, Result(state=State.PUBLISHED, external_ids={"post_id": "different-original"}))
+        delivery = world.store.begin_delivery(slot, delivery.channel_id, at=world.clock())
+    world.store.checkpoint(delivery, Result(state=State.PUBLISHED, external_ids=ids))
+    scheduler.tick(world.store, world.tenant, clock=world.clock, decision_clock=world.clock, client=client)
+    assert all(d.state == State.PUBLISHED for d in world.store.deliveries(world.tenant.slug))
+    assert not rows(world.store, "SELECT 1 FROM event_log WHERE event='delivery_guard_late_effect'")
 
 
 # --- the silence clock restarts at every allowed step (P2, round 2) ------------------------------------------------------
@@ -723,12 +837,12 @@ def test_ids_are_saved_per_step_at_once_and_survive_a_refused_next_step(store, t
     answer = world.report(attempt, [{"seq": 1, "outcome": "ok", "status": 200, "ids": ["101", "102", "103"]},
                                     {"seq": 2, "outcome": "denied", "reasons": ["shabbat_window"]}],
                           result="error", error_class="factory_denied")
-    assert answer.json()["state"] == "partial"
+    assert answer.json()["state"] == "unknown"                             # the IDs came after the last lease
     assert [json.loads(r["ids"] or "null") for r in rows(world.store, "SELECT ids FROM guard_step ORDER BY seq")] == [
         ["101", "102", "103"], None]
     [delivery] = world.store.deliveries(world.tenant.slug, world.slot.id)
     assert sorted(p.external_id for p in world.store.parts(world.tenant.slug, delivery.id)) == ["101", "102", "103"]
-    with pytest.raises(ValueError, match="public parts"):                 # a public partial is never deferred/retried
+    with pytest.raises(ValueError, match="public parts"):
         world.store.defer(delivery, at=world.clock() + timedelta(hours=1), error="retry")
 
 

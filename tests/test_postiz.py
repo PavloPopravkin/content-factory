@@ -35,6 +35,7 @@ def fake(respx_mock, now):
 def pub(client, **kwargs):
     kwargs.setdefault("gate", lambda: None)
     kwargs.setdefault("checkpoint", lambda result: None)  # explicit: an adapter without a journal refuses to publish
+    kwargs.setdefault("link_post", lambda slot, channel, post_id, paths: None)  # isolated publisher tests
     return PostizPublisher(client, "fake-key", "https://postiz.test", **kwargs)
 
 
@@ -196,7 +197,7 @@ def test_failed_journal_write_stops_before_promote(fake, client, delivery, slot,
     channel = setup(slot, tenant)
     (key, value), = fails_on.items()
 
-    def checkpoint(result):  # the disk fails the moment the mapping, or the promote marker, is to be written
+    def checkpoint(result):  # fail while journaling the draft id or the promotion stage
         if key in result.external_ids and value in (None, result.external_ids[key]):
             raise OSError("disk full")
 
@@ -205,6 +206,13 @@ def test_failed_journal_write_stops_before_promote(fake, client, delivery, slot,
         adapter.publish(delivery, slot, channel, [])
     assert fake.requests("PUT", ".*") == [] and fake.workflows == []
     assert all(p["state"] == "DRAFT" for p in fake.posts.values())
+
+
+def test_publish_needs_policy_mapping(fake, client, delivery, slot, tenant):
+    channel = setup(slot, tenant)
+    with pytest.raises(PolicyBlocked, match="durable policy mapping"):
+        pub(client, link_post=None).publish(delivery, slot, channel, [])
+    assert fake.calls == []
 
 
 # -- refusals before promote are proven non-effects --------------------------------------------------------

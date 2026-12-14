@@ -7,12 +7,13 @@ import sqlite3
 
 import httpx
 
-from . import guard_journal
+from . import admission, guard_journal
 from .config import Channel, Tenant
-from .models import ActivePublisher, Delivery, Result, Slot, State
+from .models import ActivePublisher, Delivery, Result, Slot, State, is_imported_delivery_key
 from .planner import admit, blackout_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError
+from .publishers.postiz import PROMOTION_REJECTED, PROMOTION_STAGES, guard_doubt_error
 from .storage import Store
 
 log = logging.getLogger(__name__)
@@ -102,6 +103,21 @@ def _beat(write: Callable[[], None]) -> None:
         log.warning("tick heartbeat not written: %s", type(exc).__name__)
 
 
+def _repair_terminal_postiz_deliveries(store: Store, tenant_slug: str) -> None:
+    """Catch late effects committed since reconciliation read the journal or since the previous tick."""
+    error = guard_doubt_error("unknown after a late effect")
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        for delivery in guard_journal.terminal_deliveries_with_late_effect(store, tenant_slug):
+            store.db.execute("""UPDATE delivery SET state='unknown',error=?
+                WHERE tenant_slug=? AND id=? AND state=?""", (error, tenant_slug, delivery["id"], delivery["state"]))
+            store._event(tenant_slug, "delivery_guard_late_effect", slot_id=delivery["slot_id"],
+                         delivery_id=delivery["id"], details={
+                             "previous_state": delivery["state"], "postiz_post_id": delivery["postiz_post_id"],
+                             "error": error,
+                         })
+
+
 def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: Factory,
           client: httpx.Client, emit: Callable[[str], None], wire: Callable[[Publisher], None]) -> TickReport:
     report = TickReport()
@@ -111,7 +127,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             store.checkpoint(delivery, Result(state=State.UNKNOWN, error="interrupted submitting; never auto retry"))
 
     for delivery in store.deliveries(tenant.slug):
-        if delivery.state not in (State.ACCEPTED, State.UNKNOWN):
+        # A legacy receipt can record uncertainty. Reconciliation belongs to the old publisher.
+        if delivery.state not in (State.ACCEPTED, State.UNKNOWN) or is_imported_delivery_key(delivery.delivery_key):
             continue
         def read_gate() -> None:
             violations = blackout_violations(clock(), tenant)
@@ -133,6 +150,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             # Failure of a read cannot prove that an accepted write failed.
             store.event(tenant.slug, "reconcile_error", slot_id=delivery.slot_id, delivery_id=delivery.id,
                         details={"error": str(exc)})
+
+    _repair_terminal_postiz_deliveries(store, tenant.slug)
 
     for slot in store.slots(tenant.slug):
         if slot.cancelled or slot.missed or slot.at > clock():
@@ -181,14 +200,26 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 adapter = factory(channel, client, send_gate, checkpoint)
                 wire(adapter)
                 if isinstance(adapter, PostizPublisher):
+                    def link_post(draft_slot: Slot, draft_channel: Channel, post_id: str,
+                                  paths: tuple[str, ...]) -> None:
+                        admission.link_post(store, tenant.slug, draft_slot.id, draft_channel.id, post_id, paths)
+
                     def reserve_post() -> None:
                         send_gate()
                         wait = store.consume_postiz_token(tenant.slug, adapter.rate_scope, adapter.api_limit, clock())
                         if wait:
                             raise PublishDeferred("Postiz org API_LIMIT budget exhausted", wait)
+                    adapter.link_post = link_post
                     adapter.reserve_post = reserve_post
-                delivery = (store.retry_delivery(previous, at=clock()) if previous
-                            else store.begin_delivery(slot, channel_id, at=clock()))
+                if previous:
+                    ids = previous.external_ids
+                    # Once linked, retries must keep using the same draft. Keep ambiguous
+                    # promotion checkpoints too so the adapter can still refuse a resend.
+                    keep_ids = isinstance(adapter, PostizPublisher) and (
+                        ids.get("stage") in PROMOTION_STAGES or ids.get(PROMOTION_REJECTED) is True)
+                    delivery = store.retry_delivery(previous, at=clock(), keep_external_ids=keep_ids)
+                else:
+                    delivery = store.begin_delivery(slot, channel_id, at=clock())
                 result = adapter.publish(delivery, slot, channel, media)
                 if result.state == State.SUBMITTING:
                     raise ValueError("publisher returned nonterminal submitting result")
