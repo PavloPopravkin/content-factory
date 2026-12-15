@@ -20,6 +20,18 @@ def test_full_demo():
     assert Tenant.model_validate_json(tenant.model_dump_json(by_alias=True)) == tenant
 
 
+def test_yourhelp_shadow_tenant():
+    tenant = load_tenant(Path(__file__).parents[1] / "tenants/yourhelp/tenant.yaml")
+    assert tenant.slug == "yourhelp"
+    assert tenant.kind == TenantKind.CHARITY
+    assert tenant.approval_mode == ApprovalMode.NONE
+    assert [(loc.name, loc.tz) for loc in tenant.shabbat_locations] == [("kyiv", "Europe/Kyiv")]
+    assert {channel.type for channel in tenant.channels} == {"fb_page", "ig", "tg_channel"}
+    assert len(tenant.channels) == 3
+    assert all(channel.publisher == "dry" for channel in tenant.channels)
+    assert all(channel.active_publisher == ActivePublisher.LEGACY_YOURHELP for channel in tenant.channels)
+
+
 @pytest.mark.parametrize("field,value,expected", [
     ("schema_version", 2, "schema_version"),
     ("slug", "../other", "slug"),

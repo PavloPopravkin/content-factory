@@ -1,0 +1,55 @@
+# YourHelp and Your Camp, charity tenant (PLAN-PLATFORM 9, F8).
+# This shadow config imports the legacy plan and receipts into the factory.
+# Legacy slots.py owns all three channels. Dry publishers and placeholder IDs need no credentials.
+schema_version: 1
+slug: yourhelp
+name: YourHelp
+kind: charity
+timezone: Europe/Kyiv
+# Kyiv; the platform adds the Spain envelope itself (shabbat.PLATFORM_LOCATIONS).
+shabbat_locations:
+  - {name: kyiv, lat: 50.4501, lon: 30.5234, tz: Europe/Kyiv}
+languages:
+  content: [uk]
+  ops: uk
+  contributors: [uk]
+brand:
+  logo: logo.png
+  font: Inter
+  subtitle_style: white text, dark background
+policy_file: policy.md
+# Caps use the highest counts on any Kyiv calendar day in the 14 Dec snapshot,
+# grouped by kind (photos -> post) and by channel. Some slots share a start time.
+# Use the legacy intake window (08:00-21:30); the snapshot has one historical slot at 23:05.
+schedule:
+  daily_caps: {post: 4, reel: 3, story: 6}
+  min_gap_minutes: 0
+  per_channel_caps: {yourhelp-fb: 9, yourhelp-ig: 9, yourhelp-tgcamp: 3}
+  hours: ["08:00", "21:30"]
+approval:
+  mode: auto
+channels:
+  - id: yourhelp-fb
+    type: fb_page
+    publisher: dry
+    external_id: dry-yourhelp-fb
+    secret_ref: YOURHELP_DRY_FB
+    voice: Warm, concrete Ukrainian about the foundation's work; use facts from the team's notes.
+    capabilities: [post, carousel, reel, story]
+    active_publisher: legacy_yourhelp
+  - id: yourhelp-ig
+    type: ig
+    publisher: dry
+    external_id: dry-yourhelp-ig
+    secret_ref: YOURHELP_DRY_IG
+    voice: Short, visual Ukrainian about what the team and participants did.
+    capabilities: [post, carousel, reel, story]
+    active_publisher: legacy_yourhelp
+  - id: yourhelp-tgcamp
+    type: tg_channel
+    publisher: dry
+    external_id: dry-yourhelp-tgcamp
+    secret_ref: YOURHELP_DRY_TGCAMP
+    voice: Plain Ukrainian about camp life for readers of Your camp NEWS.
+    capabilities: [post, carousel, reel]
+    active_publisher: legacy_yourhelp
