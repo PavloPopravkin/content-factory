@@ -7,5 +7,9 @@ dist/
 .cf/
 tenants/*/
 !tenants/.gitkeep
+!tenants/yourhelp/
+tenants/yourhelp/*
+!tenants/yourhelp/tenant.yaml
+!tenants/yourhelp/policy.md
 *.log
 internal/
