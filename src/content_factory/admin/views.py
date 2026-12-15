@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from .. import shabbat
 from ..config import Tenant
+from ..curator.runner import BOT_ATTEMPT_SUFFIX, BOT_BATCH_PREFIX
 from ..health import TICK_SERVICE, HealthConfig
 from ..importers.common import IMPORT_RUN_EVENT
 from ..library import catalog
@@ -384,9 +385,11 @@ def inbox_view(store: Store, slug: str, query: Mapping[str, str]) -> dict[str, A
     batches = [dict(r) for r in store.db.execute("""SELECT b.*,m.display_name,
         j.state AS curator_state FROM bot_batch b LEFT JOIN member m
         ON m.tenant_slug=b.tenant_slug AND m.id=b.member_id LEFT JOIN curator_job j
-        ON j.tenant_slug=b.tenant_slug AND j.batch_key=b.batch_id
+        ON j.tenant_slug=b.tenant_slug AND j.batch_key=? || b.batch_id ||
+           CASE WHEN b.curator_attempt > 1 THEN ? || b.curator_attempt ELSE '' END
         WHERE b.tenant_slug=? AND b.state!='choosing' AND (?='' OR b.state=?)
-        ORDER BY b.last_at DESC,b.batch_id LIMIT ? OFFSET ?""", (slug, state, state, PAGE_SIZE, (page-1)*PAGE_SIZE))]
+        ORDER BY b.last_at DESC,b.batch_id LIMIT ? OFFSET ?""",
+                               (BOT_BATCH_PREFIX, BOT_ATTEMPT_SUFFIX, slug, state, state, PAGE_SIZE, (page-1)*PAGE_SIZE))]
     for row in batches:
         counts = store.db.execute("""SELECT kind,COUNT(*) AS n,
             SUM(media_error IS NOT NULL OR process_error IS NOT NULL) AS errors FROM ingress_update

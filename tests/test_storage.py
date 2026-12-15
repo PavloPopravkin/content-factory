@@ -88,6 +88,38 @@ def test_roundtrip_approval_revision_cancel(store, slot, photo, approver):
     assert events == ["approver_added", "slot_added", "slot_approved", "slot_revised", "slot_cancelled"]
 
 
+@pytest.mark.parametrize("action", ["cancel", "revise", "miss"])
+def test_slot_changes_reset_mirror_backoff_for_all_its_channels(store, tenant, slot, now, action):
+    second_channel = tenant.channels[0].model_copy(update={"id": "second"})
+    tenant.channels.append(second_channel)
+    store.register(tenant)
+    slot.channel_ids.append(second_channel.id)
+    other = Slot(tenant_slug=tenant.slug, at=now + timedelta(hours=1), kind=slot.kind,
+                 channel_ids=[slot.channel_ids[0]], caption="Other slot")
+    store.add_slot(slot)
+    store.add_slot(other)
+    retry_at = storage.utc_text(now + timedelta(minutes=60))
+    with store.db:
+        store.db.executemany("""INSERT INTO postiz_mirror_work
+            (tenant_slug,slot_id,channel_id,next_attempt_at,write_failures) VALUES (?,?,?,?,?)""",
+            [(item.tenant_slug, item.id, channel_id, retry_at, 6)
+             for item in (slot, other) for channel_id in item.channel_ids])
+
+    if action == "cancel":
+        store.cancel(tenant.slug, slot.id)
+    elif action == "revise":
+        store.revise(tenant.slug, slot.id, caption="Corrected", at=slot.at)
+    else:
+        store.miss(slot)
+
+    rows = store.db.execute("SELECT slot_id,channel_id,next_attempt_at,write_failures FROM postiz_mirror_work")
+    assert {(row[0], row[1]): tuple(row)[2:] for row in rows} == {
+        (slot.id, slot.channel_ids[0]): (None, 0),
+        (slot.id, second_channel.id): (None, 0),
+        (other.id, other.channel_ids[0]): (retry_at, 6),
+    }
+
+
 def test_slot_rejects_cross_tenant_asset_and_channel(store, tenant, slot, photo):
     other = tenant.model_copy(deep=True)
     other.slug = "other"

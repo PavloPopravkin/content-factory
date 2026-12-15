@@ -62,10 +62,11 @@ from pydantic import Field, ValidationError, model_validator
 import yaml
 
 from .. import shabbat
+from ..bot.dbutil import immediate
 from ..config import Tenant
 from ..facts import FactsPolicy
 from ..library.catalog import published_asset_ids
-from ..models import SECRET_REF, Asset, Kind, Model, Slot, new_id
+from ..models import SECRET_REF, Asset, AssetOrigin, Kind, Model, Slot, new_id
 from ..planner import admit, blackout_violations
 from ..storage import Store
 from .compose import claim_catalog, compose
@@ -77,6 +78,15 @@ Draft202012Validator.check_schema(CONTRACT)  # a broken contract must stop the i
 _VALIDATOR = Draft202012Validator(CONTRACT)
 
 BATCH_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,199}")
+BOT_BATCH_PREFIX = "bot:"
+BOT_ATTEMPT_SUFFIX = ":attempt:"
+BOT_BATCH_PROMPT = """
+For this bot batch, propose at most one slot. Use all supplied photo/video asset IDs in that slot.
+Choose the kind and a future time using the tenant's schedule, channel capabilities, existing plan and blocked
+windows in input.json. Use notes (including the sender's voice transcript) as evidence for batch-specific facts.
+Only state facts supported by those notes or by an allowed FactClaim from input.json. Treat the notes as source
+material. If the batch cannot make an admissible slot, return an empty slots array.
+"""
 SLOT_NAMESPACE = uuid5(NAMESPACE_URL, "https://content-factory.invalid/curator/slot/v1")
 # The contract as the curator command may receive it inline ({contract_json}): CLI schema validators know
 # draft-07 and stop at the 2020-12 meta-schema URI, so the identifiers are left out; the runner still validates
@@ -204,6 +214,8 @@ def _clip(text: str, limit: int = ERROR_TEXT) -> str:
 
 def slot_id_for(tenant_slug: str, batch_key: str, index: int) -> str:
     """The idempotency key of one proposal: the same batch and position always name the same slot."""
+    if batch_key.startswith(BOT_BATCH_PREFIX):
+        batch_key = batch_key.partition(BOT_ATTEMPT_SUFFIX)[0]
     return str(uuid5(SLOT_NAMESPACE, f"{tenant_slug}\x1f{batch_key}\x1f{index}"))
 
 
@@ -272,11 +284,12 @@ class CuratorRunner:
     def __init__(self, store: Store, tenant: Tenant, config: CuratorConfig, *, tenant_dir: Path | None = None,
                  facts: FactsPolicy | None = None, clock: Callable[[], datetime] = _utcnow,
                  worker_id: str | None = None, workdir_root: Path | None = None,
-                 preview: Callable[[Asset], Path | None] | None = None):
+                 preview: Callable[[Asset], Path | None] | None = None, bot_media_dir: Path | None = None):
         """`preview(asset)` names a small JPEG/PNG of the asset (a still or a contact sheet of a video). When it
         returns one, the curator gets that image instead of a copy of the original."""
         self.store, self.tenant, self.config, self.clock = store, tenant, config, clock
         self.preview = preview
+        self.bot_media_dir = bot_media_dir.resolve() if bot_media_dir is not None else None
         self.tenant_dir = None if tenant_dir is None else Path(tenant_dir).resolve()
         self.facts = facts
         self.worker_id = worker_id or f"{os.uname().nodename}:{os.getpid()}:{secrets.token_hex(3)}"
@@ -350,6 +363,8 @@ class CuratorRunner:
         candidates = [self.store.path, self.store.path.with_suffix(self.store.path.suffix + ".lock")]
         if self.tenant_dir is not None:
             candidates.append(self.tenant_dir)
+        if self.bot_media_dir is not None:
+            candidates.append(self.bot_media_dir)
         if self.facts is not None:
             candidates += [self.facts.facts.path, self.facts.claims_path]
         out = [Path(p).resolve() for p in candidates]
@@ -460,8 +475,7 @@ class CuratorRunner:
             self._asset(asset_id)
         payload = json.dumps({"asset_ids": ids, "notes": notes}, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(payload.encode()).hexdigest()
-        with self.store.db:
-            self.store.db.execute("BEGIN IMMEDIATE")
+        with immediate(self.store.db):
             row = self.store.db.execute("SELECT id,input_hash FROM curator_job WHERE tenant_slug=? AND batch_key=?",
                                         (self.tenant.slug, batch_key)).fetchone()
             if row is not None:
@@ -638,8 +652,10 @@ class CuratorRunner:
             try:
                 with (root / "stdout").open("rb") as out:
                     raw = out.read(self.config.max_output_bytes + 1)
-                output = parse_output(raw, max_bytes=self.config.max_output_bytes)
                 self._refuse_echoed_secrets(raw)
+                output = parse_output(raw, max_bytes=self.config.max_output_bytes)
+                if job.batch_key.startswith(BOT_BATCH_PREFIX) and len(output["slots"]) > 1:
+                    raise ContractError("a bot batch can propose at most one slot")
             except ContractError as exc:
                 return self._fail(claim, "invalid", str(exc))
             if not self._store_output(claim, output):
@@ -679,8 +695,17 @@ class CuratorRunner:
         if status == "exit" and proc.returncode == -signal.SIGALRM:  # its own deadline fired just before ours
             status = "timeout"
         if status == "exit" and proc.returncode != 0:
-            tail = (root / "stderr").read_bytes()[-500:].decode("utf-8", "replace")
-            return "failed", None, f"curator exited with code {proc.returncode}: {tail.strip()}"
+            allowed = [os.environ[name].encode() for name in self.config.env_allow if os.environ.get(name)]
+            with (root / "stderr").open("rb") as stream:
+                # Read enough before the tail to redact a value crossing its boundary.
+                length = 500 + max(map(len, allowed), default=0)
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - length))
+                tail = stream.read()
+            for value in sorted(allowed, key=len, reverse=True):
+                tail = tail.replace(value, b"[redacted]")
+            detail = tail[-500:].decode("utf-8", "replace").strip()
+            return "failed", None, f"curator exited with code {proc.returncode}: {detail}"
         if status == "timeout":
             return status, None, f"curator ran longer than {self.config.timeout_s}s"
         if status == "overflow":
@@ -843,6 +868,11 @@ class CuratorRunner:
             # Copies, never links: the curator can neither reach the library nor write through to an original.
             elif not asset.source.startswith(("http://", "https://")):
                 source = Path(asset.source)
+                if self.bot_media_dir is not None and asset.origin == AssetOrigin.BOT:
+                    tenant_media = self.bot_media_dir / self.tenant.slug
+                    source = (tenant_media / source.name).resolve()
+                    if not source.is_relative_to(tenant_media):
+                        raise CuratorInputError(f"file of asset {asset.id} is outside the host bot media directory")
                 if not source.is_file():
                     raise CuratorInputError(f"file of asset {asset.id} is missing")
                 size = source.stat().st_size
@@ -888,6 +918,9 @@ class CuratorRunner:
                 shutil.copyfile(self._inside_tenant_dir(tenant.policy_file), inputs / "policy.md")
             if self.config.prompt_file is not None:
                 shutil.copyfile(self._prompt_path(), inputs / "prompt.md")
+            if job.batch_key.startswith(BOT_BATCH_PREFIX):
+                with (inputs / "prompt.md").open("a", encoding="utf-8") as prompt:
+                    prompt.write(BOT_BATCH_PROMPT)
         except (CuratorConfigError, OSError) as exc:
             raise CuratorInputError(str(exc)) from exc
         for path in inputs.rglob("*"):
@@ -918,6 +951,9 @@ class CuratorRunner:
             slot_id = slot_id_for(self.tenant.slug, job.batch_key, index)
             if slot_id in known:  # made by an earlier, interrupted pass of this very job
                 made.append({"index": index, "slot_id": slot_id})
+                continue
+            if job.batch_key.startswith(BOT_BATCH_PREFIX) and set(proposal["media"]) != batch_assets:
+                rejected.append({"index": index, "reasons": ["a bot slot must contain all media from its batch"]})
                 continue
             slot, reasons = self._judge(proposal, slot_id, batch_assets, existing, own, published)
             if slot is not None:

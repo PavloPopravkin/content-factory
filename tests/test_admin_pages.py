@@ -403,6 +403,22 @@ def test_plan_models_match_hash_approval_journal_and_read_only_state(kit):
         assert views.journal_view(store, 'demo', {'tab': 'unknown'})['rows'][0]['row_type'] in {'attempt', 'delivery'}
 
 
+def test_inbox_shows_curator_state_for_current_attempt_and_final_outcome(kit):
+    http, path, clock, _ = kit
+    login(http, clock)
+    assert re.search(r'data-label="Curator">[^<]*<span[^>]+>queued</span>', http.get('/cf/inbox').text)
+    with Store(path) as store, store.db:
+        store.db.execute("UPDATE curator_job SET state='failed',finished_at=enqueued_at WHERE id='demo-job'")
+        store.db.execute("""INSERT INTO curator_job(id,tenant_slug,batch_key,input,input_hash,state,enqueued_at)
+            SELECT 'demo-job-2',tenant_slug,'bot:demo-batch:attempt:2',input,input_hash,'queued',enqueued_at
+            FROM curator_job WHERE id='demo-job'""")
+        store.db.execute("UPDATE bot_batch SET curator_attempt=2 WHERE batch_id='demo-batch'")
+        row, = views.inbox_view(store, 'demo', {})['batches']
+        assert row['curator_state'] == 'queued'
+        store.db.execute("UPDATE bot_batch SET curator_outcome='skipped' WHERE batch_id='demo-batch'")
+    assert re.search(r'data-label="Curator">[^<]*<span[^>]+>skipped</span>', http.get('/cf/inbox').text)
+
+
 def test_hash_failure_disables_approval_without_showing_local_paths(kit, monkeypatch):
     http, path, clock, ids = kit
     login(http, clock, 'demo-approver')
