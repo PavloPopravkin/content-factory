@@ -1,8 +1,24 @@
-"""Two small helpers shared by the bot modules: atomic writes and one timestamp format."""
+"""SQLite transactions, timestamp format, and the bot pump's process lock."""
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
+from pathlib import Path
 import sqlite3
+
+from ..storage import LockedError
+
+
+@contextmanager
+def pump_lock(db_path: Path) -> Iterator[None]:
+    path = db_path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".bot-pump.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockedError(f"bot pump already running for database {path}") from exc
+        yield  # closing the file releases the lock, including on startup or shutdown errors
 
 
 @contextmanager

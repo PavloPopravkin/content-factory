@@ -34,7 +34,7 @@ def _require_tenant(store: Store, tenant: str) -> None:
 
 def stats(store: Store, tenant: str) -> LibraryStats:
     _require_tenant(store, tenant)
-    assets = store.assets(tenant)
+    assets = [a for a in store.assets(tenant) if a.kind != "voice"]
     library = [a for a in assets if a.origin != AssetOrigin.HISTORY]
     history = [a for a in assets if a.origin == AssetOrigin.HISTORY]
     return LibraryStats(
@@ -99,4 +99,5 @@ def published_asset_ids(store: Store, tenant: str) -> set[str]:
 def available_assets(store: Store, tenant: str, kind: str | None = None) -> list[Asset]:
     published = published_asset_ids(store, tenant)
     return [a for a in store.assets(tenant)
-            if a.origin != AssetOrigin.HISTORY and a.id not in published and (kind is None or a.kind == kind)]
+            if a.kind != "voice" and a.origin != AssetOrigin.HISTORY
+            and a.id not in published and (kind is None or a.kind == kind)]

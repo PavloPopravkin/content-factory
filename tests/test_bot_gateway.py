@@ -9,7 +9,7 @@ from botkit import BOT, MULTI, SECRET, SINGLE, VIEWER, World, make_world, messag
 from content_factory import shabbat
 from content_factory.bot.gateway import SECRET_HEADER, Gateway, build_router
 from content_factory.bot.sessions import SILENCE
-from content_factory.bot.telegram_io import FakeTelegramIO
+from content_factory.bot.telegram_io import FakeTelegramIO, Rejected
 from content_factory.models import BotBinding, BotMode
 
 
@@ -115,6 +115,39 @@ def test_person_with_one_tenant_is_not_asked(world):
     assert only["buttons"] == [] and world.rows("SELECT tenant_slug,json_extract(data,'$.kind') FROM asset") == [("demo", "photo")]
     world.gw.pump()
     assert len(world.io.sent) == 1  # acknowledged once
+
+
+def test_finish_replaces_a_delayed_ack_and_a_late_album_part_starts_a_new_batch(world):
+    world.io.files[(BOT, "p1")] = b"first photo"
+    world.io.files[(BOT, "p2")] = b"second photo"
+    world.post(message(1, SINGLE, photo="p1", group="album"))
+    batch = world.gw.sessions.current(BOT, SINGLE)
+    world.clock.advance(seconds=11)
+    world.io.failures.append(Rejected("slow down", code=429, retry_after=20))
+    world.gw.pump()
+    assert world.io.sent == [] and [r.state for r in world.gw.outbox.rows()] == ["queued"]
+
+    done = message(2, SINGLE, text="готово")
+    world.post(done)
+    assert world.post(done).detail == "duplicate"
+    world.post(message(3, SINGLE, text="ГОТОВО"))
+    world.post(message(4, SINGLE, photo="p2", group="album"))
+    world.gw.pump()
+    assert world.gw.sessions.batch(batch.batch_id).state == "ready"
+    assert world.gw.sessions.current(BOT, SINGLE).batch_id != batch.batch_id
+    assert sent_to(world, SINGLE) == ["Збір матеріалів завершено. Готую пост."]
+    world.clock.advance(seconds=31)
+    world.gw.pump()
+    assert len(sent_to(world, SINGLE)) == 2  # the second batch has its own receipt
+    assert world.gw.outbox.rows()[0].state == "expired"
+
+
+def test_batch_reader_uses_known_fields_only(world):
+    world.post(message(1, SINGLE, photo="p1"))
+    batch = world.gw.sessions.current(BOT, SINGLE)
+    with world.store.db:
+        world.store.db.execute("ALTER TABLE bot_batch ADD COLUMN extra_field TEXT")
+    assert world.gw.sessions.batch(batch.batch_id) == batch
 
 
 def test_person_with_several_tenants_chooses_once_per_batch(world):

@@ -18,7 +18,7 @@ from .importers.yourhelp import read_yourhelp
 from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
-from .models import Asset, Kind, Slot
+from .models import Asset, BotBinding, BotMode, Kind, Member, Role, Slot
 from .scheduler import tick as run_tick
 from .storage import LockedError, Store, Via
 
@@ -30,6 +30,8 @@ approver_app = typer.Typer(no_args_is_help=True)
 library_app = typer.Typer(no_args_is_help=True)
 import_app = typer.Typer(no_args_is_help=True)
 health_app = typer.Typer(no_args_is_help=True)
+bot_app = typer.Typer(no_args_is_help=True)
+member_app = typer.Typer(no_args_is_help=True)
 app.add_typer(tenant_app, name="tenant")
 app.add_typer(approver_app, name="approver")
 app.add_typer(db_app, name="db")
@@ -37,6 +39,8 @@ app.add_typer(slot_app, name="slot")
 app.add_typer(library_app, name="library")
 app.add_typer(import_app, name="import")
 app.add_typer(health_app, name="health")
+app.add_typer(bot_app, name="bot")
+app.add_typer(member_app, name="member")
 
 
 @dataclass
@@ -77,6 +81,40 @@ def tenant_config(ctx: typer.Context, slug: str) -> Tenant:
     if tenant.slug != slug:
         raise ValueError("tenant slug differs from directory name")
     return tenant
+
+
+@bot_app.command("bind")
+@user_errors
+def bot_bind(ctx: typer.Context, bot_id: str, tenant: Annotated[list[str], typer.Option()],
+             token_ref: Annotated[str, typer.Option()],
+             secret_token_ref: Annotated[str | None, typer.Option()] = None,
+             mode: Annotated[BotMode, typer.Option()] = BotMode.WEBHOOK) -> None:
+    """Bind a bot to one or more tenants. Token options name environment variables."""
+    binding = BotBinding(bot_id=bot_id, tenant_slugs=tenant, token_ref=token_ref,
+                         secret_token_ref=secret_token_ref, mode=mode)
+    configs = [tenant_config(ctx, slug) for slug in binding.tenant_slugs]
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        for config in configs:
+            store.register(config)
+        store.bind_bot(binding, if_same=True)
+    typer.echo(binding.bot_id)
+
+
+@member_app.command("add")
+@user_errors
+def member_add(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
+               tg_user_id: Annotated[int, typer.Option()], display_name: Annotated[str, typer.Option()],
+               language: Annotated[str, typer.Option()], role: Annotated[Role, typer.Option()]) -> None:
+    """Add a Telegram member to a tenant."""
+    config = tenant_config(ctx, tenant)
+    member = Member(tenant_slug=config.slug, tg_user_id=tg_user_id, display_name=display_name,
+                    language=language, role=role)
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        store.register(config)
+        member_id = store.add_member(member, if_same=True)
+    typer.echo(member_id)
 
 
 def _library_problems(problems: list[str]) -> None:

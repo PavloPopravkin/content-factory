@@ -52,6 +52,7 @@ class Batch(Model):
     acked_media: int = 0
     acked_text: int = 0
     acked_voice: int = 0
+    finish_requested: bool = False
 
 
 class BotSession(Model):
@@ -76,16 +77,17 @@ class Redeemed(Model):
 
 
 def _batch(r: sqlite3.Row) -> Batch:
-    data = dict(r)
+    data = {key: r[key] for key in r.keys() if key in Batch.model_fields}
     for key in ("opened_at", "last_at", "expires_at", "closed_at", "claimed_at"):
         data[key] = parse_stamp(data[key]) if data[key] else None
     return Batch.model_validate(data)
 
 
 class Sessions:
-    def __init__(self, store: Store, deadline: Deadline) -> None:
+    def __init__(self, store: Store, deadline: Deadline, on_close: Callable[[Batch], None] | None = None) -> None:
         self.db = store.db
         self.deadline = deadline
+        self.on_close = on_close
 
     # --- reading ---------------------------------------------------------------------------------------------
 
@@ -115,8 +117,9 @@ class Sessions:
 
     def batch_of_group(self, bot_id: str, tg_user_id: int, group_id: str) -> Batch | None:
         """The batch that took the first part of this album. Later parts follow it, wherever the person is now."""
-        row = self.db.execute("""SELECT batch_id FROM ingress_update WHERE bot_id=? AND tg_user_id=?
-            AND media_group_id=? AND batch_id IS NOT NULL ORDER BY update_id LIMIT 1""",
+        row = self.db.execute("""SELECT u.batch_id FROM ingress_update u JOIN bot_batch b ON b.batch_id=u.batch_id
+            WHERE u.bot_id=? AND u.tg_user_id=? AND u.media_group_id=?
+            AND NOT (b.state='ready' AND b.finish_requested=1) ORDER BY u.update_id LIMIT 1""",
                               (bot_id, tg_user_id, group_id)).fetchone()
         return self.batch(row[0]) if row else None
 
@@ -156,32 +159,46 @@ class Sessions:
         is only kept alive for `ALBUM_GRACE`, so a tenant switch does not hold the old batch open for 45 minutes."""
         until = self.deadline(batch.bot_id, at) if current else at + ALBUM_GRACE
         with immediate(self.db):
-            self.db.execute("UPDATE bot_batch SET last_at=MAX(last_at,?),expires_at=MAX(expires_at,?) WHERE batch_id=?",
+            self.db.execute("""UPDATE bot_batch SET last_at=MAX(last_at,?),
+                expires_at=CASE WHEN state='collecting' AND finish_requested=1 THEN expires_at
+                    ELSE MAX(expires_at,?) END WHERE batch_id=?""",
                             (stamp(at), stamp(until), batch.batch_id))
         return self.batch(batch.batch_id)
 
     def reopen(self, batch: Batch, at: datetime) -> Batch | None:
-        """A late album part for a batch already marked ready. Only while the curator has not taken it."""
+        """A late album part can reopen a batch closed by silence while the curator has not taken it."""
         with immediate(self.db):
-            changed = self.db.execute("""UPDATE bot_batch SET state='collecting',closed_at=NULL,expires_at=MAX(expires_at,?)
-                WHERE batch_id=? AND state='ready' AND claimed_at IS NULL""",
+            changed = self.db.execute("""UPDATE bot_batch SET state='collecting',closed_at=NULL,
+                expires_at=MAX(expires_at,?)
+                WHERE batch_id=? AND state='ready' AND claimed_at IS NULL AND finish_requested=0""",
                                       (stamp(at + ALBUM_GRACE), batch.batch_id)).rowcount
         return self.batch(batch.batch_id) if changed else None
 
+    def request_close(self, batch: Batch, at: datetime | None) -> None:
+        """Close in the pump, after tenant selection if the sender still has to choose."""
+        self.db.execute("""UPDATE bot_batch SET finish_requested=1,
+            expires_at=CASE WHEN state='collecting' THEN MIN(expires_at,COALESCE(?,expires_at)) ELSE expires_at END
+            WHERE batch_id=? AND state IN ('choosing','collecting')""", (stamp(at) if at else None, batch.batch_id))
+
     def close(self, batch: Batch, at: datetime) -> Batch:
-        """Silence ended. Files with a tenant go to the curator; a question nobody answered is abandoned (the files
+        """Collection ended. Files with a tenant go to the curator; a question nobody answered is abandoned (the files
         stay recorded with no tenant, visible to the admin)."""
         with immediate(self.db):
             items = self.counts(batch.batch_id)
             state = BatchState.READY if batch.state == BatchState.COLLECTING and sum(items.values()) else BatchState.ABANDONED
-            self.db.execute("UPDATE bot_batch SET state=?,closed_at=? WHERE batch_id=? AND state IN ('choosing','collecting')",
-                            (state.value, stamp(at), batch.batch_id))
+            changed = self.db.execute(
+                "UPDATE bot_batch SET state=?,closed_at=? WHERE batch_id=? AND state IN ('choosing','collecting')",
+                (state.value, stamp(at), batch.batch_id)).rowcount
             self.db.execute("UPDATE bot_session SET batch_id=NULL WHERE batch_id=?", (batch.batch_id,))
-        return self.batch(batch.batch_id)
+            closed = self.batch(batch.batch_id)
+            if changed and self.on_close is not None:
+                self.on_close(closed)
+        return closed
 
     def close_expired(self, bot_id: str, at: datetime) -> list[Batch]:
-        ids = [r[0] for r in self.db.execute(
-            "SELECT batch_id FROM bot_batch WHERE bot_id=? AND state IN ('choosing','collecting') AND expires_at<=?",
+        ids = [r[0] for r in self.db.execute("""SELECT batch_id FROM bot_batch WHERE bot_id=?
+            AND state IN ('choosing','collecting')
+            AND (expires_at<=? OR (state='collecting' AND finish_requested=1))""",
             (bot_id, stamp(at)))]
         return [self.close(self.batch(i), at) for i in ids]
 
@@ -219,7 +236,8 @@ class Sessions:
         return self.db.execute("SELECT COUNT(*) FROM bot_choice WHERE batch_id=? AND consumed_at IS NULL AND expires_at>?",
                                (batch.batch_id, stamp(at))).fetchone()[0]
 
-    def redeem(self, bot_id: str, nonce: str, tg_user_id: int, at: datetime, eligible: Mapping[str, Member]) -> Redeemed:
+    def redeem(self, bot_id: str, nonce: str, tg_user_id: int, at: datetime, eligible: Mapping[str, Member], *,
+               finish_at: datetime | None = None) -> Redeemed:
         """A tap on a tenant button. Works once; a second tap, a stale card, somebody else's tap or a tap that came
         through another bot than the one that asked changes nothing."""
         with immediate(self.db):
@@ -236,8 +254,10 @@ class Sessions:
                 return Redeemed(outcome="unknown", batch=batch)
             self.db.execute("UPDATE bot_choice SET consumed_at=? WHERE batch_id=? AND consumed_at IS NULL",
                             (stamp(at), batch.batch_id))
-            self.db.execute("UPDATE bot_batch SET tenant_slug=?,member_id=?,state='collecting' WHERE batch_id=?",
-                            (member.tenant_slug, member.id, batch.batch_id))
+            self.db.execute("""UPDATE bot_batch SET tenant_slug=?,member_id=?,state='collecting',
+                expires_at=CASE WHEN finish_requested=1 THEN MIN(expires_at,COALESCE(?,expires_at))
+                    ELSE expires_at END WHERE batch_id=?""",
+                            (member.tenant_slug, member.id, stamp(finish_at) if finish_at else None, batch.batch_id))
             self.db.execute("UPDATE ingress_update SET tenant_slug=? WHERE bot_id=? AND batch_id=?",
                             (member.tenant_slug, batch.bot_id, batch.batch_id))
         return Redeemed(outcome="chosen", batch=self.batch(batch.batch_id), member=member)
@@ -248,9 +268,9 @@ class Sessions:
                             (counts["media"], counts["text"], counts["voice"], batch_id))
 
     def to_acknowledge(self, bot_id: str, at: datetime) -> list[Batch]:
-        """Batches (still collecting, or closed but not yet taken by the curator) that went quiet for ACK_QUIET and
-        hold items the person was not told about."""
+        """Find unacknowledged items after ACK_QUIET. An explicit finish has its own reply."""
         return [b for b in (_batch(r) for r in self.db.execute(
-            "SELECT * FROM bot_batch WHERE bot_id=? AND state IN ('collecting','ready') AND claimed_at IS NULL AND last_at<=?",
+            """SELECT * FROM bot_batch WHERE bot_id=? AND state IN ('collecting','ready')
+                AND finish_requested=0 AND claimed_at IS NULL AND last_at<=?""",
             (bot_id, stamp(at - ACK_QUIET))))
                 if any(n > getattr(b, f"acked_{kind}") for kind, n in self.counts(b.batch_id).items())]

@@ -274,17 +274,24 @@ class Store:
             self._event(tenant, "active_publisher_changed",
                         details={"channel_id": channel_id, "from": current.value, "to": owner.value})
 
-    def add_member(self, member: Member) -> None:
+    def add_member(self, member: Member, *, if_same: bool = False) -> str:
+        conflict = " ON CONFLICT(tenant_slug,tg_user_id) DO NOTHING" if if_same else ""
         try:
             with self.db:
-                self.db.execute("""INSERT INTO member(id,tenant_slug,tg_user_id,role,display_name,language,created_at)
-                    VALUES(?,?,?,?,?,?,?)""",
-                                (member.id, member.tenant_slug, member.tg_user_id, member.role, member.display_name,
-                                 member.language, utc_text(datetime.now(timezone.utc))))
+                added = self.db.execute("""INSERT INTO member(id,tenant_slug,tg_user_id,role,display_name,language,created_at)
+                    VALUES(?,?,?,?,?,?,?)""" + conflict,
+                    (member.id, member.tenant_slug, member.tg_user_id, member.role, member.display_name,
+                     member.language, utc_text(datetime.now(timezone.utc)))).rowcount
+                if not added:
+                    saved = self.member_by_tg(member.tenant_slug, member.tg_user_id)
+                    if saved and saved == member.model_copy(update={"id": saved.id}):
+                        return saved.id
+                    raise ValueError(f"Telegram member {member.tg_user_id} already has different settings in {member.tenant_slug}")
                 self._event(member.tenant_slug, "member_added",
                             details={"member_id": member.id, "role": member.role.value})
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"cannot add member to tenant {member.tenant_slug}: {exc}") from exc
+        return member.id
 
     def get_member(self, tenant: str, member_id: str) -> Member:
         row = self.db.execute("SELECT * FROM member WHERE tenant_slug=? AND id=?", (tenant, member_id)).fetchone()
@@ -304,12 +311,20 @@ class Store:
         return [Member.model_validate({k: r[k] for k in Member.model_fields})
                 for r in self.db.execute(query + " ORDER BY created_at,id", params)]
 
-    def bind_bot(self, binding: BotBinding) -> None:
+    def bind_bot(self, binding: BotBinding, *, if_same: bool = False) -> None:
+        conflict = " ON CONFLICT DO NOTHING" if if_same else ""
         try:
             with self.db:
-                self.db.execute("""INSERT INTO bot_binding(bot_id,token_ref,mode,secret_token_ref)
-                    VALUES(?,?,?,?)""",
-                                (binding.bot_id, binding.token_ref, binding.mode, binding.secret_token_ref))
+                added = self.db.execute("""INSERT INTO bot_binding(bot_id,token_ref,mode,secret_token_ref)
+                    VALUES(?,?,?,?)""" + conflict,
+                    (binding.bot_id, binding.token_ref, binding.mode, binding.secret_token_ref)).rowcount
+                if not added:
+                    if not self.db.execute("SELECT 1 FROM bot_binding WHERE bot_id=?", (binding.bot_id,)).fetchone():
+                        raise ValueError(f"cannot bind bot {binding.bot_id}: token references already in use")
+                    expected = binding.model_copy(update={"tenant_slugs": sorted(binding.tenant_slugs)})
+                    if self.get_bot(binding.bot_id) == expected:
+                        return
+                    raise ValueError(f"bot {binding.bot_id} already has a different binding")
                 for slug in binding.tenant_slugs:
                     self.db.execute("INSERT INTO bot_binding_tenant(bot_id,tenant_slug) VALUES(?,?)",
                                     (binding.bot_id, slug))
@@ -392,6 +407,8 @@ class Store:
             asset = Asset.model_validate_json(row[0])
             if asset.tenant_slug != slot.tenant_slug or asset.id != asset_id:
                 raise ValueError("asset payload tenant/id mismatch")
+            if asset.kind == "voice":
+                raise ValueError("voice assets are batch notes and cannot be attached to a slot")
             assets.append(asset)
         return assets
 

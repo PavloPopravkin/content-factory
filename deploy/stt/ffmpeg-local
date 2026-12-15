@@ -1,0 +1,8 @@
+#!/bin/sh
+# whisper-server runs its availability check before converting uploads.
+if [ "$1" = "-version" ]; then
+    exec /usr/bin/ffmpeg "$@"
+fi
+# Accept local audio containers only. In particular, do not open playlist URLs.
+exec /usr/bin/ffmpeg -nostdin -protocol_whitelist file \
+    -format_whitelist ogg,mp3,mov,wav,flac,matroska,webm,aac "$@"

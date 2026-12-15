@@ -308,7 +308,8 @@ def library_view(store: Store, slug: str, query: Mapping[str, str], now: datetim
     kind = choice(query.get("kind"), ("photo", "video"))
     origin = choice(query.get("origin"), ("bot", "import", "archive", "history", "unspecified"))
     page = page_number(query.get("page"))
-    assets = [a for a in store.assets(slug) if (a.origin == AssetOrigin.HISTORY) == (view == "history")
+    assets = [a for a in store.assets(slug) if a.kind != "voice"
+              and (a.origin == AssetOrigin.HISTORY) == (view == "history")
               and (not kind or a.kind == kind) and (not origin or (a.origin or "unspecified") == origin)]
     published = catalog.published_asset_ids(store, slug)
     rows = []
