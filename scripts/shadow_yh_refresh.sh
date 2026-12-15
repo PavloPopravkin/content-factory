@@ -55,6 +55,21 @@ trap 'exit 143' TERM
 
 cd -- "$repo_root"
 export PYTHONDONTWRITEBYTECODE=1
+
+# The swap destroys the evidence of anything the current shadow DB did. Prove first that it sent nothing (database
+# checks only: the Postiz counts need psql and belong to the caller; the age check is off because a stalled refresh
+# must stay repairable). One failed check keeps the old database as evidence and the refresh does not run.
+if [[ -s "$out_db" ]]; then
+    old_checks=$(PYTHONPATH=src .venv/bin/python scripts/shadow_yh_verify.py --db "$out_db" --skip-postiz \
+        --max-age-hours 1000000 2>&1) || old_rc=$?
+    # --skip-postiz makes exit 2 the best possible answer: accept it only with four PASS lines and no FAIL line.
+    if [[ "${old_rc:-0}" != 2 || "$old_checks" == *'FAIL '* || $(grep -c '^PASS ' <<< "$old_checks") != 4 ]]; then
+        printf '%s\n' "$old_checks" >&2
+        echo "The current shadow DB shows traces of sends or cannot be verified; keeping it as evidence: $out_db" >&2
+        exit 1
+    fi
+fi
+
 summary=$(PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants \
     import yourhelp --tenant yourhelp --source "$snapshot_dir/slots.json" \
     --state "$snapshot_dir/slots-state.json" --journal "$snapshot_dir/posted.jsonl" --db "$temp_db" --apply)

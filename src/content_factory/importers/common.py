@@ -12,8 +12,8 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from ..config import Tenant
-from ..models import (IMPORTED_DELIVERY_PREFIX, ActivePublisher, Asset, AssetOrigin, Delivery, Kind, Part, Slot,
-                      State, TenantKind)
+from ..models import (ActivePublisher, Asset, AssetOrigin, Delivery, Kind, Part, Slot, State, TenantKind,
+                      imported_delivery_key)
 from ..storage import LegacyOwnershipError, Store, require_legacy_publishers
 
 KINDS = {"photos": Kind.POST, "post": Kind.POST, "carousel": Kind.POST, "slides": Kind.POST,
@@ -255,7 +255,7 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
         deliveries = []
         for token, receipt in entry.receipts.items():
             channel_id = channel_ids[token]
-            delivery_key = f"{IMPORTED_DELIVERY_PREFIX}{slug}:{slot.id}:{channel_id}"
+            delivery_key = imported_delivery_key(slug, slot.id, channel_id)
             delivery = Delivery(id=str(uuid5(NAMESPACE_URL, f"content-factory:{delivery_key}")),
                                 tenant_slug=slug, slot_id=slot.id, channel_id=channel_id,
                                 delivery_key=delivery_key, state=receipt.state,

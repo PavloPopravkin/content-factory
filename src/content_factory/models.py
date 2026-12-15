@@ -150,6 +150,11 @@ def is_imported_delivery_key(key: str) -> bool:
     return key.startswith(IMPORTED_DELIVERY_PREFIX)
 
 
+def imported_delivery_key(tenant_slug: str, slot_id: str, channel_id: str) -> str:
+    """The one key format the legacy importer writes; scripts/shadow_yh_verify.py checks deliveries against it."""
+    return f"{IMPORTED_DELIVERY_PREFIX}{tenant_slug}:{slot_id}:{channel_id}"
+
+
 class Delivery(Model):
     id: str = Field(default_factory=new_id)
     tenant_slug: str

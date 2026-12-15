@@ -457,7 +457,8 @@ def run_refresh(tmp_path, snapshot, out_db):
     repo = tmp_path / "repo"
     if not repo.exists():
         (repo / "scripts").mkdir(parents=True)
-        shutil.copy2(ROOT / "scripts/shadow_yh_refresh.sh", repo / "scripts")
+        for script in ("shadow_yh_refresh.sh", "shadow_yh_verify.py"):
+            shutil.copy2(ROOT / "scripts" / script, repo / "scripts")
         (repo / "src").symlink_to(ROOT / "src")
         (repo / "tenants").symlink_to(ROOT / "tenants")
         python = repo / ".venv/bin/python"
