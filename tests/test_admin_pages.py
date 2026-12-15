@@ -876,3 +876,48 @@ def test_chips_show_approval_only_when_needed_and_planned_differs_from_published
     assert re.findall(r'<span class="stat-label">([^<]+)</span>', page) == ['Posts', 'Published', 'Planned', 'Blocked by Shabbat']
     sheet = http.get(f'/cf/plan/{ids["demo-delivered"]}').text
     assert status_chips(sheet) == [('st-published', 'published')] and 'not required' not in sheet
+
+
+def test_shadow_slot_sheet_shows_the_post_and_hides_approval_and_hash_machinery(img_kit, tmp_path):
+    http, path, clock, ids = img_kit
+    add_media(path, 'shadow-sheet', [('photo', 'https://media.test/a.jpg'), ('video', str(tmp_path / 'gone.mp4')),
+                                     ('video', 'https://elsewhere.test/b.mp4')])
+    noise = ('Approve this post', 'Only approvers may approve this post.', 'Current content hash could not be computed.',
+             '<dt>Current hash</dt>', '<dt>Approved hash</dt>', 'Hashed</span>', '? × ?', 'Approval history',
+             '<dt>Version</dt>', 'Active publisher', 'Guard checks for this post will appear here.')
+    login(http, clock)  # an admin: the approve panel says "Only approvers may approve this post."
+    factory = http.get('/cf/plan/shadow-sheet').text
+    for text in noise:  # a factory tenant: these rows are real safety signals and stay
+        assert text in factory, text
+    assert 'sheet-solo' not in factory and 'data-cf="legacy-publisher"' not in factory
+    set_owner(path, 'legacy_yourhelp')
+    with Store(path) as store, store.db:  # YourHelp stays on auto approval (B1)
+        store.db.execute("""UPDATE tenant SET config=json_set(config, '$.approval.mode', 'auto',
+            '$.approval.require_for_kinds', json('[]')) WHERE tenant_slug='demo'""")
+    sheet = http.get('/cf/plan/shadow-sheet').text
+    for text in noise:
+        assert text not in sheet, text
+    assert 'id="approve-panel"' not in sheet and 'class="sheet sheet-solo"' in sheet
+    assert 'Published by the old pipeline (YourHelp autopost), not by the factory.' in sheet
+    assert '>thumbs</p>' in sheet and '<dt>When</dt>' in sheet and '<dt>Kind</dt>' in sheet
+    assert status_chips(sheet) == [('st-planned', 'planned')] and '<h2>Deliveries</h2>' in sheet
+    assert re.findall(r'<img class="media-preview" src="([^"]+)"', sheet) == ['https://media.test/a.jpg']
+    assert sheet.count('The video file stays in the old pipeline.') == 2 and 'gone.mp4' not in sheet
+    assert 'class="thumb thumb-video"' in sheet and '/cf/media/' not in sheet
+    assert re.findall(r'<a href="([^"]+)"[^>]*>Open the (\w+) at its source', sheet) == [
+        ('https://media.test/a.jpg', 'photo'), ('https://elsewhere.test/b.mp4', 'video')]
+    assert 'shadow-sheet-asset-0' not in sheet  # asset ids are factory internals
+    # The plan card of the same post carries no hash noise either.
+    assert 'alert-bad' not in card(http.get('/cf/plan').text, 'shadow-sheet')
+    # An approver of a shadow tenant sees the same read-only sheet: nothing to approve here.
+    login(http, clock, 'demo-approver')
+    for url in ('/cf/plan/shadow-sheet', f'/cf/approvals/{ids["demo-awaiting"]}'):
+        page = http.get(url).text
+        assert 'id="approve-panel"' not in page and 'Approval history' not in page, url
+
+
+def test_hover_styles_apply_only_where_a_pointer_hovers():
+    """A phone keeps :hover on the last tapped card, which then looks selected while its neighbours do not."""
+    css = (Path(__file__).parents[1] / 'src/content_factory/admin/static/admin.css').read_text()
+    lines = [line for line in css.splitlines() if ':hover' in line and not line.startswith('/*')]
+    assert lines and all(line.startswith('@media (hover: hover) {') for line in lines), lines

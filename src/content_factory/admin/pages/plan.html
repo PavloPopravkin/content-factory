@@ -15,9 +15,9 @@
 <div class="slot-meta">{% for channel in slot.channel_ids %}<span class="badge">{{ channel }}</span>{% endfor %}{% if slot.media_count and not slot.thumbs.tiles %}<span class="muted">{{ slot.media_count }} media</span>{% endif %}</div>
 <div class="slot-meta" data-cf="slot-status">{% for state, label in slot.chips %}{{ badge(state, label) }}{% endfor %}</div>
 {% if not slot.shabbat.allowed %}<p class="slot-meta">{{ badge('deny', 'Shabbat not allowed') }}{% if slot.shabbat.resume_at %}<span class="muted">until {{ slot.shabbat.resume_at|local }}</span>{% endif %}</p>{% endif %}
-{% if slot.hash_error %}<p class="alert alert-bad" role="alert">{{ slot.hash_error }}</p>{% endif %}
+{% if slot.hash_error and not source %}<p class="alert alert-bad" role="alert">{{ slot.hash_error }}</p>{% endif %}
 {% if slot.refusal %}<p class="slot-note">{{ icon('prohibit') }}<span>Refused {{ slot.refusal.ts|local }}, {{ slot.refusal.reasons|join(', ')|excerpt(70) }}</span></p>{% endif %}
-{% if slot.required %}<p class="slot-meta"><span class="hash muted" title="{{ slot.hash or 'unavailable' }}">{{ slot.hash|short if slot.hash else 'Hash unavailable' }}</span></p>{% endif %}
+{% if slot.required and not source %}<p class="slot-meta"><span class="hash muted" title="{{ slot.hash or 'unavailable' }}">{{ slot.hash|short if slot.hash else 'Hash unavailable' }}</span></p>{% endif %}
 {% for id in slot.preview_ids %}<a class="btn btn-quiet" aria-label="Preview in Postiz" title="Preview in Postiz" href="/p/{{ id|urlencode }}" target="_blank" rel="noopener">{{ icon('link-simple') }}Preview</a>{% endfor %}
 </article>{% else %}<p class="day-empty">No posts</p>{% endfor %}</div>
 </section>{% endfor %}

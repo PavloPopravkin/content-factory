@@ -362,7 +362,9 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
             {"kind": p.kind, "external_id": p.external_id, "url": public_url(p.url)}
             for p in store.parts(slug, delivery.id)]})
     guards = guard_rows(store, slug, slot_id=slot.id)
-    return {"slot": row, "channels": [c for c in channels if c["id"] in slot.channel_ids],
+    # A shadow plan (the old pipeline publishes) shows the post, not the factory's approval and hash machinery: there
+    # those rows are never real, and red "could not be computed" reads as an error to the owner.
+    return {"slot": row, "source": plan_source(store, slug), "channels": [c for c in channels if c["id"] in slot.channel_ids],
             "approvals": approval_rows(store, slug, records, data, {slot.id: row}), "deliveries": deliveries, "guards": guards,
             "approve": approve_panel(store, session, row)}
 
