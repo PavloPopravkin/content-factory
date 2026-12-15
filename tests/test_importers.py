@@ -511,4 +511,19 @@ def test_shadow_refresh_never_replaces_a_working_db_with_an_empty_or_shorter_sna
     same = run_refresh(tmp_path, write_snapshot(tmp_path / "same", 3), out_db)
     assert same.returncode == 0, same.stderr
     assert published_slots(out_db) == 3
-    assert sorted(path.name for path in out_db.parent.iterdir()) == ["shadow.sqlite3"]  # no scratch or sidecars left
+    # no scratch or sidecars left; the lock file stays so that parallel refreshes serialize on one inode
+    assert sorted(path.name for path in out_db.parent.iterdir()) == ["shadow.sqlite3", "shadow.sqlite3.refresh.lock"]
+
+
+def test_shadow_refresh_refuses_while_another_refresh_holds_the_lock(tmp_path):
+    import fcntl
+    out_db = tmp_path / "shadow/shadow.sqlite3"
+    out_db.parent.mkdir()
+    first = run_refresh(tmp_path, write_snapshot(tmp_path / "full", 3), out_db)
+    assert first.returncode == 0, first.stderr
+    working = out_db.read_bytes()
+    with open(f"{out_db}.refresh.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = run_refresh(tmp_path, write_snapshot(tmp_path / "newer", 3), out_db)
+    assert busy.returncode == 1 and "Another refresh" in busy.stderr, busy.stderr
+    assert out_db.read_bytes() == working
