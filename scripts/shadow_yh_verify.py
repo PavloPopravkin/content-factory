@@ -107,7 +107,7 @@ def last_import(db: sqlite3.Connection, tenant: str) -> tuple[datetime | None, i
     return (max(times) if times else None), len(rows)
 
 
-def check_no_factory_sends(db: sqlite3.Connection, tenant: str) -> Result:
+def check_no_factory_sends(db: sqlite3.Connection, tenant: str, *, need_import_time: bool = True) -> Result:
     name = "deliveries come from the import only"
     problems: list[str] = []
     rows = db.execute("SELECT id,tenant_slug,slot_id,state,delivery_key,created_at,external_ids,channel_id "
@@ -141,11 +141,17 @@ def check_no_factory_sends(db: sqlite3.Connection, tenant: str) -> Result:
         if isinstance(external, dict) and external.get("stage") in STAGES:
             stages.append(row[0])
     flag("postiz_stage_marker", stages)
-    if imported_at is None:
-        problems.append("import_time_unknown")
-    else:
-        flag("created_after_import", [row[0] for row in own
-                                      if (at := parse_time(row[5])) is None or at > imported_at])
+    # An imported delivery carries the legacy receipt time as created_at, so a time after the import run is a hint
+    # (clock skew in the legacy journal gives the same), not proof of a send. The refresh guard (sends-only mode)
+    # relies on hard evidence only: exact keys, import events, states, factory tables and events. Otherwise a clean
+    # shadow with a future-dated receipt, or one built by an importer that did not record its run, would lock every
+    # later refresh out (review B4 round 2).
+    if need_import_time:
+        if imported_at is None:
+            problems.append("import_time_unknown")
+        else:
+            flag("created_after_import", [row[0] for row in own
+                                          if (at := parse_time(row[5])) is None or at > imported_at])
     for table in FACTORY_TABLES:
         if table_exists(db, table):
             count = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: S608 - fixed names above
@@ -229,14 +235,16 @@ def check_fresh(db: sqlite3.Connection, tenant: str, max_age_hours: float, now: 
 
 
 def verify(db_path: Path, *, tenant: str = "yourhelp", postiz_counts: str | None = None, max_age_hours: float = 30,
-           now: datetime | None = None) -> list[Result]:
-    """Library entry point: `postiz_counts=None` gives a SKIP for check 4. Only `main` makes the counts mandatory."""
+           now: datetime | None = None, sends_only: bool = False) -> list[Result]:
+    """Library entry point: `postiz_counts=None` gives a SKIP for check 4. Only `main` makes the counts mandatory.
+    `sends_only` runs checks 1-3 (the refresh guard on the old and the new database)."""
     now = now or datetime.now(timezone.utc)
     try:
         with snapshot_connection(db_path) as db:
-            checks = (lambda: check_no_factory_sends(db, tenant), lambda: check_channels(db, tenant),
-                      lambda: check_approvals(db, tenant), lambda: check_postiz(postiz_counts),
-                      lambda: check_fresh(db, tenant, max_age_hours, now))
+            checks = (lambda: check_no_factory_sends(db, tenant, need_import_time=not sends_only),
+                      lambda: check_channels(db, tenant), lambda: check_approvals(db, tenant))
+            if not sends_only:
+                checks += (lambda: check_postiz(postiz_counts), lambda: check_fresh(db, tenant, max_age_hours, now))
             results = []
             for number, check in enumerate(checks, 1):
                 try:
@@ -261,13 +269,16 @@ def main(argv: list[str] | None = None) -> int:
     postiz = parser.add_mutually_exclusive_group(required=True)
     postiz.add_argument("--postiz-counts", help='"<orgs>|<integrations>|<posts>" from psql in the shadow Postiz')
     postiz.add_argument("--skip-postiz", action="store_true",
-                        help="tests and the refresh pre-swap check only: check 4 prints SKIP and the exit code is 2")
+                        help="tests only: check 4 prints SKIP and the exit code is 2")
+    postiz.add_argument("--sends-only", action="store_true",
+                        help="the refresh guard: checks 1-3 only, exit 0 when they pass (no Postiz, no age check)")
     parser.add_argument("--max-age-hours", type=float, default=30, help="newest import must be younger (default 30)")
     args = parser.parse_args(argv)
     if not args.db.is_file():
         print("FAIL 0 database opens read-only: no such file")
         return 1
-    results = verify(args.db, tenant=args.tenant, postiz_counts=args.postiz_counts, max_age_hours=args.max_age_hours)
+    results = verify(args.db, tenant=args.tenant, postiz_counts=args.postiz_counts, max_age_hours=args.max_age_hours,
+                     sends_only=args.sends_only)
     for result in results:
         print(result.line())
     return exit_code(results)

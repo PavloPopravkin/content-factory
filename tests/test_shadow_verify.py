@@ -410,3 +410,36 @@ def test_m1_a_stalled_refresh_stays_repairable_the_old_db_may_be_arbitrarily_old
     mutate(out_db, "UPDATE event_log SET at='2026-12-10T12:00:00+00:00' WHERE event='legacy_import_run'")
     assert 5 in failed(verify_module.verify(out_db, postiz_counts="1|0|0"))
     assert run_refresh(tmp_path, snapshot, out_db).returncode == 0
+
+
+def test_r2_the_refresh_verifies_the_new_db_before_the_swap(tmp_path):
+    out_db = tmp_path / "shadow/shadow.sqlite3"
+    out_db.parent.mkdir()
+    snapshot = write_snapshot(tmp_path / "snapshot")
+    assert run_refresh(tmp_path, snapshot, out_db).returncode == 0  # builds tmp_path/"repo" with copies of the scripts
+    working = out_db.read_bytes()
+    # The copy of the verify in the throwaway repo fails only on the fresh scratch DB (any path but the shadow path).
+    copy = tmp_path / "repo/scripts/shadow_yh_verify.py"
+    copy.write_text('import sys as _s\n'
+                    f'if "--sends-only" in _s.argv and _s.argv[_s.argv.index("--db") + 1] != {str(out_db)!r}:\n'
+                    '    print("FAIL 1 deliveries come from the import only: attempt_rows=1"); _s.exit(1)\n'
+                    + copy.read_text())
+    refused = run_refresh(tmp_path, snapshot, out_db)
+    assert refused.returncode == 1 and "freshly imported shadow DB fails" in refused.stderr, refused.stderr
+    assert out_db.read_bytes() == working
+
+
+def test_r2_a_clean_db_without_a_run_record_or_with_a_future_receipt_does_not_lock_the_refresh_out(tmp_path):
+    out_db = tmp_path / "shadow/shadow.sqlite3"
+    out_db.parent.mkdir()
+    snapshot = write_snapshot(tmp_path / "snapshot")
+    assert run_refresh(tmp_path, snapshot, out_db).returncode == 0
+    # Built by the importer before it recorded its run (7c38707), and a receipt dated a day after the import.
+    mutate(out_db, "DELETE FROM event_log WHERE event='legacy_import_run'",
+           "UPDATE delivery SET created_at='2099-01-01T00:00:00+00:00' WHERE rowid=(SELECT min(rowid) FROM delivery)")
+    assert cli("--db", str(out_db), "--sends-only").returncode == 0
+    full = cli("--db", str(out_db), "--postiz-counts", "1|0|0")
+    assert full.returncode == 1 and "import_time_unknown" in full.stdout  # the full check still reports it
+    assert run_refresh(tmp_path, snapshot, out_db).returncode == 0
+    assert run_refresh(tmp_path, snapshot, out_db).returncode == 0
+
