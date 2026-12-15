@@ -1,4 +1,5 @@
 """scripts/shadow_yh_daily.sh with stubs for sudo, docker, the Shabbat guard and the steward digest."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -32,17 +33,34 @@ def setup(tmp_path: Path, *, shabbat_rc: int = 1, counts: str = "1|0|0", fail: s
     bin_dir.mkdir()
     log = tmp_path / "calls.log"
     (bin_dir / "sudo").write_text(f'#!/bin/sh\necho "sudo $*" >>{log}\n[ "$1" = -n ] && shift\nexec "$@"\n')
-    (bin_dir / "docker").write_text(
-        f'#!/bin/sh\necho "docker $*" >>{log}\n'
-        f'case "$*" in *" {fail} "*|*" {fail}") [ -n "{fail}" ] && exit 1;; esac\n'
-        f'case "$*" in *" exec "*psql*) echo "{counts}";; esac\nexit 0\n')
-    for stub in ("sudo", "docker"):
-        (bin_dir / stub).chmod(0o755)
     state = tmp_path / "state"
     (state / "factory-db").mkdir(parents=True)
     (state / "compose.env").write_text("CFS_FACTORY_REV=test\n")
     fork = tmp_path / "fork"
     (fork / "deploy").mkdir(parents=True)
+    compose = fork / "deploy/compose.shadow.yml"
+    compose.touch()
+    factory_id, postgres_id = "a" * 64, "b" * 64
+    for service, container, mount in (
+        ("cfs-factory", factory_id, {"Source": str(state / "factory-db"), "Destination": "/var/lib/cfs-factory"}),
+        ("cfs-postgres", postgres_id, {"Type": "volume", "Name": "postiz-cf-shadow_cfs-postgres-data",
+                                      "Destination": "/var/lib/postgresql/data"}),
+    ):
+        labels = {"com.docker.compose.project": "postiz-cf-shadow", "com.docker.compose.service": service,
+                  "com.docker.compose.project.config_files": str(compose)}
+        (bin_dir / f"{container}.json").write_text(
+            json.dumps([{"Id": container, "Config": {"Labels": labels}, "Mounts": [mount]}])
+        )
+    (bin_dir / "docker").write_text(
+        f'#!/bin/sh\necho "docker $*" >>{log}\n'
+        f'case "$*" in "ps "*cfs-postgres) echo "{postgres_id}"; exit 0;;\n'
+        f' "ps "*cfs-factory) echo "{factory_id}"; exit 0;;\n'
+        f' "inspect "*) cat "{bin_dir}/$2.json"; exit $?;;\n'
+        f' "exec "*psql*) echo "{counts}"; exit 0;; esac\n'
+        f'case "$*" in *" {fail} "*|*" {fail}") [ -n "{fail}" ] && exit 1;; esac\n'
+        'exit 0\n')
+    for stub in ("sudo", "docker"):
+        (bin_dir / stub).chmod(0o755)
     source = write_snapshot(tmp_path / "source")
     return {"repo": repo, "home": home, "bin": bin_dir, "log": log, "state": state, "fork": fork, "source": source,
             "db": state / "factory-db/shadow.sqlite3", "notify": tmp_path / "notify.log"}
@@ -63,14 +81,14 @@ def test_a_clean_run_stops_refreshes_starts_and_verifies_in_order_and_leaves_no_
     env = setup(tmp_path)
     done = run(env)
     assert done.returncode == 0, done.stdout + done.stderr
-    order = [line.split(" -f ")[-1].split(" ", 1)[-1] if line.startswith("docker") else line.split(" -- ")[0]
-             for line in calls(env)]
-    assert order == ["sudo -n cat", "sudo -n cat", "sudo -n cat", "stop cfs-factory",
-                     "up -d --no-build --pull never --no-deps --wait --wait-timeout 300 cfs-factory",
-                     order[-1]] and "exec -T cfs-postgres psql" in order[-1]
-    assert "total=3 published=2 planned=1" in done.stdout and done.stdout.count("PASS ") == 5
+    actions = [line for line in calls(env) if line.startswith(("sudo ", "docker compose ", "docker exec "))]
+    assert [line.split(" -- ")[0] for line in actions[:3]] == ["sudo -n cat"] * 3
+    assert len(actions) == 6 and actions[3].endswith(" stop cfs-factory")
+    assert " up -d " in actions[4] and actions[4].endswith(" cfs-factory")
+    assert "psql -X -h /var/run/postgresql -p 5432" in actions[5]
+    assert "total=3 published=2 planned=1" in done.stdout and done.stdout.count(" PASS\n") == 5
     assert env["db"].is_file()
-    assert sorted(path.name for path in env["state"].iterdir()) == ["compose.env", "factory-db"]  # snapshot gone
+    assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
     assert "SECRET" not in done.stdout + done.stderr and "secret-host" not in done.stdout + done.stderr
     assert not env["notify"].exists()
 
@@ -89,16 +107,16 @@ def test_a_failed_stop_skips_the_refresh_but_starts_the_factory_and_reports(tmp_
     assert done.returncode == 1 and "stop cfs-factory" in done.stderr
     assert any(" up -d " in line for line in calls(env)) and not env["db"].exists()
     assert "Shadow YourHelp" in env["notify"].read_text()
-    assert sorted(path.name for path in env["state"].iterdir()) == ["compose.env", "factory-db"]
+    assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
 
 
 def test_postiz_with_a_post_fails_the_run(tmp_path):
     env = setup(tmp_path, counts="1|0|1")
     done = run(env)
-    assert done.returncode == 1 and "FAIL 4" in done.stdout and "verify" in done.stderr
+    assert done.returncode == 1 and "verify check 4 FAIL" in done.stdout and "verify" in done.stderr
 
 
-def test_an_unreadable_source_keeps_the_old_db_and_still_starts_the_factory(tmp_path):
+def test_an_unreadable_source_keeps_the_old_db_without_restarting_the_factory(tmp_path):
     env = setup(tmp_path)
     assert run(env).returncode == 0
     working = env["db"].read_bytes()
@@ -106,5 +124,6 @@ def test_an_unreadable_source_keeps_the_old_db_and_still_starts_the_factory(tmp_
     done = run(env)
     assert done.returncode == 1 and "snapshot posted.jsonl" in done.stderr
     assert env["db"].read_bytes() == working
-    assert sum(" up -d " in line for line in calls(env)) == 2
-    assert sorted(path.name for path in env["state"].iterdir()) == ["compose.env", "factory-db"]
+    assert sum(" up -d " in line for line in calls(env)) == 1
+    assert sum(" stop " in line for line in calls(env)) == 1
+    assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
