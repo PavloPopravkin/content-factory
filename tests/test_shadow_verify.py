@@ -392,7 +392,7 @@ def test_m1_the_refresh_keeps_a_shadow_db_that_shows_sends_and_swaps_a_clean_one
     assert "attempt_rows=1" in refused.stderr and "keeping it as evidence" in refused.stderr
     assert "applied importer" not in refused.stdout  # it stopped before importing
     assert out_db.read_bytes() == evidence
-    assert sorted(path.name for path in out_db.parent.iterdir()) == ["shadow.sqlite3"]  # no scratch left
+    assert sorted(path.name for path in out_db.parent.iterdir()) == ["shadow.sqlite3", "shadow.sqlite3.refresh.lock"]  # no scratch left; the refresh lock stays
 
     out_db.write_bytes(b"not a database" * 100)  # a DB that cannot be verified is not replaced either
     junk = out_db.read_bytes()
