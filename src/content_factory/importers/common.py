@@ -274,9 +274,12 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
         else:
             report.existing += 1
     report.entries = accepted
-    # Only a run that wrote slots is recorded: re-applying the same snapshot must leave the database unchanged. The
-    # shadow refresh builds a fresh database each time, so its run is always recorded.
-    if store is not None and report.added:
+    # A run that wrote slots is recorded; re-applying the same snapshot leaves the database unchanged. A run that wrote
+    # nothing is recorded only when no run of this importer is on record yet: an earlier run that saved its slots and
+    # failed before this event must not leave the plan without a snapshot time forever.
+    if store is not None and (report.added or not store.db.execute(
+            "SELECT 1 FROM event_log WHERE tenant_slug=? AND event=? AND json_extract(details,'$.importer')=? LIMIT 1",
+            (tenant.slug, IMPORT_RUN_EVENT, importer)).fetchone()):
         store.event(tenant.slug, IMPORT_RUN_EVENT, slot_id=None, details={
             "importer": importer, "total": report.total, "published": report.published, "planned": report.planned,
             "skipped": sum(report.skipped.values()), "added": report.added, "existing": report.existing})

@@ -815,6 +815,17 @@ def test_slot_sheet_embeds_allowlisted_photos_and_never_points_at_a_missing_file
     assert 'This file is not on this server' in sheet and 'gone.jpg' not in sheet
 
 
+def test_slot_sheet_survives_a_source_path_the_os_refuses(img_kit, tmp_path):
+    # Review B3 (Sol P2): Path.is_file() raises on a name longer than NAME_MAX; the sheet must still render with its
+    # approval panel instead of answering 500.
+    http, path, clock, _ = img_kit
+    add_media(path, 'long-slot', [('photo', '/' + 'a' * 300 + '.jpg'), ('photo', 'https://media.test/a.jpg')])
+    login(http, clock)
+    response = http.get('/cf/plan/long-slot')
+    assert response.status_code == 200
+    assert 'This file is not on this server' in response.text and 'a' * 300 not in response.text
+
+
 def set_owner(path, owner, channel=None):
     with Store(path) as store, store.db:
         store.db.execute("UPDATE channel SET active_publisher=? WHERE tenant_slug='demo' AND (? IS NULL OR id=?)",

@@ -517,3 +517,28 @@ def test_shadow_refresh_never_replaces_a_working_db_with_an_empty_or_shorter_sna
     assert same.returncode == 0, same.stderr
     assert published_slots(out_db) == 3
     assert sorted(path.name for path in out_db.parent.iterdir()) == ["shadow.sqlite3"]  # no scratch or sidecars left
+
+
+def test_import_run_is_recorded_after_an_earlier_run_saved_slots_but_not_its_record(tmp_path):
+    # Review B3 (Sol P2): a run that saved its slots and failed before the run record must not leave the plan without a
+    # snapshot time; re-applying after that stays a no-op.
+    out_db = tmp_path / "shadow/shadow.sqlite3"
+    out_db.parent.mkdir()
+    snap = write_snapshot(tmp_path / "snap", 3)
+    first = run_refresh(tmp_path, snap, out_db)
+    assert first.returncode == 0, first.stderr
+    with Store(out_db) as store, store.db:
+        store.db.execute("DELETE FROM event_log WHERE event='legacy_import_run'")
+    def runs():
+        with Store(out_db) as store:
+            return store.db.execute("SELECT count(*) FROM event_log WHERE event='legacy_import_run'").fetchone()[0]
+    def apply():
+        result = subprocess.run([sys.executable, "-m", "content_factory.cli", "--tenants-root", str(ROOT / "tenants"),
+                                 "import", "yourhelp", "--tenant", "yourhelp", "--source", str(snap / "slots.json"),
+                                 "--state", str(snap / "slots-state.json"), "--journal", str(snap / "posted.jsonl"),
+                                 "--db", str(out_db), "--apply"], capture_output=True, text=True,
+                                env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+    assert "added=0" in apply() and runs() == 1
+    assert "added=0" in apply() and runs() == 1

@@ -342,6 +342,15 @@ def approve_panel(store: Store, session: Session, slot: dict[str, Any]) -> dict[
             "content_hash": slot["hash"], "slot_id": slot["id"], "message": None, "history": []}
 
 
+def is_local_file(path: str) -> bool:
+    """A legacy source path is display data: a name the OS refuses (too long, a NUL byte) means "not on this
+    server", never a 500 that would also hide the approval panel and the hash diagnostics."""
+    try:
+        return bool(path) and Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime,
                 img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     slug = session.tenant_slug
@@ -352,7 +361,7 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
         asset["image_url"] = thumbnails([asset], img_hosts)["tiles"][0]["image_url"]
         # Display only (approval still reads `previewable`): a legacy file that is not on this server would be a
         # broken <img>, so the sheet says so instead.
-        asset["on_disk"] = asset["previewable"] and Path(sources.get(asset["id"], "")).is_file()
+        asset["on_disk"] = asset["previewable"] and is_local_file(sources.get(asset["id"], ""))
     channels = channels_view(store, slug, data, now)["channels"]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? AND slot_id=? ORDER BY ts DESC,rowid DESC""", (slug, slot.id))]
