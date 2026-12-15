@@ -2,7 +2,8 @@ from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator,
+                      model_serializer, model_validator)
 
 
 class Model(BaseModel):
@@ -96,7 +97,7 @@ class Asset(Model):
     id: str = Field(default_factory=new_id)
     tenant_slug: str
     source: str
-    kind: str = Field(pattern=r"^(photo|video)$")
+    kind: str = Field(pattern=r"^(photo|video|voice)$")
     sha256: str | None = None
     size: int | None = Field(default=None, ge=0)
     width: int | None = Field(default=None, gt=0)
@@ -106,6 +107,14 @@ class Asset(Model):
     origin: AssetOrigin | None = None
     captured_at: AwareDatetime | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
+    transcript: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.transcript is None:
+            data.pop("transcript", None)
+        return data
 
 
 class Slot(Model):

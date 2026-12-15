@@ -22,6 +22,7 @@ from typing import Any
 
 from .. import shabbat
 from ..config import ShabbatLocation, Tenant
+from ..media.qa import Transcriber
 from ..models import BotBinding, IngressKind, Member, Role
 from ..shabbat import Code, Verdict
 from ..storage import Store
@@ -82,10 +83,12 @@ def _command(message: str) -> str | None:
 class Gateway:
     def __init__(self, store: Store, tenants: Mapping[str, Tenant], io: TelegramIO, *,
                  secrets: Callable[[str], str], media_dir: Path,
-                 clock: Callable[[], datetime] = _utcnow) -> None:
+                 clock: Callable[[], datetime] = _utcnow, transcriber: Transcriber | None = None,
+                 defer_processing: bool = False) -> None:
         """Fails at construction (not at the first update) when a bot names a tenant that was not loaded or its
         webhook secret is missing or weak. Bots in `steward` mode have no webhook of ours and are not served."""
         self.store, self.tenants, self.io, self.media_dir, self.clock = store, tenants, io, Path(media_dir), clock
+        self.transcriber, self.defer_processing = transcriber, defer_processing
         self.callbacks: dict[str, CallbackHandler] = {}
         self._bots: dict[str, BotBinding] = {}
         self._secret: dict[str, bytes] = {}
@@ -105,9 +108,9 @@ class Gateway:
                                  "of A-Z a-z 0-9 _ -")
             places = {(p.name, p.lat, p.lon, p.tz): p for slug in binding.tenant_slugs for p in tenants[slug].shabbat_locations}
             self._bots[bot_id], self._secret[bot_id], self._locations[bot_id] = binding, token.encode(), tuple(places.values())
-        self.sessions = Sessions(store, self._silence_end)
-        self.ingress = Ingress(store, self.sessions)
         self.outbox = Outbox(store, io, self._verdict, clock)
+        self.sessions = Sessions(store, self._silence_end, on_close=self._batch_closed)
+        self.ingress = Ingress(store, self.sessions, on_reject=self._tell_rejected)
 
     def start(self) -> None:
         """Once at process start: a message that was mid-send when the last process died is `unknown`, not resent."""
@@ -148,6 +151,14 @@ class Gateway:
             resume = None
         return (resume or at) + SILENCE
 
+    def _finish_at(self, bot_id: str, at: datetime) -> datetime | None:
+        """A finish request becomes due on arrival or once the bot's window ends."""
+        try:
+            verdict = self._verdict(bot_id, at)
+        except Exception:
+            return None
+        return at if verdict.allowed else verdict.resume_at
+
     # --- phase one: the webhook ------------------------------------------------------------------------------
 
     def authenticate(self, bot_id: str, secret: str | None) -> WebhookResult | None:
@@ -174,7 +185,7 @@ class Gateway:
         if not self._members(bot_id, parsed.tg_user_id):
             return WebhookResult(200, "unknown_sender")  # nothing of a stranger is stored
         stored = self.ingress.persist(bot_id, parsed, body.decode("utf-8"), self.clock())
-        if stored:
+        if stored and not self.defer_processing:
             try:
                 self.process_pending()
             except Exception:
@@ -231,6 +242,10 @@ class Gateway:
             self._reply(row.bot_id, parsed.chat_id, language, "hello", f"hello:{row.update_id}")
         elif command == "/tenant":
             self._on_switch(row, parsed, eligible, language)
+        elif parsed.kind == IngressKind.TEXT and parsed.text.strip().casefold() == "готово":
+            batch = self.sessions.current(row.bot_id, row.tg_user_id)
+            if batch and (batch.tenant_slug is None or batch.tenant_slug in {m.tenant_slug for m in eligible}):
+                self.sessions.request_close(batch, self._finish_at(row.bot_id, row.ts))
         else:
             assigned = self.ingress.assign(row, parsed, eligible)
             if assigned.choices:
@@ -266,16 +281,18 @@ class Gateway:
 
     def _on_tenant_tap(self, row: IngressRow, parsed: Parsed, eligible: list[Member], nonce: str, language: str) -> None:
         result = self.sessions.redeem(row.bot_id, nonce, row.tg_user_id, row.ts,
-                                      {m.tenant_slug: m for m in eligible})
+                                      {m.tenant_slug: m for m in eligible}, finish_at=self._finish_at(row.bot_id, row.ts))
         if result.outcome == "chosen" and result.batch and result.member:
-            counts = self.sessions.counts(result.batch.batch_id)
-            said = self._ack(result.member.language, counts, result.batch)
+            batch, member = result.batch, result.member
+            counts = self.sessions.counts(batch.batch_id)
+            said = "" if batch.finish_requested else self._ack(member.language, counts, batch)
+            reply_key = "chosen_finished" if batch.finish_requested else "chosen"
             self.outbox.enqueue(
-                bot_id=row.bot_id, chat_id=parsed.chat_id, kind="reply", dedupe_key=f"chosen:{result.batch.batch_id}",
-                text=" ".join(filter(None, [text(result.member.language, "tenant_chosen",
-                                                 tenant=self.tenants[result.member.tenant_slug].name), said])))
-            self.sessions.mark_acked(result.batch.batch_id, counts)
-            self.outbox.expire(row.bot_id, self.sessions.card_keys(result.batch.batch_id))  # answered: withdraw the card
+                bot_id=row.bot_id, chat_id=parsed.chat_id, kind="reply", dedupe_key=f"{reply_key}:{batch.batch_id}",
+                text=" ".join(filter(None, [text(member.language, "tenant_chosen",
+                                                 tenant=self.tenants[member.tenant_slug].name), said])))
+            self.sessions.mark_acked(batch.batch_id, counts)
+            self.outbox.expire(row.bot_id, self.sessions.card_keys(batch.batch_id))  # answered: withdraw the card
         elif result.outcome == "expired" and result.batch and row.ts < result.batch.expires_at:
             # the card timed out but the files still wait: give the person a fresh one
             self._ask_tenant(row.bot_id, parsed.chat_id, result.batch,
@@ -283,15 +300,32 @@ class Gateway:
         # "already" and "unknown" (a second tap, a stale card, somebody else's tap): nothing happens
 
     @staticmethod
-    def _ack(language: str, counts: Mapping[str, int], batch: Batch) -> str:
+    def _ack(language: str, counts: Mapping[str, int], batch: Batch, *, waiting: bool = True) -> str:
         parts = []
         if counts["media"] > batch.acked_media:
-            parts.append(text(language, "ack_media", n=counts["media"], minutes=int(SILENCE.total_seconds() // 60)))
+            key = "ack_media" if waiting else "ack_media_closed"
+            parts.append(text(language, key, n=counts["media"], minutes=int(SILENCE.total_seconds() // 60)))
         if counts["text"] > batch.acked_text:
             parts.append(text(language, "ack_text"))
         if counts["voice"] > batch.acked_voice:
             parts.append(text(language, "ack_voice"))
         return " ".join(parts)
+
+    def _batch_closed(self, batch: Batch) -> None:
+        if batch.state == BatchState.ABANDONED:
+            self.outbox.expire(batch.bot_id, self.sessions.card_keys(batch.batch_id))
+        if batch.state != BatchState.READY or not batch.finish_requested or batch.tenant_slug is None:
+            return
+        keys = [r[0] for r in self.store.db.execute(
+            """SELECT dedupe_key FROM bot_outbox WHERE bot_id=? AND state IN ('queued','held')
+                AND (dedupe_key GLOB ? OR dedupe_key=?)""",
+            (batch.bot_id, f"ack:{batch.batch_id}:*", f"chosen:{batch.batch_id}"))]
+        self.outbox.expire(batch.bot_id, keys)
+        member = self.store.member_by_tg(batch.tenant_slug, batch.tg_user_id)
+        session = self.sessions.session(batch.bot_id, batch.tg_user_id)
+        if member is not None and session is not None:
+            self._reply(batch.bot_id, session.tg_chat_id, member.language, "batch_finished",
+                        f"finish:{batch.batch_id}")
 
     # --- phase three: the pump -------------------------------------------------------------------------------
 
@@ -309,15 +343,19 @@ class Gateway:
                 report.windowed.append(bot_id)
                 continue
             self._acknowledge(bot_id, now)  # before closing: a pump that ran late still tells the person what arrived
-            for closed in self.sessions.close_expired(bot_id, now):
-                if closed.state == BatchState.ABANDONED:  # nobody answered: the question must not arrive later
-                    self.outbox.expire(bot_id, self.sessions.card_keys(closed.batch_id))
+            self.sessions.close_expired(bot_id, now)
+        self.outbox.flush(report.flush)  # tell the person the batch closed before transcription can block the pump
+        rejected = False
+        for bot_id in self._bots:
+            if bot_id in report.windowed:
+                continue
             made = self.ingress.materialize(bot_id, io=self.io, media_dir=self.media_dir, gate=self._verdict,
-                                            clock=self.clock)
+                                            clock=self.clock, transcriber=self.transcriber,
+                                            locations=self._locations[bot_id])
             report.assets += len(made.created)
-            for rejected, reason in made.rejected:
-                self._tell_rejected(rejected, reason)
-        report.flush = self.outbox.flush()
+            rejected = rejected or bool(made.rejected)
+        if rejected:
+            self.outbox.flush(report.flush)
         return report
 
     def _acknowledge(self, bot_id: str, now: datetime) -> None:
@@ -330,17 +368,20 @@ class Gateway:
             counts = self.sessions.counts(batch.batch_id)
             with immediate(self.store.db):
                 self.outbox.enqueue(bot_id=bot_id, chat_id=session.tg_chat_id, kind="reply",
-                                    text=self._ack(member.language, counts, batch),
+                                    text=self._ack(member.language, counts, batch,
+                                                   waiting=batch.state == BatchState.COLLECTING and now < batch.expires_at),
                                     dedupe_key=f"ack:{batch.batch_id}:{counts['media']}:{counts['text']}:{counts['voice']}")
                 self.sessions.mark_acked(batch.batch_id, counts)
 
     def _tell_rejected(self, row: IngressRow, reason: str) -> None:
         log.warning("media %s/%s not accepted: %s", row.bot_id, row.update_id, reason)
-        if reason != "too_large" or row.tenant_slug is None:
+        if reason not in ("too_large", "invalid_audio", "transcription_failed") or row.tenant_slug is None:
             return
-        member, session = self.store.member_by_tg(row.tenant_slug, row.tg_user_id), self.sessions.session(row.bot_id, row.tg_user_id)
-        if member and session:
-            self._reply(row.bot_id, session.tg_chat_id, member.language, "file_too_large", f"big:{row.update_id}",
+        member = self.store.member_by_tg(row.tenant_slug, row.tg_user_id)
+        parsed = parse_update(self.ingress.raw(row))
+        if member and parsed:
+            key = "file_too_large" if reason == "too_large" else "voice_unreadable"
+            self._reply(row.bot_id, parsed.chat_id, member.language, key, f"media_error:{row.update_id}",
                         mb=MAX_DOWNLOAD_BYTES // (1024 * 1024))
 
 

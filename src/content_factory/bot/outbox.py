@@ -191,8 +191,9 @@ class Outbox:
             log.warning("outbox: %d message(s) were mid-send at restart, outcome unknown, not resent", n)
         return n
 
-    def flush(self) -> FlushReport:
-        report = FlushReport()
+    def flush(self, report: FlushReport | None = None) -> FlushReport:
+        if report is None:
+            report = FlushReport()
         runs: dict[tuple[str, int], list[OutboxRow]] = {}  # open runs of mergeable rows, per chat
 
         def close(key: tuple[str, int]) -> None:
