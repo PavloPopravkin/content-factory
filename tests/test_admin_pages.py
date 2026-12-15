@@ -824,6 +824,10 @@ def test_slot_sheet_survives_a_source_path_the_os_refuses(img_kit, tmp_path):
     response = http.get('/cf/plan/long-slot')
     assert response.status_code == 200
     assert 'This file is not on this server' in response.text and 'a' * 300 not in response.text
+    # The preview route of the same file answers 404 like any missing file, not 500 (review B3 round 2, P3).
+    with Store(path) as store:
+        long_id = next(a.id for a in store.media(store.get_slot('demo', 'long-slot')) if a.source.startswith('/aaa'))
+    assert http.get(f'/cf/media/long-slot/{long_id}').status_code == 404
 
 
 def set_owner(path, owner, channel=None):

@@ -189,7 +189,7 @@ def screen_router() -> APIRouter:
             except ValueError:
                 asset = None
         mime = views.preview_type(asset) if asset else None
-        if mime is None or not Path(asset.source).is_file():
+        if mime is None or not views.is_local_file(asset.source):
             raise HTTPException(404, "Page not found")
         return FileResponse(asset.source, media_type=mime, headers={"Content-Disposition": "inline"})
 
