@@ -24,6 +24,8 @@ PART_KINDS = {"post_id": "post", "video_id": "video", "photo_id": "photo", "medi
               "message_id": "message", "message_ids": "message", "story_id": "story", "story_ids": "story",
               "id": "post", "name": "post"}
 VIDEO = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+# One event_log row per applied import. The plan page dates a shadow plan's snapshot from the newest one.
+IMPORT_RUN_EVENT = "legacy_import_run"
 
 
 @dataclass
@@ -272,3 +274,9 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
         else:
             report.existing += 1
     report.entries = accepted
+    # Only a run that wrote slots is recorded: re-applying the same snapshot must leave the database unchanged. The
+    # shadow refresh builds a fresh database each time, so its run is always recorded.
+    if store is not None and report.added:
+        store.event(tenant.slug, IMPORT_RUN_EVENT, slot_id=None, details={
+            "importer": importer, "total": report.total, "published": report.published, "planned": report.planned,
+            "skipped": sum(report.skipped.values()), "added": report.added, "existing": report.existing})

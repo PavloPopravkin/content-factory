@@ -666,7 +666,7 @@ class Store:
             """SELECT id,tenant_slug,slot_id,slot_version,content_hash,actor,via,nonce,ts FROM approval
             WHERE tenant_slug=? AND slot_id=? ORDER BY ts,rowid""", (tenant, slot_id))]
 
-    def event(self, tenant: str, event: str, *, slot_id: str, delivery_id: str | None = None,
+    def event(self, tenant: str, event: str, *, slot_id: str | None, delivery_id: str | None = None,
               details: dict | None = None) -> None:
         with self.db:
             self._event(tenant, event, slot_id=slot_id, delivery_id=delivery_id, details=details)

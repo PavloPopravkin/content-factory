@@ -280,3 +280,19 @@ table.data a { font-weight: 500; white-space: nowrap; }
 .slot-note { display: flex; gap: var(--space-2xs); align-items: flex-start; font-size: var(--text-sm); color: var(--color-muted); }
 .slot-note .icon { width: 1em; height: 1em; margin-top: 0.2em; }
 @container (max-width: 28rem) { .facts { grid-template-columns: minmax(0, 1fr); gap: 0; } .facts dd { margin-bottom: var(--space-sm); } }
+
+/* Plan at a glance (B3): where a shadow plan comes from, media tiles, planned versus published. */
+.page-head .page-note { display: flex; gap: var(--space-2xs); align-items: flex-start; margin-top: var(--space-2xs); max-width: 72ch; font-size: var(--text-sm); }
+.page-note .icon { width: 1em; height: 1em; margin-top: 0.2em; }
+/* The whole card is one link (.slot-top > a::after); the tiles let clicks through to it. */
+.thumbs { display: grid; grid-template-columns: repeat(4, minmax(0, 3.5rem)); gap: var(--space-2xs); pointer-events: none; }
+.thumb { position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden; border-radius: calc(var(--radius) - 2px); background: var(--color-paper-3); color: var(--color-muted); }
+.thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.thumb .icon { width: 1.25rem; height: 1.25rem; }
+.thumb-video .icon { width: 1.75rem; height: 1.75rem; padding: 0.45rem; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--color-ink) 14%, transparent); color: var(--color-ink); }
+.thumb-more { font-size: var(--text-sm); font-weight: 600; color: var(--color-ink-2); font-variant-numeric: tabular-nums; }
+.st-planned { background: var(--tone-info-bg); color: var(--tone-info-ink); }
+.st-not_sent { background: var(--tone-warn-bg); color: var(--tone-warn-ink); }
+/* Not happened yet: an outline on the page instead of a filled card. */
+.slot.is-planned { background: transparent; border-style: dashed; border-color: var(--color-muted); }
+.slot.is-planned:hover { background: var(--color-paper-2); }

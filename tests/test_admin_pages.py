@@ -17,9 +17,9 @@ from content_factory import shabbat
 from content_factory.admin import screens, views
 from content_factory.admin.app import PLATFORM_SCREENS, TENANT_SCREENS, create_app
 from content_factory.config import load_tenant
-from content_factory.models import ActivePublisher, Result, Role, Slot
+from content_factory.models import ActivePublisher, Asset, Result, Role, Slot
 from content_factory.storage import migration_files
-from content_factory.storage import ApprovalDenied, ApprovalError, Store
+from content_factory.storage import ApprovalDenied, ApprovalError, Store, utc_text
 
 CSP = ("frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
        "img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
@@ -391,7 +391,7 @@ def test_plan_models_match_hash_approval_journal_and_read_only_state(kit):
         assert re.fullmatch('[0-9a-f]{64}', rows['approved']['hash'])
         plan = views.plan_view(store, 'demo', data, {}, NOW)
         assert len(plan['days']) == 7 and plan['week'].weekday() == 0
-        assert plan['totals'] == {'slots': 9, 'awaiting': 7, 'approved': 2, 'blocked': 1}
+        assert plan['totals'] == {'slots': 9, 'published': 1, 'planned': 5, 'awaiting': 7, 'approved': 2, 'blocked': 1}
         assert views.plan_view(store, 'demo', data, {'week': 'invalid'}, NOW)['week'] == plan['week']
         history = views.library_view(store, 'demo', {'view': 'history'}, NOW)
         assert len(history['assets']) == 1 and history['assets'][0]['permalink'] == 'https://posts.test/history'
@@ -698,3 +698,181 @@ def test_unreadable_media_is_judged_with_the_longer_video_lead(kit, monkeypatch)
         monkeypatch.setattr(Store, 'content_hash', broken)
         row = views.slot_row(store, 'demo', slot, data)
         assert row['hash_error'] and row['shabbat']['code'] == 'send_deadline' and not row['shabbat']['allowed']
+
+
+# --- B3: the plan at a glance (thumbnails, CSP image origins, shadow source line, status chips) --------------------
+
+IMG_CSP = CSP.replace("img-src 'self' data:;", "img-src 'self' data: https://media.test;")
+
+
+def card(html, slot_id):
+    match = re.search(rf'<article[^>]*data-slot-id="{re.escape(slot_id)}".*?</article>', html, re.S)
+    assert match, slot_id
+    return match.group(0)
+
+
+def status_chips(html):
+    block = re.search(r'data-cf="slot-status">(.*?)</div>', html, re.S).group(1)
+    return re.findall(r'<span class="badge (st-[^"]+)">([^<]+)</span>', block)
+
+
+@pytest.fixture
+def img_kit(tmp_path, seeded):
+    """The seeded copy behind an app that may show photos from https://media.test."""
+    directory, seeded_ids = seeded
+    clock = Clock()
+    path = tmp_path / 'admin.sqlite3'
+    shutil.copy2(directory / 'admin.sqlite3', path)
+    app = create_app(path, settings(), clock=clock, img_hosts='https://media.test')
+    with TestClient(app, raise_server_exceptions=False) as http:
+        yield http, path, clock, dict(seeded_ids)
+
+
+@pytest.mark.parametrize('value, expected', [
+    ('', ()),
+    ('  ', ()),
+    ('https://yourhelpfund.org.ua', ('https://yourhelpfund.org.ua',)),
+    ('HTTPS://Media.Test https://cdn.media.test:8443\thttps://media.test:443 https://media.test',
+     ('https://media.test', 'https://cdn.media.test:8443')),
+])
+def test_image_origins_accept_only_https_origins(value, expected):
+    assert views.image_origins(value) == expected
+
+
+@pytest.mark.parametrize('value', [
+    'http://media.test', 'media.test', 'https://media.test/', 'https://media.test/wp-content', 'https://*.media.test',
+    'https://media.test;script-src', "'unsafe-inline'", 'data:', 'https://user@media.test', 'https://media.test:0',
+    'https://media.test:70000', 'https://-bad.test', 'https://media.test?x=1', 'https://media.test#x', 'https://',
+    'https://yourhelpfund.org.ua http://yourhelpfund.org.ua'])
+def test_image_origins_refuse_anything_else_and_the_app_does_not_start(value, monkeypatch, tmp_path):
+    from content_factory.admin import app as admin_app
+
+    with pytest.raises(ValueError, match='CF_ADMIN_IMG_HOSTS'):
+        views.image_origins(value)
+    with pytest.raises(ValueError, match='CF_ADMIN_IMG_HOSTS'):
+        create_app(tmp_path / 'never-read.sqlite3', settings(), img_hosts=value)
+    monkeypatch.setenv('CF_ADMIN_IMG_HOSTS', value)
+    with pytest.raises(ValueError, match='CF_ADMIN_IMG_HOSTS'):
+        admin_app.app_from_env()  # before the database, the policy API or the auth settings are read
+
+
+def test_csp_adds_only_the_configured_image_origins(img_kit):
+    http, _, clock, _ = img_kit
+    assert http.get('/cf/static/admin.css').headers['Content-Security-Policy'] == IMG_CSP
+    login(http, clock)
+    assert http.get('/cf/plan').headers['Content-Security-Policy'] == IMG_CSP
+
+
+def add_media(path, slot_id, sources, at=NOW+timedelta(hours=2)):
+    """A slot of this week with its own assets, given as (kind, source) pairs in order."""
+    with Store(path) as store:
+        channel = store.get_slot('demo', 'demo-awaiting-slot').channel_ids[0]
+        assets = [Asset(id=f'{slot_id}-asset-{n}', tenant_slug='demo', source=source, kind=kind, sha256='a'*64)
+                  for n, (kind, source) in enumerate(sources)]
+        with store.db:
+            store.db.executemany('INSERT INTO asset VALUES(?,?,?)', [(a.id, 'demo', a.model_dump_json()) for a in assets])
+        store.add_slot(Slot(id=slot_id, tenant_slug='demo', at=at, kind='post', channel_ids=[channel],
+                            caption='thumbs', media_ids=[a.id for a in assets]))
+
+
+def test_plan_thumbnails_show_allowlisted_photos_tiles_for_the_rest_and_a_count(img_kit, tmp_path):
+    http, path, clock, _ = img_kit
+    missing = str(tmp_path / 'legacy' / 'not-here.jpg')
+    add_media(path, 'thumbs-slot', [('photo', 'https://media.test/a.jpg'), ('video', 'https://media.test/b.mp4'),
+                                    ('photo', 'https://media.test/c.jpg'), ('photo', missing),
+                                    ('photo', 'https://media.test/e.jpg')])
+    add_media(path, 'tiles-slot', [('photo', 'https://elsewhere.test/a.jpg'), ('photo', 'http://media.test/a.jpg'),
+                                   ('photo', 'https://user:pw@media.test/a.jpg'), ('photo', 'https://media.test:8443/a.jpg')])
+    add_media(path, 'local-slot', [('photo', missing), ('video', str(tmp_path / 'legacy' / 'clip.mp4'))])
+    login(http, clock)
+    page = http.get('/cf/plan').text
+    thumbs = card(page, 'thumbs-slot')
+    assert re.findall(r'<img src="([^"]+)"', thumbs) == ['https://media.test/a.jpg', 'https://media.test/c.jpg']
+    assert all('alt=""' in tag and 'loading="lazy"' in tag and 'referrerpolicy="no-referrer"' in tag
+               for tag in re.findall(r'<img [^>]+>', thumbs))
+    assert 'role="img" aria-label="4 photos, 1 video"' in thumbs
+    assert len(re.findall(r'class="thumb thumb-(?:photo|video)"', thumbs)) == 3 and '>+2</span>' in thumbs
+    assert '#ph-play' in thumbs and ' media</span>' not in thumbs  # the tiles carry the count
+    tiles = card(page, 'tiles-slot')  # another origin, http, credentials, another port: never an <img>
+    assert '<img' not in tiles and tiles.count('#ph-image') == 3 and '>+1</span>' in tiles
+    local = card(page, 'local-slot')
+    assert '<img' not in local and '/cf/media/' not in local and '#ph-image' in local and '#ph-play' in local
+    assert 'not-here' not in page and 'clip.mp4' not in page  # local paths are never printed
+    # Without an allowlist nothing is embedded: every tile is a glyph, so no CSP refusal and no broken image.
+    with TestClient(create_app(path, settings(), clock=clock)) as plain:
+        login(plain, clock)
+        assert '<img' not in plain.get('/cf/plan').text
+
+
+def test_slot_sheet_embeds_allowlisted_photos_and_never_points_at_a_missing_file(img_kit, tmp_path):
+    http, path, clock, _ = img_kit
+    add_media(path, 'sheet-slot', [('photo', 'https://media.test/a.jpg'), ('photo', str(tmp_path / 'gone.jpg')),
+                                   ('photo', 'https://elsewhere.test/b.jpg')])
+    login(http, clock)
+    sheet = http.get('/cf/plan/sheet-slot').text
+    assert re.findall(r'<img class="media-preview" src="([^"]+)"', sheet) == ['https://media.test/a.jpg']
+    assert 'href="https://elsewhere.test/b.jpg"' in sheet and '/cf/media/' not in sheet
+    assert 'This file is not on this server' in sheet and 'gone.jpg' not in sheet
+
+
+def set_owner(path, owner, channel=None):
+    with Store(path) as store, store.db:
+        store.db.execute("UPDATE channel SET active_publisher=? WHERE tenant_slug='demo' AND (? IS NULL OR id=?)",
+                         (owner, channel, channel))
+
+
+def test_shadow_source_line_needs_every_channel_legacy_and_dates_the_newest_import_run(kit):
+    http, path, clock, _ = kit
+    login(http, clock)
+    assert 'data-cf="plan-source"' not in http.get('/cf/plan').text  # factory channels: the factory publishes
+    set_owner(path, 'legacy_yourhelp')
+    page = http.get('/cf/plan').text
+    assert 'Plan from YourHelp autopost, snapshot time not recorded. Read only: the old pipeline publishes.' in page
+    with Store(path) as store, store.db:
+        for hours in (30, 2):
+            store.db.execute('INSERT INTO event_log VALUES(?,?,?,?,?,?,?)', (f'run-{hours}', 'demo', None, None,
+                             utc_text(NOW-timedelta(hours=hours)), 'legacy_import_run', '{}'))
+        channels = [row[0] for row in store.db.execute("SELECT id FROM channel WHERE tenant_slug='demo' ORDER BY id")]
+    line = re.search(r'<p class="page-note" data-cf="plan-source">.*?</p>', http.get('/cf/plan').text, re.S).group(0)
+    assert 'Plan from YourHelp autopost, snapshot Thu 5 Nov 10:00 UTC (2 hr ago). Read only' in line
+    set_owner(path, 'factory', channels[0])  # one channel already moved to the factory: not a shadow plan any more
+    assert 'data-cf="plan-source"' not in http.get('/cf/plan').text
+    set_owner(path, 'legacy_autopost')
+    assert 'Plan from autopost, snapshot Thu 5 Nov 10:00 UTC' in http.get('/cf/plan').text
+    with Store(path) as store, store.db:  # a factory channel known only to the channel table still counts
+        store.db.execute("INSERT INTO channel(tenant_slug,id,config,active_publisher) VALUES('demo','db-only','{}','factory')")
+    assert 'data-cf="plan-source"' not in http.get('/cf/plan').text
+
+
+def test_chips_show_approval_only_when_needed_and_planned_differs_from_published(kit):
+    http, path, clock, ids = kit
+    login(http, clock)
+    page = http.get('/cf/plan').text
+
+    def chips(slot):
+        return status_chips(card(page, ids[f'demo-{slot}']))
+
+    assert chips('awaiting') == [('st-awaiting', 'awaiting approval'), ('st-planned', 'planned')]
+    assert chips('stale') == [('st-stale', 're-approval needed'), ('st-planned', 'planned')]
+    assert chips('delivered') == [('st-approved', 'approved'), ('st-published', 'published')]
+    assert chips('cancelled') == [('st-awaiting', 'awaiting approval'), ('st-cancelled', 'cancelled')]
+    assert chips('missed') == [('st-awaiting', 'awaiting approval'), ('st-missed', 'missed')]
+    assert 'class="slot is-planned"' in card(page, ids['demo-awaiting'])
+    assert 'is-planned' not in card(page, ids['demo-delivered']) + card(page, ids['demo-missed'])
+    assert '>Awaiting approval<' in page and 'class="hash muted"' in page
+    clock.now = NOW+timedelta(minutes=90)  # the awaiting post's time has passed and nothing was delivered
+    page = http.get('/cf/plan').text
+    assert chips('awaiting') == [('st-awaiting', 'awaiting approval'), ('st-not_sent', 'not sent')]
+    # An auto-approval tenant has nothing to approve: no approval chip, no approval stats, no approval hash.
+    with Store(path) as store, store.db:
+        store.db.execute("""UPDATE tenant SET config=json_set(config, '$.approval.mode', 'auto',
+            '$.approval.require_for_kinds', json('[]')) WHERE tenant_slug='demo'""")
+    clock.now = NOW
+    page = http.get('/cf/plan').text
+    for text in ('not required', 'awaiting approval', 're-approval needed', '>Awaiting approval<', '>Approved<',
+                 'class="hash muted"'):
+        assert text not in page, text
+    assert chips('awaiting') == [('st-planned', 'planned')] and chips('delivered') == [('st-published', 'published')]
+    assert re.findall(r'<span class="stat-label">([^<]+)</span>', page) == ['Posts', 'Published', 'Planned', 'Blocked by Shabbat']
+    sheet = http.get(f'/cf/plan/{ids["demo-delivered"]}').text
+    assert status_chips(sheet) == [('st-published', 'published')] and 'not required' not in sheet

@@ -7,6 +7,10 @@
 # The shadow Postiz organisation is written only into a private copy of the tenant made here. The shared
 # tenants/<slug>/tenant.yaml stays without postiz_org_id and key ref, so the policy API, admin and health watchdog
 # of every other deployment that reads it keep treating the tenant as one without Postiz.
+#
+# Optional CF_ADMIN_IMG_HOSTS (B3): https origins of the photos in the snapshot, space-separated, for example
+# "https://yourhelpfund.org.ua". The plan then shows them as thumbnails, loaded by the viewer's browser; unset keeps
+# kind tiles. A malformed value stops the admin at start.
 set -eu
 
 : "${CF_DB:?}" "${CF_TENANTS_ROOT:?}" "${CF_SHADOW_TENANT:?}" "${CF_SHADOW_MEMBER_TG_USER_ID:?}"

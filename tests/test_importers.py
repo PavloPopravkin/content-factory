@@ -115,6 +115,11 @@ def test_yourhelp_import_is_read_only_until_apply_and_idempotent(tmp_path, monke
             ("yourhelp",)).fetchone()[0]) == {
                 "actor": "import:yourhelp", "via": "import", "reason": "legacy approval"}
         assert store.media(future_slot)[0].source == str(tmp_path / "media/absent.mp4")
+        # The plan page dates a shadow plan's snapshot from this row (B3).
+        run, = store.db.execute("SELECT details FROM event_log WHERE tenant_slug=? AND event='legacy_import_run'",
+                                ("yourhelp",))
+        assert json.loads(run[0]) == {"importer": "yourhelp", "total": 5, "published": 1, "planned": 1,
+                                      "skipped": 3, "added": 2, "existing": 0}
         assert {slot.id for slot in slots}.isdisjoint(slot.id for slot in store.slots("other"))
         assert not list(store.db.execute("PRAGMA foreign_key_check"))
     assert "added=0 existing=2" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")

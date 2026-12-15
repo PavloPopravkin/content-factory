@@ -140,7 +140,7 @@ def screen_router() -> APIRouter:
                 elif name == "library":
                     model = views.library_view(store, slug, query, now)
                 elif name == "plan":
-                    model = views.plan_view(store, slug, data, query, now)
+                    model = views.plan_view(store, slug, data, query, now, request.app.state.img_hosts)
                 elif name == "approvals":
                     model = views.approvals_view(store, slug, data, now)
                 elif name == "policy":
@@ -169,7 +169,8 @@ def screen_router() -> APIRouter:
             with Store(request.app.state.admin.db_path) as store:
                 slot = get_slot(store, session, slot_id)
                 context = common(request, session, screen, store)
-                model = views.slot_detail(store, session, slot, context["tenant_data"], context["now"])
+                model = views.slot_detail(store, session, slot, context["tenant_data"], context["now"],
+                                          request.app.state.img_hosts)
                 return render("slot.html", {**context, **model})
 
     detail_route("/plan/{slot_id}", "plan", (Role.ADMIN, Role.APPROVER))
