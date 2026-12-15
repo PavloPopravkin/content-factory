@@ -1,8 +1,11 @@
 from datetime import datetime, timezone
 from functools import partial
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 
 from typer.testing import CliRunner
 import pytest
@@ -441,3 +444,86 @@ def test_container_only_receipt_is_archived_as_unknown(tmp_path):
         assert receipt.state == State.UNKNOWN
         assert receipt.external_ids == {"container": "123"}
         assert not store.parts("yourhelp", receipt.id)
+
+
+def run_refresh(tmp_path, snapshot, out_db):
+    """scripts/shadow_yh_refresh.sh in a throwaway repo root: the real script, sources and tenants, the test's
+    Python behind .venv/bin/python, and a Shabbat guard that answers "not in the window" (exit 1, no stderr)."""
+    repo = tmp_path / "repo"
+    if not repo.exists():
+        (repo / "scripts").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/shadow_yh_refresh.sh", repo / "scripts")
+        (repo / "src").symlink_to(ROOT / "src")
+        (repo / "tenants").symlink_to(ROOT / "tenants")
+        python = repo / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        python.chmod(0o755)
+        guard = tmp_path / "home/www/server-root/scripts/lib/shabbat.py"
+        guard.parent.mkdir(parents=True)
+        guard.write_text("raise SystemExit(1)\n")
+    return subprocess.run(["bash", str(repo / "scripts/shadow_yh_refresh.sh"), str(snapshot), str(out_db)],
+                          env={**os.environ, "HOME": str(tmp_path / "home")}, capture_output=True, text=True,
+                          timeout=120)
+
+
+def write_snapshot(directory, published):
+    directory.mkdir(parents=True, exist_ok=True)
+    ids = ["p1", "p2", "p3"]
+    write_json(directory / "slots.json", [
+        {"id": legacy_id, "kind": "photos", "channels": ["fb"], "at": "2026-12-10T12:00",
+         "urls": [f"https://example.test/{legacy_id}.jpg"], "caption": legacy_id} for legacy_id in ids])
+    receipts = {legacy_id: {"fb": {"post_id": f"post-{legacy_id}", "url": f"https://example.test/{legacy_id}"}}
+                for legacy_id in ids[:published]}
+    write_json(directory / "slots-state.json", {
+        legacy_id: {"status": "posted", "ts": "2026-12-10T12:03:00+02:00", "result": result}
+        for legacy_id, result in receipts.items()})
+    write_journal(directory / "posted.jsonl", [
+        {"id": legacy_id, "ts": "2026-12-10T12:03+02:00", "result": result} for legacy_id, result in receipts.items()])
+    return directory
+
+
+def published_slots(db):
+    with Store(db) as store:
+        return len({delivery.slot_id for delivery in store.deliveries("yourhelp") if delivery.state == State.PUBLISHED})
+
+
+def test_shadow_refresh_never_replaces_a_working_db_with_an_empty_or_shorter_snapshot(tmp_path):
+    out_db = tmp_path / "shadow/shadow.sqlite3"
+    out_db.parent.mkdir()
+    first = run_refresh(tmp_path, write_snapshot(tmp_path / "full", 3), out_db)
+    assert first.returncode == 0, first.stderr
+    assert published_slots(out_db) == 3
+    working = out_db.read_bytes()
+
+    for name in ("posted.jsonl", "slots-state.json"):
+        empty = write_snapshot(tmp_path / f"empty-{name}", 3)
+        (empty / name).write_bytes(b"")
+        refused = run_refresh(tmp_path, empty, out_db)
+        assert refused.returncode == 1 and f"Empty snapshot file: {empty / name}" in refused.stderr, refused.stderr
+        assert out_db.read_bytes() == working
+
+    truncated = run_refresh(tmp_path, write_snapshot(tmp_path / "truncated", 2), out_db)
+    assert truncated.returncode == 1, truncated.stderr
+    assert "fewer published posts (2) than the current shadow DB (3)" in truncated.stderr
+    assert out_db.read_bytes() == working
+
+    same = run_refresh(tmp_path, write_snapshot(tmp_path / "same", 3), out_db)
+    assert same.returncode == 0, same.stderr
+    assert published_slots(out_db) == 3
+    # no scratch or sidecars left; the lock file stays so that parallel refreshes serialize on one inode
+    assert sorted(path.name for path in out_db.parent.iterdir()) == ["shadow.sqlite3", "shadow.sqlite3.refresh.lock"]
+
+
+def test_shadow_refresh_refuses_while_another_refresh_holds_the_lock(tmp_path):
+    import fcntl
+    out_db = tmp_path / "shadow/shadow.sqlite3"
+    out_db.parent.mkdir()
+    first = run_refresh(tmp_path, write_snapshot(tmp_path / "full", 3), out_db)
+    assert first.returncode == 0, first.stderr
+    working = out_db.read_bytes()
+    with open(f"{out_db}.refresh.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = run_refresh(tmp_path, write_snapshot(tmp_path / "newer", 3), out_db)
+    assert busy.returncode == 1 and "Another refresh" in busy.stderr, busy.stderr
+    assert out_db.read_bytes() == working

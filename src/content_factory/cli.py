@@ -32,6 +32,7 @@ import_app = typer.Typer(no_args_is_help=True)
 health_app = typer.Typer(no_args_is_help=True)
 bot_app = typer.Typer(no_args_is_help=True)
 member_app = typer.Typer(no_args_is_help=True)
+admin_app = typer.Typer(no_args_is_help=True)
 app.add_typer(tenant_app, name="tenant")
 app.add_typer(approver_app, name="approver")
 app.add_typer(db_app, name="db")
@@ -41,6 +42,7 @@ app.add_typer(import_app, name="import")
 app.add_typer(health_app, name="health")
 app.add_typer(bot_app, name="bot")
 app.add_typer(member_app, name="member")
+app.add_typer(admin_app, name="admin")
 
 
 @dataclass
@@ -115,6 +117,20 @@ def member_add(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
         store.register(config)
         member_id = store.add_member(member, if_same=True)
     typer.echo(member_id)
+
+
+@admin_app.command("link-postiz-user")
+@user_errors
+def admin_link_postiz_user(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
+                           member_id: Annotated[str, typer.Option()],
+                           postiz_user: Annotated[str, typer.Option()]) -> None:
+    """Let a Postiz user open the tenant's admin pages as this member (docs/admin-auth.md). Safe to repeat."""
+    from .admin.auth import link_postiz_user  # the admin module pulls in FastAPI; other commands do not
+    _validate_tenant_slug(tenant)
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        linked = link_postiz_user(store, tenant, member_id, postiz_user)
+    typer.echo(f"{'linked' if linked else 'already linked'} postiz_user={postiz_user} member={member_id} tenant={tenant}")
 
 
 def _library_problems(problems: list[str]) -> None:

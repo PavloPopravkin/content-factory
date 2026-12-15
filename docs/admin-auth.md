@@ -32,7 +32,11 @@
 
 - Организация `org` находится в `tenant.postiz_org_id` (1:1). Нет такой организации, нет и сессии.
 - Пользователь Postiz `sub` сопоставляется с `Member` тенанта через таблицу `member_postiz_user`. Нет связи, нет сессии.
-  Связь создаёт оператор: `link_postiz_user(store, tenant, member_id, postiz_user_id)`. HTTP-маршрута для этого нет.
+  Связь создаёт оператор: `link_postiz_user(store, tenant, member_id, postiz_user_id)` или команда
+  `cf admin link-postiz-user --tenant T --member-id M --postiz-user U`. HTTP-маршрута для этого нет.
+  Команда идемпотентна: повтор той же связи ничего не меняет, и два одновременных запуска оба проходят
+  (`INSERT ... ON CONFLICT DO NOTHING` в одной транзакции, событие `postiz_user_linked` пишется один раз). Перенос пользователя Postiz к другому участнику она
+  отклоняет: это `unlink_postiz_user`, который закрывает сессии старого участника.
 - Роль берётся из `Member.role`. Роль Postiz на права не влияет.
 - Сессия лежит в `admin_session` (хранится sha256 от значения cookie), cookie `cf_session`:
   `HttpOnly`, `SameSite=Lax`, `Path=/cf`, `Secure` (отключается только `CF_ADMIN_COOKIE_SECURE=0` на локальном стенде).
@@ -69,7 +73,8 @@
   в обработчике `POST /auth/logout` стирать `cf_session` с `path=/cf` (тот же домен) либо вызывать `POST /cf/logout`.
 - Права Postiz-организации читаются только при выдаче токена. Убрали человека из организации Postiz, а связь
   `member_postiz_user` осталась: сессия живёт до конца срока, пока оператор не вызовет `unlink_postiz_user`.
-- Связь `member_postiz_user` создаёт оператор функцией `link_postiz_user`; команды CLI для этого пока нет.
+- Связь `member_postiz_user` создаёт оператор функцией `link_postiz_user` или командой `cf admin link-postiz-user`.
+  Команды для отвязки пока нет.
 - `frame-ancestors 'self'`: рассчитано на монтирование `/cf` на домене Postiz через Caddy. Абсолютный `FACTORY_ADMIN_URL`
   на другом порту того же хоста браузер не встроит.
 - Вход администратора платформы без тенанта журнал событий тенанта не фиксирует (у `event_log` нет строки без тенанта);

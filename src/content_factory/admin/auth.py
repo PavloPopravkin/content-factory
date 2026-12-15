@@ -188,18 +188,32 @@ def member_for(store: Store, tenant: str, postiz_user_id: str) -> Member | None:
     return Member.model_validate({k: row[k] for k in Member.model_fields}) if row else None
 
 
-def link_postiz_user(store: Store, tenant: str, member_id: str, postiz_user_id: str) -> None:
-    """Say that this Postiz user is this tenant's member. Run by an operator; no HTTP route reaches it."""
+def link_postiz_user(store: Store, tenant: str, member_id: str, postiz_user_id: str) -> bool:
+    """Say that this Postiz user is this tenant's member. Run by an operator; no HTTP route reaches it.
+    True when the link was made, False when this exact link already existed. One transaction with an
+    ON CONFLICT insert, so two concurrent runs both succeed and log the link once. A link to another member is
+    never moved here: that is unlink_postiz_user, which ends the old member's sessions."""
     if not IDENT.fullmatch(postiz_user_id):
         raise ValueError("postiz_user_id must be a plain id without spaces")
     store.get_member(tenant, member_id)  # raises for a member of another tenant or none at all
     try:
-        with store.db:
-            store.db.execute("INSERT INTO member_postiz_user VALUES(?,?,?,?)",
-                             (tenant, postiz_user_id, member_id, utc_text(utc_now())))
-            store._event(tenant, "postiz_user_linked", details={"member_id": member_id, "postiz_user_id": postiz_user_id})
+        with store.db:  # the insert takes the write lock, so the read below sees the row that beat it
+            if store.db.execute("INSERT INTO member_postiz_user VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                                (tenant, postiz_user_id, member_id, utc_text(utc_now()))).rowcount:
+                store._event(tenant, "postiz_user_linked",
+                             details={"member_id": member_id, "postiz_user_id": postiz_user_id})
+                return True
+            row = store.db.execute("SELECT member_id FROM member_postiz_user WHERE tenant_slug=? AND postiz_user_id=?",
+                                   (tenant, postiz_user_id)).fetchone()
     except sqlite3.IntegrityError as exc:
         raise ValueError(f"cannot link Postiz user {postiz_user_id!r} to member {member_id}: {exc}") from exc
+    if row is None:
+        raise ValueError(f"cannot link Postiz user {postiz_user_id!r} to member {member_id}: "
+                         "the member already has another Postiz user")
+    if row["member_id"] != member_id:
+        raise ValueError(f"Postiz user {postiz_user_id!r} is linked to member {row['member_id']} in {tenant}; "
+                         "unlink it before linking another member")
+    return False
 
 
 def unlink_postiz_user(store: Store, tenant: str, postiz_user_id: str) -> None:

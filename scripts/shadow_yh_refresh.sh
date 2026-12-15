@@ -32,11 +32,23 @@ for name in slots.json slots-state.json posted.jsonl; do
         echo "Missing or unreadable snapshot file: $source_file" >&2
         exit 1
     fi
+    # A failed copy leaves an empty file, and an empty state or journal reads as "nothing was ever published".
+    if [[ ! -s "$source_file" ]]; then
+        echo "Empty snapshot file: $source_file; keeping the old database" >&2
+        exit 1
+    fi
     if [[ "$out_db" -ef "$source_file" ]]; then
         echo "Output database overlaps a snapshot file: $source_file" >&2
         exit 1
     fi
 done
+
+# One refresh per output database: a slower parallel run must not swap an older plan over a newer one.
+exec 9>>"$out_db.refresh.lock"
+if ! flock -n 9; then
+    echo "Another refresh of $out_db is running; nothing changed" >&2
+    exit 1
+fi
 
 scratch=$(mktemp -d -- "$out_dir/.shadow-yh-refresh.XXXXXXXX")
 temp_db="$scratch/shadow.sqlite3"
@@ -90,4 +102,31 @@ for db in "$out_db" "$temp_db"; do
         exit 1
     fi
 done
+
+# A truncated snapshot still imports cleanly, just with less history. The published history of YourHelp only
+# grows, so fewer published posts than the current shadow DB holds means the snapshot lost data.
+# immutable=1 reads without locks or sidecar files: no writer touches either database at this point.
+published_count() {
+    PYTHONPATH=src .venv/bin/python - "$1" <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+
+db = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+print(db.execute("SELECT count(DISTINCT slot_id) FROM delivery WHERE tenant_slug='yourhelp' AND state='published'")
+      .fetchone()[0])
+db.close()
+PY
+}
+new_published=$(published_count "$temp_db")
+if [[ -s "$out_db" ]]; then
+    if ! old_published=$(published_count "$out_db"); then
+        echo "Cannot count published posts in the current shadow DB $out_db; keeping it" >&2
+        exit 1
+    fi
+    if (( new_published < old_published )); then
+        echo "Snapshot has fewer published posts ($new_published) than the current shadow DB ($old_published); keeping the old database" >&2
+        exit 1
+    fi
+fi
 mv -fT -- "$temp_db" "$out_db"
