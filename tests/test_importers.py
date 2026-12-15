@@ -132,6 +132,111 @@ def test_yourhelp_import_is_read_only_until_apply_and_idempotent(tmp_path, monke
     assert not (tmp_path / ".slots.lock").exists()
 
 
+def test_yourhelp_auto_planned_import_has_no_approval_audit(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    shutil.copytree(ROOT / "tenants/yourhelp", tmp_path / "tenants/yourhelp")
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "next", "at": "2026-12-15T12:00", "kind": "photos", "channels": ["fb", "ig"]},
+    ])
+
+    assert "published=0 planned=1 skipped=0" in invoke(tmp_path, "yourhelp", source, "yourhelp")
+    assert "added=1 existing=0" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    assert "added=0 existing=1" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        slot, = store.slots("yourhelp")
+        assert slot.approved_version is None
+        assert not store.approvals("yourhelp", slot.id)
+        assert not store.deliveries("yourhelp", slot.id)
+        assert not store.db.execute("SELECT 1 FROM event_log WHERE event='legacy_approval_imported'").fetchone()
+
+
+def test_yourhelp_auto_planned_kind_requiring_approval_imports_with_audit(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    config_path = tmp_path / "tenants/yourhelp/tenant.yaml"
+    shutil.copytree(ROOT / "tenants/yourhelp", config_path.parent)
+    config = yaml.safe_load(config_path.read_text())
+    config["approval"]["require_for_kinds"] = ["post"]
+    config_path.write_text(yaml.safe_dump(config))
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "next", "at": "2026-12-15T12:00", "kind": "photos", "channels": ["fb"]},
+    ])
+
+    assert "published=0 planned=1 skipped=0" in invoke(tmp_path, "yourhelp", source, "yourhelp")
+    assert "added=1 existing=0" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        slot, = store.slots("yourhelp")
+        approval, = store.db.execute("SELECT actor, via FROM approval WHERE slot_id=?", (slot.id,)).fetchall()
+        assert tuple(approval) == ("import:yourhelp", Via.IMPORT)
+        assert store.db.execute("SELECT 1 FROM event_log WHERE event='legacy_approval_imported'").fetchone()
+
+
+def test_autopost_auto_charity_planned_import_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_autopost", partial(read_autopost, now=NOW))
+    make_tenant(tmp_path / "tenants", "fixture", "autopost")
+    config_path = tmp_path / "tenants/fixture/tenant.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    assert config["kind"] == "charity"
+    config["approval"] = {"mode": "auto"}
+    config_path.write_text(yaml.safe_dump(config))
+    plan = write_json(tmp_path / "slots.json", [
+        {"id": "future", "kind": "photos", "channels": ["fb"], "at": "2026-12-15T11:00",
+         "files": ["media/carousel.jpg"]},
+    ])
+
+    for args in ((), ("--apply",)):
+        output = invoke(tmp_path, "autopost", plan, "fixture", *args)
+        assert "total=1 published=0 planned=0 skipped=1" in output
+        assert "planned import needs a tenant approval policy for this kind" in output
+    db = tmp_path / "db/factory.sqlite3"
+    if db.exists():
+        with Store(db) as store:
+            assert not store.slots("fixture")
+
+
+def test_cutover_to_factory_is_refused_while_imported_planned_slots_wait(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    shutil.copytree(ROOT / "tenants/yourhelp", tmp_path / "tenants/yourhelp")
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "a", "at": "2099-01-01T12:00", "kind": "photos", "channels": ["fb"]},
+        {"id": "b", "at": "2099-01-02T12:00", "kind": "photos", "channels": ["fb", "ig"]},
+    ])
+    invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        with pytest.raises(ValueError, match=r"2 imported planned slots"):
+            store.set_active_publisher("yourhelp", "yourhelp-fb", ActivePublisher.FACTORY,
+                                       expected=ActivePublisher.LEGACY_YOURHELP)
+        assert store.active_publisher("yourhelp", "yourhelp-fb") == ActivePublisher.LEGACY_YOURHELP
+        # A channel with no imported planned slot still flips.
+        store.set_active_publisher("yourhelp", "yourhelp-tgcamp", ActivePublisher.FACTORY,
+                                   expected=ActivePublisher.LEGACY_YOURHELP)
+        # A cancelled imported slot no longer holds the channel.
+        for slot in store.slots("yourhelp"):
+            store.cancel("yourhelp", slot.id)
+        store.set_active_publisher("yourhelp", "yourhelp-fb", ActivePublisher.FACTORY,
+                                   expected=ActivePublisher.LEGACY_YOURHELP)
+        assert store.active_publisher("yourhelp", "yourhelp-fb") == ActivePublisher.FACTORY
+
+
+def test_yourhelp_auto_planned_commerce_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    config_path = tmp_path / "tenants/yourhelp/tenant.yaml"
+    shutil.copytree(ROOT / "tenants/yourhelp", config_path.parent)
+    config = yaml.safe_load(config_path.read_text())
+    config.update(kind="commerce", facts_ref="facts.json", facts_version="2026-12-15")
+    config_path.write_text(yaml.safe_dump(config))
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "next", "at": "2026-12-15T12:00", "kind": "photos", "channels": ["fb"]},
+    ])
+    db = tmp_path / "db/factory.sqlite3"
+
+    for args in ((), ("--apply",)):
+        result = RUNNER.invoke(app, ["--tenants-root", str(tmp_path / "tenants"), "import", "yourhelp", "--tenant",
+                                     "yourhelp", "--source", str(source), "--db", str(db), *args])
+        assert result.exit_code == 1
+        assert "commerce tenants require approval.mode=manual" in result.output
+    assert not db.exists()
+
+
 def test_autopost_import_combines_journal_plan_and_partial_receipts(tmp_path, monkeypatch):
     monkeypatch.setattr("content_factory.cli.read_autopost", partial(read_autopost, now=NOW))
     shutil.copytree(ROOT / "tenants/wwg", tmp_path / "tenants/wwg")

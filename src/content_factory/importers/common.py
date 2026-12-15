@@ -12,7 +12,8 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from ..config import Tenant
-from ..models import IMPORTED_DELIVERY_PREFIX, ActivePublisher, Asset, AssetOrigin, Delivery, Kind, Part, Slot, State
+from ..models import (IMPORTED_DELIVERY_PREFIX, ActivePublisher, Asset, AssetOrigin, Delivery, Kind, Part, Slot,
+                      State, TenantKind)
 from ..storage import LegacyOwnershipError, Store, require_legacy_publishers
 
 KINDS = {"photos": Kind.POST, "post": Kind.POST, "carousel": Kind.POST, "slides": Kind.POST,
@@ -216,12 +217,18 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
         preview_owners.update(owners)
     accepted = []
     for entry in report.entries:
+        # Previous behaviour: planned slots import with an audit row when the tenant is manual or the kind
+        # requires approval. Only YourHelp (charity, auto, kind not requiring approval) imports without one.
+        requires_approval = tenant.approval.mode == "manual" or entry.kind in tenant.approval.require_for_kinds
+        no_audit_exception = (importer == "yourhelp" and tenant.kind == TenantKind.CHARITY
+                              and not requires_approval)
+        audit_approval = not entry.receipts and requires_approval
         try:
             channel_ids = {token: _channel_id(tenant, token) for token in entry.channels}
             if len(set(channel_ids.values())) != len(channel_ids):
                 raise ValueError("legacy channels map to the same tenant channel")
             if not entry.receipts:
-                if tenant.approval.mode != "manual" and entry.kind not in tenant.approval.require_for_kinds:
+                if not requires_approval and not no_audit_exception:
                     raise ValueError("planned import needs a tenant approval policy for this kind")
                 if store is None:
                     require_legacy_publishers((preview_owners[channel] for channel in channel_ids.values()), importer)
@@ -246,13 +253,16 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
         deliveries = []
         for token, receipt in entry.receipts.items():
             channel_id = channel_ids[token]
-            delivery = Delivery(tenant_slug=slug, slot_id=slot.id, channel_id=channel_id,
-                                delivery_key=f"{IMPORTED_DELIVERY_PREFIX}{slug}:{slot.id}:{channel_id}", state=receipt.state,
+            delivery_key = f"{IMPORTED_DELIVERY_PREFIX}{slug}:{slot.id}:{channel_id}"
+            delivery = Delivery(id=str(uuid5(NAMESPACE_URL, f"content-factory:{delivery_key}")),
+                                tenant_slug=slug, slot_id=slot.id, channel_id=channel_id,
+                                delivery_key=delivery_key, state=receipt.state,
                                 external_ids=receipt.fields, created_at=receipt.at)
             deliveries.append((delivery, _parts(delivery, receipt.fields)))
         details = {"source": "import_legacy", "legacy_id": entry.legacy_id, "variants": entry.variants}
         try:
-            added = store.import_legacy_slot(slot, assets, deliveries, importer=importer, details=details)
+            added = store.import_legacy_slot(slot, assets, deliveries, importer=importer, details=details,
+                                             audit_approval=audit_approval)
         except LegacyOwnershipError as exc:
             report.skipped[str(exc)] += 1
             continue
