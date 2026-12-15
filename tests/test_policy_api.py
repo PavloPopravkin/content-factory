@@ -326,7 +326,6 @@ IMG = {"type": "image", "path": "/uploads/p.jpg"}
     ({"media": [{"type": "image", "path": "/uploads/other.jpg"}]}, "content_mismatch:channels.demo-feed.media[0].postiz_path"),
     ({"media": [{"type": "image", "path": "https://evil.test/p.jpg"}]}, "content_mismatch:channels.demo-feed.media[0].postiz_path"),
     ({"media": [{**IMG, "sha256": "0" * 64}]}, "content_mismatch:channels.demo-feed.media[0].sha256"),
-    ({"media": [{**IMG, "type": "video"}]}, "content_mismatch:channels.demo-feed.media[0].kind"),
     ({"media": [{**IMG, "alt": "words nobody approved"}]}, "content_mismatch:channels.demo-feed.media[0].alt"),
     ({"media": [{**IMG, "thumbnail": "/uploads/cover.jpg"}]}, "content_mismatch:channels.demo-feed.media[0].thumbnail"),
     ({"media": []}, "content_mismatch:channels.demo-feed.media"),
@@ -343,6 +342,17 @@ IMG = {"type": "image", "path": "/uploads/p.jpg"}
 def test_an_edit_made_in_postiz_is_caught_and_reserves_nothing(world, change, reason):
     assert reason in world.reasons(**change)
     assert world.attempts() == []
+
+
+def test_postiz_media_type_label_is_not_compared():
+    """Upstream updateMedia labels every upload 'image' (posts.service.ts:556): a video asset shown as 'image', and
+    the same path labelled 'video', both bind by path alone (BM11 found the video case refused as content_mismatch)."""
+    from content_factory.admission import _observed_media
+    from content_factory.storage import media_digest
+    video = Asset(id="a-video", tenant_slug="demo", source="/media/clip.mp4", kind="video", sha256="1" * 64)
+    for label in ("image", "video"):
+        shown = [{"type": label, "path": "/uploads/clip.mp4"}]
+        assert _observed_media([video], ["/uploads/clip.mp4"], shown) == [media_digest(video)]
 
 
 def test_the_bytes_hash_is_optional_but_must_match_when_sent(world):

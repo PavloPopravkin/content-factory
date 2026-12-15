@@ -115,9 +115,9 @@ Allow = ровно `200` + `verdict: "allow"` + верная подпись от
   `step_disabled:comment`; любой другой метод (plugs, `changeNickname`, `changeProfilePicture`) = отказ
   `method_disabled:<метод>`.
 - `payload` для `send`: ровно один элемент `posts`. Сверяются `message` (строка как есть), `settings` (как есть,
-  с `__type` и `post_type`), `media[i].path` (путь загрузки, который фабрика записала в `link_post`), `media[i].type`
-  (`image` или `video`), пустота `alt`, `thumbnail`, `poll`. `media[i].sha256` необязателен; если guard его прислал, он
-  должен совпасть с байтами актива. Дата берётся из `post.publishDate` с точностью до минуты, интеграция из
+  с `__type` и `post_type`), `media[i].path` (путь загрузки, который фабрика записала в `link_post`), пустота `alt`, `thumbnail`, `poll`. `media[i].sha256` необязателен; если guard его прислал, он
+  должен совпасть с байтами актива. `media[i].type` не сверяется: upstream `updateMedia` ставит `image` любой загрузке
+  (`posts.service.ts:556`), вид файла берётся из актива, привязанного по пути и sha256 (BM11, 15.12.2026). Дата берётся из `post.publishDate` с точностью до минуты, интеграция из
   `integration.id`. Для `finalize` содержимое не сверяется (`payload` = `{"pendingDigest":…}`). Сверяются версия слота
   опубликованного `send` этого тенанта и интеграция: `integration.id` finalize обязан совпасть с интеграцией этого
   `send` (форк берёт адресата финальной отправки из интеграции), иначе `integration_mismatch`; `null` тоже отказ.

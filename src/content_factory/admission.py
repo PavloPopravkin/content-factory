@@ -44,7 +44,6 @@ TELEGRAM_BOT_API_HOST = "api.telegram.org"
 CONNECT_PATHS = ("/sendMessage", "/deleteMessage")  # docs/guard-contract.md section 5
 WHEN_FORMAT = "%Y-%m-%dT%H:%MZ"  # same minute precision as storage.execution_payload
 ENTRY_PATHS = ("ui", "api", "mcp", "agent")
-MEDIA_KIND = {"image": "photo", "video": "video"}
 
 IdStr = Annotated[str, Field(min_length=1, max_length=128)]
 
@@ -230,9 +229,8 @@ def _observed_media(assets: Sequence[Asset], linked: Sequence[str], shown: Seque
             entry["postiz_path"] = item["path"]  # another upload than the one the factory made for this asset
         if item.get("sha256") is not None and item.get("sha256") != asset.sha256:
             entry["sha256"] = item.get("sha256")
-        shown_kind = MEDIA_KIND.get(item.get("type"), item.get("type")) if item.get("type") is not None else None
-        if shown_kind is not None and shown_kind != asset.kind:
-            entry["kind"] = shown_kind
+        # No kind check: Postiz's updateMedia labels every upload type 'image' (upstream posts.service.ts:556), so the
+        # label carries nothing. The file is pinned by path and sha256 above, and the kind comes from the pinned asset.
         for key in ("alt", "thumbnail"):  # the factory never sets them: any value is content nobody approved
             if item.get(key):
                 entry[key] = item[key]
