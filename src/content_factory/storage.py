@@ -255,6 +255,20 @@ class Store:
                 raise ValueError(f"channel {channel_id} is owned by {current.value}, expected {expected.value}")
             if owner == current:
                 raise ValueError(f"channel {channel_id} is already owned by {owner.value}")
+            if owner == ActivePublisher.FACTORY:
+                # Imported planned slots carry no approval audit (auto tenants): the legacy engine still holds them,
+                # so flipping the channel would publish them twice. Cancel or let them pass first.
+                pending = self.db.execute(
+                    """SELECT COUNT(*) FROM slot s JOIN slot_channel sc
+                         ON sc.tenant_slug=s.tenant_slug AND sc.slot_id=s.id
+                       WHERE s.tenant_slug=? AND sc.channel_id=? AND s.at>? AND NOT s.cancelled
+                         AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=s.tenant_slug AND d.slot_id=s.id)
+                         AND EXISTS (SELECT 1 FROM event_log e WHERE e.tenant_slug=s.tenant_slug AND e.slot_id=s.id
+                                     AND e.event='legacy_slot_imported')""",
+                    (tenant, channel_id, utc_text(datetime.now(timezone.utc)))).fetchone()[0]
+                if pending:
+                    raise ValueError(f"channel {channel_id} cannot move to factory: {pending} imported planned "
+                                     "slots (legacy_slot_imported, no deliveries, in the future) still reference it")
             self.db.execute("UPDATE channel SET active_publisher=? WHERE tenant_slug=? AND id=?",
                             (owner, tenant, channel_id))
             self._event(tenant, "active_publisher_changed",
@@ -402,8 +416,8 @@ class Store:
         self._event(slot.tenant_slug, "slot_added", slot_id=slot.id)
 
     def import_legacy_slot(self, slot: Slot, assets: list[Asset], deliveries: list[tuple[Delivery, list[Part]]],
-                           *, importer: str, details: dict[str, Any]) -> bool:
-        """Insert one legacy slot and its evidence atomically. Imported approvals are audit entries."""
+                           *, importer: str, details: dict[str, Any], audit_approval: bool) -> bool:
+        """Insert one legacy slot and its evidence atomically, with approval audit when requested."""
         tenant = slot.tenant_slug
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -425,7 +439,7 @@ class Store:
                 self._insert_delivery(delivery)
                 self._insert_parts(delivery, parts)
             self._event(tenant, "legacy_slot_imported", slot_id=slot.id, details=details)
-            if not deliveries:
+            if audit_approval:
                 actor = f"import:{importer}"
                 now = datetime.now(timezone.utc)
                 fingerprint = self.content_hash(slot, media=assets)
