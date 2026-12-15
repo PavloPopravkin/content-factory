@@ -5,8 +5,10 @@ import pytest
 from typer.testing import CliRunner
 import yaml
 
+from content_factory.api.policy import create_app
 from content_factory.cli import app
 from content_factory.config import Tenant, load_tenant
+from content_factory.health import HealthConfig
 from content_factory.models import ActivePublisher, ApprovalMode, TenantKind
 
 DEMO = Path(__file__).parents[1] / "examples/tenants/demo"
@@ -20,7 +22,7 @@ def test_full_demo():
     assert Tenant.model_validate_json(tenant.model_dump_json(by_alias=True)) == tenant
 
 
-def test_yourhelp_shadow_tenant():
+def test_yourhelp_shadow_tenant(tmp_path):
     tenant = load_tenant(Path(__file__).parents[1] / "tenants/yourhelp/tenant.yaml")
     assert tenant.slug == "yourhelp"
     assert tenant.kind == TenantKind.CHARITY
@@ -30,6 +32,11 @@ def test_yourhelp_shadow_tenant():
     assert len(tenant.channels) == 3
     assert all(channel.publisher == "dry" for channel in tenant.channels)
     assert all(channel.active_publisher == ActivePublisher.LEGACY_YOURHELP for channel in tenant.channels)
+    # The shadow Postiz organisation lives only in the copy deploy/shadow/entry.sh writes at start: the shared YAML
+    # must not make the policy API or the health watchdog of any other deployment expect a Postiz key.
+    assert (tenant.postiz_org_id, tenant.postiz_api_key_ref) == (None, None)
+    create_app(db_path=tmp_path / "policy.sqlite3", tenants=[tenant], secret="p" * 32, keys={})
+    HealthConfig(tmp_path / "factory.sqlite3", tmp_path / "health.sqlite3", (tenant,), "bot", "CF_ALERT_BOT_TOKEN", 1)
 
 
 @pytest.mark.parametrize("field,value,expected", [
