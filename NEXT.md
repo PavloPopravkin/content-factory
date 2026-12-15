@@ -32,6 +32,7 @@
 - 15.12 03:51 UTC: на корне S2 свободно 49 ГБ, порог 12 ГБ пройден.
 - стоп 14.12 18:13 UTC: на корне S2 8,15 ГиБ. Новые worktree, исполнители и полный прогон ждут 12 ГБ свободного места. После 06:30 UTC сначала прочитать результат проверки прод Postiz.
 - ребут S2 15.12: `at` 4650 останавливает только `postiz-cf-test` в 06:23 UTC. `at` 4651 с 06:35 UTC проверяет новый boot ID, прод Postiz и статус стенда. Журналы `pre.log`, `post.log`, `disk.after` в `/var/tmp/cft-s2-reboot-20261215.djzVf286/`.
+- после ребута 15.12 (смотритель Claude): 1) прочитать `post.log` в `/var/tmp/cft-s2-reboot-20261215.djzVf286/`, сверить boot ID, прод Postiz 307; 2) поднять `postiz-cf-test` и проверить здоровье; 3) запустить SOL-A и SOL-B из `/var/tmp/cft-s2-reboot-20261215.djzVf286/SOL-{A,B}.md`, каждый в своей рабочей копии форка от `cf-stand-v2.26.0`, командой `codex exec -C <копия>` через `heavy`; коммиты делает смотритель.
 - доказательство: `.cf/stand-t47/20261214/bm01/` (`manual-summary.json`, `browser-post-after.log`, `matrix-live.log`).
 - доказательства BM02-BM04: `.cf/stand-t47/20261214/` (`bm02/native-live-round2.log`, `bm02/policy-tests.log`, `bm03/factory-edit-live-round2.log`, `bm03/approval-tests.log`, `bm04/outage.log`, `bm04/watchdog-tests.log`, `bm04/neighbors-after.log`).
 
