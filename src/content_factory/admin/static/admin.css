@@ -59,7 +59,9 @@ body { margin: 0; background: var(--color-paper); color: var(--color-ink); font-
 ::selection { background: color-mix(in oklab, var(--color-accent) 30%, transparent); color: var(--color-ink); }
 :focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 a { color: var(--color-accent-text); text-decoration-thickness: 1px; text-underline-offset: 0.16em; }
-a:hover { text-decoration-thickness: 2px; }
+/* Hover only where a pointer can hover: a phone keeps :hover on the last tapped element, so one card would look
+   selected (dark outline, grey fill) while the others do not. */
+@media (hover: hover) { a:hover { text-decoration-thickness: 2px; } }
 h1, h2, h3 { margin: 0; font-weight: 600; line-height: 1.25; overflow-wrap: break-word; min-width: 0; text-wrap: balance; }
 h1 { font-size: var(--text-2xl); }
 h2 { font-size: var(--text-xl); }
@@ -86,7 +88,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .rail-tenant span { font-size: var(--text-sm); color: var(--color-muted); }
 .nav ul { display: grid; gap: var(--space-3xs); }
 .nav a { display: flex; align-items: center; gap: var(--space-xs); min-height: var(--hit); padding: 0 var(--space-sm); border-radius: var(--radius); color: var(--color-ink-2); text-decoration: none; font-size: var(--text-md); transition: background-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out); }
-.nav a:hover { background: var(--color-paper-3); color: var(--color-ink); }
+@media (hover: hover) { .nav a:hover { background: var(--color-paper-3); color: var(--color-ink); } }
 .nav a[aria-current="page"] { background: var(--color-paper-3); color: var(--color-ink); box-shadow: inset 0 0 0 1px var(--color-rule); }
 .nav a[aria-current="page"] .icon { color: var(--color-accent-text); }
 .nav-label { font-size: var(--text-sm); color: var(--color-muted); padding: var(--space-xs) var(--space-sm) var(--space-3xs); }
@@ -123,11 +125,11 @@ main:focus { outline: none; }
 /* Controls. One filled primary per screen, everything else outlined or quiet. */
 .btn { white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-xs); min-height: var(--control); padding: 0 var(--space-md); border: 1px solid var(--color-rule); border-radius: var(--radius); background: transparent; color: var(--color-ink); font-weight: 500; text-decoration: none; cursor: pointer; position: relative; transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out); }
 .btn::after { content: ""; position: absolute; inset: calc((var(--control) - var(--hit)) / 2) 0; }
-.btn:hover { background: var(--color-paper-3); }
+@media (hover: hover) { .btn:hover { background: var(--color-paper-3); } }
 .btn:active { background: var(--color-paper-2); }
 .btn[disabled], .btn[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; pointer-events: none; }
 .btn-primary { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-accent-ink); }
-.btn-primary:hover { background: color-mix(in oklab, var(--color-accent) 88%, var(--color-ink)); }
+@media (hover: hover) { .btn-primary:hover { background: color-mix(in oklab, var(--color-accent) 88%, var(--color-ink)); } }
 .btn-primary:active { background: color-mix(in oklab, var(--color-accent) 78%, var(--color-ink)); }
 .btn-quiet { border-color: transparent; color: var(--color-accent-text); padding-inline: var(--space-sm); }
 .htmx-request.btn { opacity: 0.7; }
@@ -140,11 +142,11 @@ main:focus { outline: none; }
 /* Segmented links and tabs: state is a query string, so they are links. */
 .seg, .tabs { display: flex; flex-wrap: wrap; gap: var(--space-3xs); }
 .seg a { display: inline-flex; align-items: center; min-height: var(--control); padding: 0 var(--space-sm); border: 1px solid var(--color-rule); border-radius: var(--radius); color: var(--color-ink-2); text-decoration: none; }
-.seg a:hover { background: var(--color-paper-3); }
+@media (hover: hover) { .seg a:hover { background: var(--color-paper-3); } }
 .seg a[aria-current="true"], .seg a[aria-current="page"] { background: var(--color-paper-3); color: var(--color-ink); border-color: var(--color-accent-text); }
 .tabs { border-bottom: 1px solid var(--color-rule); flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
 .tabs a { display: inline-flex; align-items: center; gap: var(--space-xs); min-height: var(--hit); padding: 0 var(--space-md); color: var(--color-ink-2); text-decoration: none; white-space: nowrap; }
-.tabs a:hover { color: var(--color-ink); }
+@media (hover: hover) { .tabs a:hover { color: var(--color-ink); } }
 .tabs a[aria-current="true"], .tabs a[aria-current="page"] { color: var(--color-ink); box-shadow: inset 0 -2px 0 var(--color-accent-text); }
 .pager { display: flex; gap: var(--space-xs); align-items: center; justify-content: space-between; flex-wrap: wrap; }
 
@@ -212,7 +214,7 @@ table.data a { font-weight: 500; white-space: nowrap; }
 .day.today .day-head strong { color: var(--color-accent-text); }
 .day-slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: var(--space-xs); align-items: start; min-width: 0; }
 .slot { display: grid; gap: var(--space-2xs); padding: var(--space-sm); border: 1px solid var(--color-rule); border-radius: var(--radius); background: var(--color-paper-2); color: var(--color-ink); text-decoration: none; min-width: 0; transition: border-color var(--dur-micro) var(--ease-out), background-color var(--dur-micro) var(--ease-out); }
-.slot:hover { background: var(--color-paper-3); border-color: var(--color-muted); }
+@media (hover: hover) { .slot:hover { background: var(--color-paper-3); border-color: var(--color-muted); } }
 .slot-top { display: flex; align-items: center; justify-content: space-between; gap: var(--space-xs); font-size: var(--text-sm); color: var(--color-ink-2); }
 .slot-text { font-size: var(--text-sm); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .slot-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2xs); font-size: var(--text-sm); }
@@ -280,3 +282,22 @@ table.data a { font-weight: 500; white-space: nowrap; }
 .slot-note { display: flex; gap: var(--space-2xs); align-items: flex-start; font-size: var(--text-sm); color: var(--color-muted); }
 .slot-note .icon { width: 1em; height: 1em; margin-top: 0.2em; }
 @container (max-width: 28rem) { .facts { grid-template-columns: minmax(0, 1fr); gap: 0; } .facts dd { margin-bottom: var(--space-sm); } }
+
+/* Plan at a glance (B3): where a shadow plan comes from, media tiles, planned versus published. */
+.page-head .page-note { display: flex; gap: var(--space-2xs); align-items: flex-start; margin-top: var(--space-2xs); max-width: 72ch; font-size: var(--text-sm); }
+.page-note .icon { width: 1em; height: 1em; margin-top: 0.2em; }
+/* The whole card is one link (.slot-top > a::after); the tiles let clicks through to it. */
+.thumbs { display: grid; grid-template-columns: repeat(4, minmax(0, 3.5rem)); gap: var(--space-2xs); pointer-events: none; }
+.thumb { position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden; border-radius: calc(var(--radius) - 2px); background: var(--color-paper-3); color: var(--color-muted); }
+.thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.thumb .icon { width: 1.25rem; height: 1.25rem; }
+.thumb-video .icon { width: 1.75rem; height: 1.75rem; padding: 0.45rem; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--color-ink) 14%, transparent); color: var(--color-ink); }
+.thumb-more { font-size: var(--text-sm); font-weight: 600; color: var(--color-ink-2); font-variant-numeric: tabular-nums; }
+.st-planned { background: var(--tone-info-bg); color: var(--tone-info-ink); }
+.st-not_sent { background: var(--tone-warn-bg); color: var(--tone-warn-ink); }
+/* Not happened yet: an outline on the page instead of a filled card. */
+.slot.is-planned { background: transparent; border-style: dashed; border-color: var(--color-muted); }
+@media (hover: hover) { .slot.is-planned:hover { background: var(--color-paper-2); } }
+/* Shadow slot sheet: no approve panel beside the post, and a neutral tile for a file kept by the old pipeline. */
+.sheet.sheet-solo { grid-template-columns: minmax(0, 1fr); }
+.media-tile { display: grid; grid-template-columns: 5rem minmax(0, 1fr); gap: var(--space-sm); align-items: center; }

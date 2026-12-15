@@ -115,6 +115,11 @@ def test_yourhelp_import_is_read_only_until_apply_and_idempotent(tmp_path, monke
             ("yourhelp",)).fetchone()[0]) == {
                 "actor": "import:yourhelp", "via": "import", "reason": "legacy approval"}
         assert store.media(future_slot)[0].source == str(tmp_path / "media/absent.mp4")
+        # The plan page dates a shadow plan's snapshot from this row (B3).
+        run, = store.db.execute("SELECT details FROM event_log WHERE tenant_slug=? AND event='legacy_import_run'",
+                                ("yourhelp",))
+        assert json.loads(run[0]) == {"importer": "yourhelp", "total": 5, "published": 1, "planned": 1,
+                                      "skipped": 3, "added": 2, "existing": 0}
         assert {slot.id for slot in slots}.isdisjoint(slot.id for slot in store.slots("other"))
         assert not list(store.db.execute("PRAGMA foreign_key_check"))
     assert "added=0 existing=2" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
@@ -527,3 +532,28 @@ def test_shadow_refresh_refuses_while_another_refresh_holds_the_lock(tmp_path):
         busy = run_refresh(tmp_path, write_snapshot(tmp_path / "newer", 3), out_db)
     assert busy.returncode == 1 and "Another refresh" in busy.stderr, busy.stderr
     assert out_db.read_bytes() == working
+
+
+def test_import_run_is_recorded_after_an_earlier_run_saved_slots_but_not_its_record(tmp_path):
+    # Review B3 (Sol P2): a run that saved its slots and failed before the run record must not leave the plan without a
+    # snapshot time; re-applying after that stays a no-op.
+    out_db = tmp_path / "shadow/shadow.sqlite3"
+    out_db.parent.mkdir()
+    snap = write_snapshot(tmp_path / "snap", 3)
+    first = run_refresh(tmp_path, snap, out_db)
+    assert first.returncode == 0, first.stderr
+    with Store(out_db) as store, store.db:
+        store.db.execute("DELETE FROM event_log WHERE event='legacy_import_run'")
+    def runs():
+        with Store(out_db) as store:
+            return store.db.execute("SELECT count(*) FROM event_log WHERE event='legacy_import_run'").fetchone()[0]
+    def apply():
+        result = subprocess.run([sys.executable, "-m", "content_factory.cli", "--tenants-root", str(ROOT / "tenants"),
+                                 "import", "yourhelp", "--tenant", "yourhelp", "--source", str(snap / "slots.json"),
+                                 "--state", str(snap / "slots-state.json"), "--journal", str(snap / "posted.jsonl"),
+                                 "--db", str(out_db), "--apply"], capture_output=True, text=True,
+                                env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+    assert "added=0" in apply() and runs() == 1
+    assert "added=0" in apply() and runs() == 1

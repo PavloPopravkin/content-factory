@@ -9,13 +9,15 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
-from typing import Any, Mapping
+import re
+from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .. import shabbat
 from ..config import Tenant
 from ..health import TICK_SERVICE, HealthConfig
+from ..importers.common import IMPORT_RUN_EVENT
 from ..library import catalog
 from ..models import Asset, AssetOrigin, Role, Slot, State
 from ..storage import Store, utc_text
@@ -26,6 +28,13 @@ PAGE_SIZE = 50
 MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
                ".gif": "image/gif", ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
                ".webm": "video/webm"}
+IMG_HOSTS_ENV = "CF_ADMIN_IMG_HOSTS"
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_HTTPS_ORIGIN = re.compile(rf"https://(?:{_LABEL}\.)*{_LABEL}(?::[0-9]{{1,5}})?")
+THUMBS_SHOWN = 3
+# Words the owner reads on a card. "not required" is never shown: a tenant without approval has no approval chip.
+APPROVAL_LABELS = {"awaiting": "awaiting approval", "approved": "approved", "stale": "re-approval needed"}
+LEGACY_SOURCES = {"legacy_yourhelp": "YourHelp autopost", "legacy_autopost": "autopost"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +67,47 @@ def public_url(value: object) -> str | None:
         return value if parsed.scheme in {"http", "https"} and parsed.netloc else None
     except ValueError:
         return None
+
+
+def https_origin(url: object) -> str | None:
+    """`https://host[:port]` of an absolute https URL without credentials: lower case, default port dropped, the
+    form a CSP source takes. None for anything else, so only these URLs can ever be matched against the allowlist."""
+    if not isinstance(url, str) or any(ord(c) < 33 for c in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.password is not None:
+        return None
+    return f"https://{parts.hostname}" + (f":{port}" if port not in (None, 443) else "")
+
+
+def image_origins(value: str | Iterable[str]) -> tuple[str, ...]:
+    """The CSP img-src allowlist (env CF_ADMIN_IMG_HOSTS): space-separated https origins such as
+    `https://yourhelpfund.org.ua`. Anything else (http, a path, a wildcard, a quote or `;` that would add a CSP
+    directive) refuses the whole value, so a typo stops the app at start instead of showing broken images."""
+    items = value.split() if isinstance(value, str) else [item for part in value for item in part.split()]
+    origins = []
+    for item in items:
+        # The pattern admits only host labels and digits, so nothing can leave the img-src directive; urlsplit then
+        # refuses a port above 65535 and the suffix check a port 0.
+        origin = https_origin(item) if _HTTPS_ORIGIN.fullmatch(item.lower()) else None
+        if origin is None or origin.endswith(":0"):
+            raise ValueError(f"{IMG_HOSTS_ENV}: {item!r} is not an https origin like https://example.org")
+        origins.append(origin)
+    return tuple(dict.fromkeys(origins))
+
+
+def thumbnails(media: list[dict[str, Any]], img_hosts: tuple[str, ...]) -> dict[str, Any]:
+    """Small tiles for a slot card. Only a photo at an allowlisted https origin becomes an <img> (the browser loads it,
+    the server never does); a video, a local file or any other URL is a plain tile of its kind, never a broken image."""
+    items = [{"kind": row["kind"], "image_url": row["source_url"] if row["kind"] == "photo"
+              and https_origin(row["source_url"]) in img_hosts else None} for row in media]
+    counts = Counter(row["kind"] for row in media)
+    label = ", ".join(f"{n} {kind}{'' if n == 1 else 's'}" for kind, n in sorted(counts.items()))
+    return {"tiles": items[:THUMBS_SHOWN], "more": max(0, len(items) - THUMBS_SHOWN), "label": label}
 
 
 def page_number(value: str | None) -> int:
@@ -221,6 +271,33 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
             "preview_ok": all(a["previewable"] or a["source_url"] for a in shown)}
 
 
+def card_state(row: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """What a card says about one post, in the owner's words: the approval chip only when this post needs approval,
+    then where the post stands. A post with no delivery yet is `planned` while its time is ahead."""
+    chips = [(row["approval"], APPROVAL_LABELS[row["approval"]])] if row["required"] else []
+    if row["delivery"]:
+        chips.append((row["delivery"], row["delivery"].replace("_", " ")))
+    chips += [(state, state) for state in ("cancelled", "missed") if row[state]]
+    phase = None
+    if not (row["delivery"] or row["cancelled"] or row["missed"]):
+        phase = "planned" if row["at"] > now else "not_sent"
+        chips.append((phase, phase.replace("_", " ")))
+    return {"chips": chips, "planned": phase == "planned"}
+
+
+def plan_source(store: Store, slug: str) -> dict[str, Any] | None:
+    """Where a shadow plan comes from: only when every channel is still owned by a legacy publisher, so the old
+    pipeline, not the factory, publishes these posts. The snapshot time is the newest recorded import run."""
+    # The channel table is authoritative for owners: a channel missing from the stored config still counts.
+    owners = [row[0] for row in store.db.execute("SELECT active_publisher FROM channel WHERE tenant_slug=?", (slug,))]
+    if not owners or not all(isinstance(owner, str) and owner.startswith("legacy_") for owner in owners):
+        return None
+    names = dict.fromkeys(LEGACY_SOURCES.get(owner, owner.removeprefix("legacy_")) for owner in owners)
+    run = store.db.execute("SELECT at FROM event_log WHERE tenant_slug=? AND event=? ORDER BY at DESC,rowid DESC LIMIT 1",
+                           (slug, IMPORT_RUN_EVENT)).fetchone()
+    return {"name": " and ".join(names), "snapshot_at": moment(run["at"]) if run else None}
+
+
 def approval_rows(store: Store, slug: str, rows: list[dict[str, Any]], data: dict[str, Any],
                   known: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     result = []
@@ -265,9 +342,26 @@ def approve_panel(store: Store, session: Session, slot: dict[str, Any]) -> dict[
             "content_hash": slot["hash"], "slot_id": slot["id"], "message": None, "history": []}
 
 
-def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime) -> dict[str, Any]:
+def is_local_file(path: str) -> bool:
+    """A legacy source path is display data: a name the OS refuses (too long, a NUL byte) means "not on this
+    server", never a 500 that would also hide the approval panel and the hash diagnostics."""
+    try:
+        return bool(path) and Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime,
+                img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     slug = session.tenant_slug
     row = slot_row(store, slug, slot, data, verify=True)
+    row.update(card_state(row, now))
+    sources = {asset.id: asset.source for asset in store.media(slot)} if row["media"] else {}
+    for asset in row["media"]:
+        asset["image_url"] = thumbnails([asset], img_hosts)["tiles"][0]["image_url"]
+        # Display only (approval still reads `previewable`): a legacy file that is not on this server would be a
+        # broken <img>, so the sheet says so instead.
+        asset["on_disk"] = asset["previewable"] and is_local_file(sources.get(asset["id"], ""))
     channels = channels_view(store, slug, data, now)["channels"]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? AND slot_id=? ORDER BY ts DESC,rowid DESC""", (slug, slot.id))]
@@ -277,7 +371,9 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
             {"kind": p.kind, "external_id": p.external_id, "url": public_url(p.url)}
             for p in store.parts(slug, delivery.id)]})
     guards = guard_rows(store, slug, slot_id=slot.id)
-    return {"slot": row, "channels": [c for c in channels if c["id"] in slot.channel_ids],
+    # A shadow plan (the old pipeline publishes) shows the post, not the factory's approval and hash machinery: there
+    # those rows are never real, and red "could not be computed" reads as an error to the owner.
+    return {"slot": row, "source": plan_source(store, slug), "channels": [c for c in channels if c["id"] in slot.channel_ids],
             "approvals": approval_rows(store, slug, records, data, {slot.id: row}), "deliveries": deliveries, "guards": guards,
             "approve": approve_panel(store, session, row)}
 
@@ -324,7 +420,8 @@ def library_view(store: Store, slug: str, query: Mapping[str, str], now: datetim
             "page": page, "has_next": len(assets) > page*PAGE_SIZE}
 
 
-def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str, str], now: datetime) -> dict[str, Any]:
+def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str, str], now: datetime,
+              img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     tz = zone(data)
     try:
         value = query.get("week", "")
@@ -340,12 +437,20 @@ def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str,
     begin = datetime.combine(start - timedelta(days=1), datetime.min.time(), timezone.utc)
     rows = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, begin, begin + timedelta(days=9))
             if start <= slot.at.astimezone(tz).date() < start + timedelta(days=7)]
+    for row in rows:
+        row.update(card_state(row, now), thumbs=thumbnails(row["media"], img_hosts))
+    approval = data["config"]["approval"]
     return {"week": start, "prev_week": start-timedelta(weeks=1), "next_week": start+timedelta(weeks=1),
             "days": [{"date": start+timedelta(days=n), "slots": [r for r in rows
                         if r["at"].astimezone(tz).date() == start+timedelta(days=n)]} for n in range(7)],
-            "totals": {"slots": len(rows), "awaiting": sum(r["approval"] in {"awaiting", "stale"} for r in rows),
+            "totals": {"slots": len(rows), "published": sum(r["delivery"] == "published" for r in rows),
+                       "planned": sum(r["planned"] for r in rows),
+                       "awaiting": sum(r["approval"] in {"awaiting", "stale"} for r in rows),
                        "approved": sum(r["approval"] == "approved" for r in rows),
-                       "blocked": sum(not r["shabbat"]["allowed"] for r in rows)}}
+                       "blocked": sum(not r["shabbat"]["allowed"] for r in rows)},
+            # An auto-approval tenant has no approval to count: its stats would read "0 approved".
+            "approval_counts": approval["mode"] == "manual" or bool(approval["require_for_kinds"]),
+            "source": plan_source(store, slug)}
 
 
 def approvals_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:

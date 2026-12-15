@@ -3,6 +3,11 @@
 {% macro link(url, label, glyph=none, quiet=false) -%}
 <a class="btn{% if quiet %} btn-quiet{% endif %}" href="{{ url }}" hx-get="{{ url }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{% if glyph %}{{ icon(glyph) }}{% endif %}{{ label }}</a>
 {%- endmacro %}
+{# Tiles of a post's media. The glyph sits under the photo, so a photo that fails to load leaves a plain tile; alt is
+   empty on purpose because the whole strip is one image with its own label. #}
+{% macro thumbs(t) -%}
+{% if t.tiles %}<div class="thumbs" role="img" aria-label="{{ t.label }}" data-cf="thumbs">{% for item in t.tiles %}<span class="thumb thumb-{{ item.kind }}">{{ icon('play' if item.kind == 'video' else 'image' if item.kind == 'photo' else 'file-text') }}{% if item.image_url %}<img src="{{ item.image_url }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">{% endif %}</span>{% endfor %}{% if t.more %}<span class="thumb thumb-more">+{{ t.more }}</span>{% endif %}</div>{% endif %}
+{%- endmacro %}
 {% macro empty(glyph, text) -%}<div class="empty">{{ icon(glyph) }}<p>{{ text }}</p></div>{%- endmacro %}
 {% macro pager(url, page, has_next) -%}
 <nav class="pager" aria-label="Pagination"><span>Page {{ page }}</span><div class="page-actions">{% if page > 1 %}{{ link(url ~ '&page=' ~ (page-1), 'Previous', 'arrow-left') }}{% endif %}{% if has_next %}{{ link(url ~ '&page=' ~ (page+1), 'Next', 'arrow-right') }}{% endif %}</div></nav>

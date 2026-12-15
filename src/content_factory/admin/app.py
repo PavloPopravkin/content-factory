@@ -18,7 +18,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from ..models import Role
 from ..storage import Store
 from .auth import AdminContext, AuthSettings, router as auth_router, utc_now
-from . import screens
+from . import screens, views
 
 LOG = logging.getLogger(__name__)
 
@@ -38,16 +38,27 @@ TENANT_SCREENS: dict[str, frozenset[Role]] = {
 PLATFORM_SCREENS = ("bots", "tenants")
 
 
-CSP = ("frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
-       "img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+def content_security_policy(img_hosts: tuple[str, ...] = ()) -> str:
+    """`img_hosts` are origins already checked by `views.image_origins`; they only widen img-src."""
+    images = " ".join(("'self'", "data:", *img_hosts))
+    return ("frame-ancestors 'self'; default-src 'none'; script-src 'self'; style-src 'self'; "
+            f"img-src {images}; media-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+
+
+CSP = content_security_policy()
 
 
 def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastAPI | None = None,
-               clock: Callable[[], datetime] = utc_now) -> FastAPI:
+               clock: Callable[[], datetime] = utc_now, img_hosts: str | tuple[str, ...] = ()) -> FastAPI:
     """Build the app. `policy_app` is T1.5's own application (`content_factory.api.policy.create_app`; it serves
     `POST /policy/admit` with its own request signature). It is mounted whole, after every admin route, so its
     configuration, errors and responses stay its own. Without it nothing answers on `/policy/*`, which the Postiz
-    guard reads as deny (7.5 item 6)."""
+    guard reads as deny (7.5 item 6).
+
+    `img_hosts` (env CF_ADMIN_IMG_HOSTS) lists the https origins whose photos the plan may show as thumbnails. The
+    visitor's browser loads them; this process never fetches them. Empty keeps img-src at 'self' data:."""
+    img_hosts = views.image_origins(img_hosts)
+    csp = content_security_policy(img_hosts)
     path = Path(db_path)
     # Fail at start, not on the first click: the admin tables come from migration 010.
     if not path.is_file():
@@ -58,6 +69,7 @@ def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastA
     # No generated docs: this app sits behind the public domain and its schema is not a public contract.
     app = FastAPI(title="content-factory", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.admin = AdminContext(db_path=path, settings=settings, clock=clock)
+    app.state.img_hosts = img_hosts
 
     @app.middleware("http")
     async def admin_headers(request: Request, call_next):
@@ -69,7 +81,7 @@ def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastA
                                                  else "no-store")
             response.headers["Referrer-Policy"] = "no-referrer"
             response.headers["X-Content-Type-Options"] = "nosniff"
-            response.headers["Content-Security-Policy"] = CSP
+            response.headers["Content-Security-Policy"] = csp
             if "HX-Request" not in response.headers.get("Vary", ""):
                 response.headers.add_vary_header("HX-Request")
         return response
@@ -85,6 +97,8 @@ def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastA
 
 def app_from_env() -> FastAPI:
     """Entrypoint for `uvicorn content_factory.admin.app:app_from_env --factory`."""
+    # Checked before anything else starts: a bad origin list is a configuration error, not a page error.
+    img_hosts = views.image_origins(os.environ.get(views.IMG_HOSTS_ENV, ""))
     policy_app = None
     try:
         policy = importlib.import_module("content_factory.api.policy")
@@ -96,4 +110,4 @@ def app_from_env() -> FastAPI:
         # Its own entrypoint reads its own settings (secret, tenants) and refuses a bad configuration at start.
         policy_app = policy.app_from_env()
     return create_app(os.environ.get("CF_DB", ".cf/content_factory.sqlite3"), AuthSettings.from_env(),
-                      policy_app=policy_app)
+                      policy_app=policy_app, img_hosts=img_hosts)
