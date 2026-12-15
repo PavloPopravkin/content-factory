@@ -7,13 +7,14 @@ Modelled from postiz-cf source, not from guesses:
 - Postiz sanitizes content into HTML and sets settings.__type from the integration, so what GET /posts returns
   differs from what was sent.
 - PUT /posts/:id/status leaves publishDate and content alone (posts.service.ts:1384-1406).
-- GET /posts selects no media.
+- GET /posts selects no media and projects recurring posts across the requested calendar range.
 The Temporal worker is simulated by run_workflow(): guard first, then the chosen provider outcome.
 """
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+from math import ceil
 import re
 from typing import Any
 
@@ -64,6 +65,12 @@ class FakePostiz:
     def edit(self, post_id: str, **fields: Any) -> None:
         """A human editing the post in the Postiz UI."""
         self.posts[post_id].update(fields)
+
+    def add_recurring_post(self, post_id: str, *, at: datetime, integration_id: str, interval_in_days: int) -> None:
+        self.posts[post_id] = {"id": post_id, "publishDate": _iso(at), "state": "QUEUE",
+                               "content": "<p>Recurring post</p>", "intervalInDays": interval_in_days,
+                               "integration": {"id": integration_id,
+                                               "providerIdentifier": self.integrations[integration_id]}}
 
     def run_workflow(self, post_id: str, outcome: str = "published") -> None:
         post = self.posts[post_id]
@@ -185,6 +192,20 @@ class FakePostiz:
         params = self.calls[-1].params
         start = datetime.fromisoformat(params["startDate"].replace("Z", "+00:00"))
         end = datetime.fromisoformat(params["endDate"].replace("Z", "+00:00"))
-        listed = [{k: v for k, v in post.items() if k != "image"} for post in self.posts.values()
-                  if start <= datetime.fromisoformat(post["publishDate"].replace("Z", "+00:00")) <= end]
+        listed = []
+        for post in self.posts.values():
+            date = datetime.fromisoformat(post["publishDate"].replace("Z", "+00:00"))
+            interval = post.get("intervalInDays")
+            wire = {key: value for key, value in post.items() if key != "image"}
+            if interval is None or interval < 1:
+                if interval is not None or start <= date <= end:
+                    listed.append(wire)
+                continue
+            step = timedelta(days=interval)
+            occurrence = date + max(0, ceil((start - date) / step)) * step
+            while occurrence <= end:
+                listed.append({**wire, "publishDate": _iso(occurrence), "actualDate": wire["publishDate"]})
+                if end - occurrence < step:
+                    break
+                occurrence += step
         return httpx.Response(200, json={"posts": listed})

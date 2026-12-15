@@ -73,6 +73,8 @@ Factory = Callable[[Channel, httpx.Client, Callable[[], None], Callable[[Result]
 _DRAFT_KEY = "tenant_slug=? AND slot_id=? AND channel_id=?"
 _MIRROR_INTERVAL = timedelta(minutes=2)
 _MIRROR_REJECTION_BACKOFF = timedelta(minutes=15)
+_MIRROR_MAX_WRITE_BACKOFF = timedelta(hours=1)
+_warned_postiz_scopes: set[str] = set()
 
 
 def _draft_ref(row: sqlite3.Row) -> DraftRef:
@@ -181,11 +183,21 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             return datetime.fromisoformat(row["next_attempt_at"])
         return datetime.min.replace(tzinfo=timezone.utc)
 
-    def schedule(key: tuple[str, str, str], delay: timedelta, *, clear_uploads: bool = False) -> None:
+    def schedule(key: tuple[str, str, str], delay: timedelta, *, clear_uploads: bool = False,
+                 write_failed: bool = False) -> None:
+        previous = work.get(key[1:])
+        failures = previous["write_failures"] if previous is not None else 0
+        if clear_uploads:
+            failures = 0
+        elif write_failed:
+            failures += 1
+            delay = max(delay, min(delay * 2 ** min(failures - 1, 5), _MIRROR_MAX_WRITE_BACKOFF))
         with store.db:
-            store.db.execute("""INSERT INTO postiz_mirror_work (tenant_slug,slot_id,channel_id,next_attempt_at)
-                VALUES (?,?,?,?) ON CONFLICT(tenant_slug,slot_id,channel_id)
-                DO UPDATE SET next_attempt_at=excluded.next_attempt_at""", (*key, utc_text(clock() + delay)))
+            store.db.execute("""INSERT INTO postiz_mirror_work
+                (tenant_slug,slot_id,channel_id,next_attempt_at,write_failures)
+                VALUES (?,?,?,?,?) ON CONFLICT(tenant_slug,slot_id,channel_id)
+                DO UPDATE SET next_attempt_at=excluded.next_attempt_at,write_failures=excluded.write_failures""",
+                             (*key, utc_text(clock() + delay), failures))
             if clear_uploads:
                 store.db.execute(f"""UPDATE postiz_mirror_work SET slot_hash=NULL,upload_scope=NULL,uploads=NULL
                                      WHERE {_DRAFT_KEY}""", key)
@@ -206,6 +218,7 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
                 AND (p.slot_id IS NULL OR p.post_id IS NOT NULL)""", (utc_text(now),))
         for slug, slot_id, channel_id, config in candidates:
             key = (slug, channel_id)
+            credential_ref = None
             try:
                 if slug not in configs:
                     data = json.loads(config)
@@ -216,17 +229,25 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
                         channel["active_publisher"] = owners[channel["id"]]
                     configs[slug] = Tenant.model_validate(data)
                 owner = configs[slug]
+                due = store.get_slot(slug, slot_id)
+                if now - due.at > timedelta(minutes=owner.schedule.max_lateness_minutes):
+                    continue
+                channel = owner.channel(channel_id)
+                credential_ref = channel.secret_ref
                 if key not in scopes:
-                    publisher = factory(owner.channel(channel_id), client, lambda: None, lambda _: None)
+                    publisher = factory(channel, client, lambda: None, lambda _: None)
                     if not isinstance(publisher, PostizPublisher):
                         continue
                     scopes[key] = publisher.rate_scope
-            except (PublisherError, ValueError, OSError):
-                continue
+            except (PublisherError, ValueError, OSError, KeyError):
+                warning_key = credential_ref or f"{slug}/{channel_id}"
+                if warning_key not in _warned_postiz_scopes:
+                    _warned_postiz_scopes.add(warning_key)
+                    log.warning("Cannot resolve Postiz scope for tenant %s channel %s (check %s); "
+                                "reserving budget for its due slot", slug, channel_id,
+                                credential_ref or "tenant configuration")
+                return True
             if scopes[key] != scope:
-                continue
-            due = store.get_slot(slug, slot_id)
-            if now - due.at > timedelta(minutes=owner.schedule.max_lateness_minutes):
                 continue
             candidate = due.model_copy(update={"at": now, "channel_ids": [channel_id]})
             if not admit(candidate, owner, store.history(slug), channel_attempts=store.channel_attempts(slug)):
@@ -239,6 +260,9 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
         eligible = next_attempt(target)
         if slot.cancelled or slot.missed or (row is not None and row["post_id"] is None):
             return 0, eligible
+        retry = work.get((slot.id, channel_id))
+        if retry is not None and retry["write_failures"]:
+            return 4, eligible
         if row is None:
             return 2, eligible
         try:
@@ -294,13 +318,14 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             scopes[(tenant.slug, channel_id)] = adapter.rate_scope
 
             if row is not None and row["post_id"] is None:
-                post_id = adapter.find_showcase_post(slot, channel)
-                with store.db:
-                    if post_id is None:
-                        store.db.execute(f"DELETE FROM postiz_draft WHERE {_DRAFT_KEY}", key)
-                    else:
+                def remember(post_id: str) -> None:
+                    with store.db:
                         store.db.execute(f"UPDATE postiz_draft SET post_id=? WHERE {_DRAFT_KEY}", (post_id, *key))
+
+                post_id = adapter.recover_showcase_draft(slot, channel, row["publish_date"], remember)
                 if post_id is None:
+                    with store.db:
+                        store.db.execute(f"DELETE FROM postiz_draft WHERE {_DRAFT_KEY}", key)
                     # Only a successful search can clear the fence. Leave creation to a later pass.
                     drafts.pop((slot.id, channel_id))
                     report.deferred += 1
@@ -341,9 +366,9 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
                 with store.db:
                     store.db.execute(f"DELETE FROM postiz_draft WHERE {_DRAFT_KEY}", key)
                     store.db.execute(f"DELETE FROM postiz_mirror_work WHERE {_DRAFT_KEY}", key)
-                work.pop((slot.id, channel_id), None)
                 row = None
-            _sync_draft(store, adapter, slot, channel, row, media, slot_hash, work.get((slot.id, channel_id)))
+            _sync_draft(store, adapter, slot, channel, row, media, slot_hash,
+                        None if missing else work.get((slot.id, channel_id)))
             schedule(key, _MIRROR_INTERVAL, clear_uploads=True)
             report.synced += 1
         except PolicyBlocked as exc:
@@ -353,12 +378,12 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             if reserved:
                 assert isinstance(adapter, PostizPublisher)
                 store.postpone_postiz(tenant.slug, adapter.rate_scope, adapter.api_limit, clock(), exc.retry_after)
-            schedule(key, max(_MIRROR_INTERVAL, timedelta(seconds=exc.retry_after)))
+            schedule(key, max(_MIRROR_INTERVAL, timedelta(seconds=exc.retry_after)), write_failed=reserved)
             report.deferred += 1
             emit(f"draft deferred {slot.id}/{channel_id}: {exc}")
         except (PublisherError, ValueError, OSError) as exc:
             delay = _MIRROR_REJECTION_BACKOFF if isinstance(exc, PublishRejected) else _MIRROR_INTERVAL
-            schedule(key, delay)
+            schedule(key, delay, write_failed=reserved)
             report.failed += 1
             emit(f"draft sync failed {slot.id}/{channel_id}: {exc}")
     return report
@@ -531,9 +556,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         if row["post_id"] is None:
                             report.deferred += 1
                             reason = "Postiz draft fence awaits mirror recovery"
-                            store.event(tenant.slug, "postiz_draft_fence_deferred", slot_id=slot.id,
-                                        details={"channel_id": channel_id, "reason": reason})
-                            emit(f"publish deferred {slot.id}/{channel_id}: {reason}")
+                            if store.log_postiz_draft_fence(tenant.slug, slot.id, channel_id, reason):
+                                emit(f"publish deferred {slot.id}/{channel_id}: {reason}")
                             continue
                         ref = _draft_ref(row)
                         adapter.lookup_draft = lambda slot, channel: ref

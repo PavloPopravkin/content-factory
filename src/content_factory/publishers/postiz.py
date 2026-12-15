@@ -237,27 +237,42 @@ class PostizPublisher(HttpPublisher):
     def _find(self, post_id: str, around: datetime) -> dict[str, Any] | None:
         return next((p for p in self._list(around) if p.get("id") == post_id), None)
 
-    def _find_showcase(self, slot: Slot, channel: Channel, known_id: str | None = None) -> dict[str, Any] | None:
-        # A Public API client can change publishDate arbitrarily. Only use the full range on recovery;
-        # regular reads still use the small calendar window around the recorded date.
+    def _find_showcase(self, slot: Slot, channel: Channel, date: str,
+                       known_id: str | None = None) -> dict[str, Any] | None:
+        # Native edits of factory drafts are blocked. Allow for date changes via older UI versions or
+        # another API client within the recovery horizon. Bound each call because Postiz expands recurrences.
+        center = datetime.fromisoformat(date.replace("Z", "+00:00")).astimezone(timezone.utc)
+        earliest = datetime.min.replace(tzinfo=timezone.utc)
+        latest = datetime.max.replace(tzinfo=timezone.utc)
+        start = center - min(center - earliest, timedelta(days=400))
+        end = center + min(latest - center, timedelta(days=1500))
+        window = timedelta(days=400)
         matches = {}
         marker = _showcase_marker(slot, channel)
-        for post in self._list_between(datetime.min.replace(tzinfo=timezone.utc),
-                                       datetime.max.replace(tzinfo=timezone.utc)):
-            post_id = post.get("id")
-            settings = _wire_settings(post)
-            if (known_id is not None and post_id == known_id
-                    or isinstance(settings, dict) and settings.get("__factory") == marker):
-                if not isinstance(post_id, str) or not post_id:
-                    raise UnknownResult("Postiz post with the factory label is missing its id")
-                matches[post_id] = post
-        if len(matches) > 1:
-            raise UnknownResult("multiple Postiz posts have this factory label; draft creation remains paused")
+        while start < end:
+            stop = start + min(end - start, window)
+            for post in self._list_between(start, stop):
+                post_id = post.get("id")
+                settings = _wire_settings(post)
+                if (known_id is not None and post_id == known_id
+                        or isinstance(settings, dict) and settings.get("__factory") == marker):
+                    if not isinstance(post_id, str) or not post_id:
+                        raise UnknownResult("Postiz post with the factory label is missing its id")
+                    matches[post_id] = post
+            if len(matches) > 1:
+                raise UnknownResult("multiple Postiz posts have this factory label; draft creation remains paused")
+            start = stop
         return next(iter(matches.values()), None)
 
-    def find_showcase_post(self, slot: Slot, channel: Channel) -> str | None:
-        post = self._find_showcase(slot, channel)
-        return post["id"] if post is not None else None
+    def recover_showcase_draft(self, slot: Slot, channel: Channel, date: str,
+                               remember: Callable[[str], None]) -> str | None:
+        post = self._find_showcase(slot, channel, date)
+        if post is None:
+            return None
+        post_id = post["id"]
+        remember(post_id)
+        self._validate_draft(post, post_id, channel, (date,))
+        return post_id
 
     def draft_exists(self, ref: DraftRef, slot: Slot, channel: Channel) -> bool:
         return self._read_draft(ref.post_id, ref.publish_date, channel, pending_date=ref.pending_date,
@@ -273,13 +288,18 @@ class PostizPublisher(HttpPublisher):
             if post is not None:
                 break
         if post is None and slot is not None:
-            post = self._find_showcase(slot, channel, post_id)
+            post = self._find_showcase(slot, channel, date, post_id)
             if post is not None and post["id"] != post_id:
                 raise PublishRejected("Postiz factory label belongs to another post; refusing to replace the draft")
         if post is None:
             if missing_ok:
                 return None
             raise PublishRejected("Postiz draft not found; nothing was promoted")
+        self._validate_draft(post, post_id, channel, tuple(dates))
+        return post
+
+    def _validate_draft(self, post: dict[str, Any], post_id: str, channel: Channel,
+                        dates: tuple[str, ...]) -> None:
         state = str(post.get("state", "")).upper()
         if state != "DRAFT":
             raise DraftMoved(post_id, state)
@@ -291,7 +311,6 @@ class PostizPublisher(HttpPublisher):
                                   f"channel type {channel.type!r} expects {PROVIDERS[channel.type]!r}")
         if _postiz_minute(post.get("publishDate")) not in dates:
             raise PublishRejected("Postiz draft publishDate differs from the slot time")
-        return post
 
     def upsert_draft(self, slot: Slot, channel: Channel, media: list[Asset], *, note: Callable[[dict], None],
                      existing: DraftRef | None = None,

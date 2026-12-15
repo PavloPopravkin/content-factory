@@ -1,12 +1,12 @@
 """Postiz adapter: draft-upsert -> durable mapping -> promote -> reconcile (PLAN F1 T1.9, H07, C02)."""
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 
 import httpx
 import pytest
 from typer.testing import CliRunner
 
-from content_factory import cli
+from content_factory import cli, scheduler
 from content_factory.config import Channel
 from content_factory.models import Asset, Kind, Slot, State
 from content_factory.publishers.base import (PolicyBlocked, PublishDeferred, PublishRejected, UnknownResult,
@@ -1052,7 +1052,8 @@ def test_moved_draft_label_blocks_replacement_in_mirror_and_publish(fake, store,
     assert fake.workflows == []
 
 
-def test_moved_label_is_recovered_after_a_lost_create_reply(fake, store, tenant, slot, now, client, monkeypatch):
+def test_bounded_label_search_recovers_lost_create_with_recurring_posts(fake, store, tenant, slot, now, client,
+                                                                      monkeypatch):
     enable_postiz(tenant, monkeypatch)
     slot.at = now + timedelta(hours=2)
     store.add_slot(slot)
@@ -1061,9 +1062,73 @@ def test_moved_label_is_recovered_after_a_lost_create_reply(fake, store, tenant,
     post_id, = fake.posts
     assert draft_row(store, slot)["post_id"] is None
     fake.edit(post_id, publishDate=minute(slot.at + timedelta(days=90)))
+    # Rescheduling the slot while fenced must keep the original recovery anchor.
+    slot = store.revise(tenant.slug, slot.id, caption=slot.caption, at=slot.at + timedelta(days=2000))
+    recurring_at = now - timedelta(days=500)
+    fake.add_recurring_post("daily", at=recurring_at, integration_id="int-1", interval_in_days=1)
+    list_posts = fake._list
+    counts = []
+
+    def bounded_list():
+        params = fake.calls[-1].params
+        start = datetime.fromisoformat(params["startDate"])
+        end = datetime.fromisoformat(params["endDate"])
+        assert timedelta(0) < end - start <= timedelta(days=400)
+        response = list_posts()
+        occurrences = [post for post in response.json()["posts"] if post["id"] == "daily"]
+        counts.append(len(occurrences))
+        assert 0 < len(occurrences) <= 401
+        assert all(post["actualDate"] == minute(recurring_at) for post in occurrences)
+        return response
+
+    monkeypatch.setattr(fake, "_list", bounded_list)
     assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=2), client=client).failed == 1
-    assert draft_row(store, slot)["post_id"] == post_id and list(fake.posts) == [post_id]
+    assert 1 <= len(counts) <= 7 and max(counts) > 2
+    assert draft_row(store, slot)["post_id"] == post_id and set(fake.posts) == {post_id, "daily"}
     assert fake.post_types() == ["draft"] and fake.workflows == []
+
+
+def test_failed_edit_yields_to_new_draft_and_backs_off_across_runs(fake, store, tenant, slot, now, client, monkeypatch):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(days=1)
+    store.add_slot(slot)
+
+    def sync(minutes, db=store):
+        return mirror_drafts(db, tenant, clock=lambda: now + timedelta(minutes=minutes), client=client)
+
+    assert sync(0).synced == 1
+    edited_id = draft_row(store, slot)["post_id"]
+    store.revise(tenant.slug, slot.id, caption="Edited", at=slot.at)
+    route = fake._route
+
+    def reject_edit(method, path, body):
+        if (method == "POST" and path == "/posts" and body["type"] == "update"
+                and body["posts"][0]["value"][0].get("id") == edited_id):
+            return httpx.Response(500)
+        return route(method, path, body)
+
+    monkeypatch.setattr(fake, "_route", reject_edit)
+    fresh = Slot(tenant_slug=tenant.slug, at=slot.at + timedelta(days=1), kind="post",
+                 channel_ids=slot.channel_ids, caption="Fresh draft")
+    store.add_slot(fresh)
+    assert sync(2).failed == 1
+
+    def retry_state():
+        row = store.db.execute("SELECT write_failures,next_attempt_at FROM postiz_mirror_work "
+                               "WHERE tenant_slug=? AND slot_id=?", (tenant.slug, slot.id)).fetchone()
+        return row["write_failures"], datetime.fromisoformat(row["next_attempt_at"])
+
+    assert retry_state() == (1, now + timedelta(minutes=4))
+    with Store(store.path) as reopened:
+        assert sync(4, reopened).synced == 1
+    assert draft_row(store, fresh)["post_id"] in fake.posts
+    assert sync(6).failed == 1
+    assert retry_state() == (2, now + timedelta(minutes=10))
+    assert sync(8).failed == 0
+    monkeypatch.setattr(fake, "_route", route)
+    assert sync(10).synced == 1
+    assert retry_state() == (0, now + timedelta(minutes=12))
+    assert fake.workflows == []
 
 
 @pytest.mark.parametrize("shared_key", [True, False])
@@ -1088,6 +1153,59 @@ def test_mirror_prioritizes_other_tenants_only_with_the_same_org_key(fake, store
     assert mirror.deferred == (1 if shared_key else 0)
     assert tick(store, other, clock=lambda: now, client=client).accepted == 1
     assert fake.workflows == [store.deliveries(other.slug)[0].external_ids["post_id"]]
+
+
+def test_missing_other_tenant_key_reserves_budget_and_logs_once(fake, store, tenant, slot, now, client, monkeypatch,
+                                                               caplog):
+    enable_postiz(tenant, monkeypatch)
+    monkeypatch.setattr(scheduler, "_warned_postiz_scopes", set())
+    other = tenant.model_copy(deep=True)
+    other.slug = "other"
+    other.postiz_org_id = "other-org"
+    other.postiz_api_key_ref = other.channels[0].secret_ref = "POSTIZ_KEY_IN_OTHER_PROCESS"
+    monkeypatch.delenv(other.postiz_api_key_ref, raising=False)
+    store.register(other)
+    store.add_slot(Slot(tenant_slug=other.slug, at=now, kind="post", channel_ids=slot.channel_ids, caption="Due"))
+    slot.at = now + timedelta(hours=2)
+    store.add_slot(slot)
+
+    for seconds in (0, 60):
+        report = mirror_drafts(store, tenant, clock=lambda: now + timedelta(seconds=seconds), client=client)
+        assert report.deferred == 1 and report.synced == 0
+    assert fake.calls == []
+    warnings = [record for record in caplog.records if "POSTIZ_KEY_IN_OTHER_PROCESS" in record.getMessage()]
+    assert len(warnings) == 1 and "reserving budget" in warnings[0].getMessage()
+    monkeypatch.setenv(other.postiz_api_key_ref, "test-key")
+    assert tick(store, other, clock=lambda: now + timedelta(minutes=1), client=client).accepted == 1
+
+
+def test_publish_logs_once_per_draft_fence_across_ticks(fake, store, tenant, slot, now, client, monkeypatch):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(minutes=10)
+    store.add_slot(slot)
+
+    def sync(at):
+        return mirror_drafts(store, tenant, clock=lambda: at, client=client)
+
+    def fence_events():
+        return store.db.execute("SELECT COUNT(*) FROM event_log WHERE tenant_slug=? AND slot_id=? "
+                                "AND event='postiz_draft_fence_deferred'", (tenant.slug, slot.id)).fetchone()[0]
+
+    fake.fail("POST", "/posts", response=httpx.Response(500))
+    assert sync(now).failed == 1
+    assert tick(store, tenant, clock=lambda: slot.at, client=client).deferred == 1
+    with Store(store.path) as reopened:
+        assert tick(reopened, tenant, clock=lambda: slot.at + timedelta(minutes=1), client=client).deferred == 1
+    assert fence_events() == 1
+    assert sync(slot.at + timedelta(minutes=2)).deferred == 1
+    assert draft_row(store, slot) is None
+
+    slot = store.revise(tenant.slug, slot.id, caption="Rescheduled", at=now + timedelta(minutes=25))
+    fake.fail("POST", "/posts", response=httpx.Response(500))
+    assert sync(now + timedelta(minutes=14)).failed == 1
+    for minutes in (0, 1):
+        assert tick(store, tenant, clock=lambda: slot.at + timedelta(minutes=minutes), client=client).deferred == 1
+    assert fence_events() == 2 and fake.workflows == []
 
 
 def test_tick_cli_reports_mirror_failure_and_exits_nonzero(fake, store, tenant, slot, now, client, monkeypatch):
