@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # verify-content-factory: one pass over the factory as it stands today (no production install yet).
-#   run.sh [all|tests|stand|fork|neighbors] ...   default: all
+#   run.sh [all|tests|stand|fork|neighbors|matrix] ...   default: all (matrix is never part of all)
 # Run from the root of a content-factory git worktree on S2. Tests and Chromium go to S3 through ~/bin/s3
 # (S2 host runs neither). Prints "OK|FAIL|INCOMPLETE <scenario>: <check>" lines.
 # Exit 0 = green, 1 = a FAIL, 3 = INCOMPLETE only (S3 busy or on air, playwright missing): not green.
@@ -10,7 +10,8 @@ set -uo pipefail
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "INCOMPLETE run: not inside a git worktree"; exit 3; }
 cd "$root" || exit 3
 [ -f src/content_factory/cli.py ] || { echo "INCOMPLETE run: $root is not content-factory"; exit 3; }
-fork=${CF_FORK:-$HOME/www/postiz-cf}
+fork_stand=$HOME/www/.worktrees/postiz-cf-stand-v2.26.0  # the branch the live stand runs (cf-stand-v2.26.0)
+if [ -n "${CF_FORK:-}" ]; then fork=$CF_FORK; elif [ -d "$fork_stand" ]; then fork=$fork_stand; else fork=$HOME/www/postiz-cf; fi
 postiz_url=${CF_PROD_POSTIZ:-http://127.0.0.1:4007/}
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 out=.cf/verify/$stamp
@@ -18,13 +19,13 @@ mkdir -p "$out"
 unset S3_DRY  # a dry ~/bin/s3 exits 0 without running anything
 modes=("$@"); [ ${#modes[@]} -eq 0 ] && modes=(all)
 for m in "${modes[@]}"; do
-  case $m in all|tests|stand|fork|neighbors) ;; *) echo "INCOMPLETE run: unknown mode '$m' (all|tests|stand|fork|neighbors)"; exit 2;; esac
+  case $m in all|tests|stand|fork|neighbors|matrix) ;; *) echo "INCOMPLETE run: unknown mode '$m' (all|tests|stand|fork|neighbors|matrix)"; exit 2;; esac
 done
 fail=0 incomplete=0
 ok()  { echo "OK $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 inc() { echo "INCOMPLETE $1"; incomplete=1; }
-want() { local m; for m in "${modes[@]}"; do [ "$m" = all ] || [ "$m" = "$1" ] && return 0; done; return 1; }
+want() { local m; for m in "${modes[@]}"; do { [ "$m" = all ] && [ "$1" != matrix ]; } || [ "$m" = "$1" ] && return 0; done; return 1; }
 
 s3run() {  # s3run <log> <script>; returns the remote exit code, 74/75 = S3 not available
   timeout 1500 "$HOME/bin/s3" bash -c "$2" </dev/null >"$1" 2>&1
@@ -82,9 +83,23 @@ if want fork; then
   if [ -x "$fork/scripts/behavior-matrix.sh" ] || [ -f "$fork/scripts/behavior-matrix.sh" ]; then
     (cd "$fork" && timeout 300 bash scripts/behavior-matrix.sh --only BM00) >"$out/fork.log" 2>&1
     rc=$?
-    if [ $rc -eq 0 ]; then ok "fork: postiz-cf BM00 static checks PASS ($(git -C "$fork" rev-parse --short HEAD) on $(git -C "$fork" branch --show-current)); BM01-BM16 wait for the T4.7 stand"
+    if [ $rc -eq 0 ]; then ok "fork: postiz-cf BM00 static checks PASS ($(git -C "$fork" rev-parse --short HEAD) on $(git -C "$fork" branch --show-current)); live BM01-BM15: mode matrix"
     else bad "fork: behavior-matrix BM00 exit $rc, see $out/fork.log"; tail -8 "$out/fork.log"; fi
   else inc "fork: $fork/scripts/behavior-matrix.sh not found"; fi
+fi
+
+if want matrix; then  # the release gate on the live stand: slow, changes stand state, run alone and serially
+  if [ -z "$(docker ps -q --filter label=com.docker.compose.project=postiz-cf-test --filter health=healthy)" ]; then
+    inc "matrix: stand postiz-cf-test is not up"
+  else
+    (cd "$fork" && CF_BM01_STAND=1 timeout 1800 bash scripts/behavior-matrix.sh) >"$out/matrix.log" 2>&1
+    line=$(grep -E '^matrix: ' "$out/matrix.log" | tail -1)
+    case "$line" in
+      *", 0 FAIL, 0 TODO"*) ok "matrix: $line ($(git -C "$fork" rev-parse --short HEAD))";;
+      *", 0 FAIL,"*) inc "matrix: $line ($(git -C "$fork" rev-parse --short HEAD)), see $out/matrix.log";;
+      *) bad "matrix: ${line:-no summary line} ($(git -C "$fork" rev-parse --short HEAD)), see $out/matrix.log"; grep -E '^FAIL|^[A-Z0-9]+: ' "$out/matrix.log" | head -8;;
+    esac
+  fi
 fi
 
 if want neighbors; then

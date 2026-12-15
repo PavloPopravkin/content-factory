@@ -23,6 +23,7 @@ bash .claude/skills/verify-content-factory/run.sh tests stand # диагност
 - `tests`: полный pytest на S3 через `~/bin/s3` (venv в зеркале, ~1.5 мин). На хосте S2 полный pytest не гоняй.
 - `stand`: `scripts/admin_devstand.py` с выдуманными данными на 127.0.0.1 S3, вход как у форка Postiz (`/cf/sso`, HS256 на 60 с), `scripts/shoot_admin.cjs` снимает 15 экранов на 1700 и 390. Скрипт падает на ошибке страницы, нарушении CSP, упавшем запросе и статусе не 200. Chromium на хосте S2 не запускай.
 - `fork`: `~/www/postiz-cf/scripts/behavior-matrix.sh --only BM00` (статика патч-набора, потолок 10 касаний). BM01 отдельно запускается на стенде T4.7. BM02-BM16 ещё в очереди.
+- `matrix` (не входит в `all`): релизный шлюз форка на живом стенде, `CF_BM01_STAND=1 bash scripts/behavior-matrix.sh` в `~/www/.worktrees/postiz-cf-stand-v2.26.0`. Зелёный только при 0 FAIL и 0 TODO. Меняет состояние стенда, гоняй один раз на пачку и по одному.
 - `neighbors`: один GET корня прод Postiz (ответ ниже 500) и состояние контейнеров `postiz`, `postiz-postgres`, `postiz-redis`, `temporal`.
 
 Переменные: `CF_FORK` (путь форка), `CF_PROD_POSTIZ` (адрес пробы). Весь прогон ~4 минуты.
