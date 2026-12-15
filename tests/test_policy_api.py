@@ -35,8 +35,9 @@ def world(store, tenant, tmp_path):
 
 # --- the happy path and what it leaves behind -------------------------------------------------------------------
 
-def test_a_reservation_is_journaled_before_the_guard_can_act(world):
-    response = world.reserve()
+@pytest.mark.parametrize(("creation_method", "entry_path"), [("API", "api"), ("WEB", "ui")])
+def test_a_reservation_is_journaled_before_the_guard_can_act(world, creation_method, entry_path):
+    response = world.reserve(facts={"creationMethod": creation_method})
     assert response.status_code == 200
     body = response.json()
     assert (body["verdict"], body["code"], body["reasons"], body["step"], body["tenant"], body["slot_id"]) == (
@@ -45,10 +46,10 @@ def test_a_reservation_is_journaled_before_the_guard_can_act(world):
     assert datetime.fromisoformat(body["lease_expires_at"]) == WED + timedelta(seconds=60)
     [attempt] = rows(world.store, "SELECT * FROM guard_attempt")
     assert (attempt["attempt_id"], attempt["state"], attempt["step"], attempt["method"], attempt["path"]) == (
-        body["attempt_id"], "in_flight", "send", "post", "api")
+        body["attempt_id"], "in_flight", "send", "post", entry_path)
     [event] = world.events()
     assert (event["verdict"], event["reasons"], event["path"], event["postiz_org_id"], event["slot_id"],
-            event["attempt_id"]) == ("allow", [], "api", ORG, world.slot.id, body["attempt_id"])
+            event["attempt_id"]) == ("allow", [], entry_path, ORG, world.slot.id, body["attempt_id"])
 
 
 def test_recomputed_hash_equals_the_approved_hash(world):
