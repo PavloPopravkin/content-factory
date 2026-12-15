@@ -119,6 +119,11 @@ class FakePostiz:
             return self._create(body)
         if method == "GET" and path == "/posts":
             return self._list()
+        post = re.fullmatch(r"/posts/([^/]+)", path)
+        if method == "DELETE" and post and post.group(1) in self.posts:
+            post_id = post.group(1)
+            del self.posts[post_id]
+            return httpx.Response(200, json={"id": post_id})
         status = re.fullmatch(r"/posts/([^/]+)/status", path)
         if method == "PUT" and status:
             return self._status(status.group(1), body)

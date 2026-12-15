@@ -66,10 +66,12 @@ class DraftRef:
     reported by Postiz. `media_paths` comes from this upsert's uploads because the draft read omits media."""
     post_id: str
     publish_date: str
-    fingerprint: str
+    fingerprint: str | None
     media_paths: tuple[str, ...] = ()
+    pending_date: str | None = None
 
     def ids(self, stage: str) -> dict[str, str]:
+        assert self.fingerprint is not None
         return {"post_id": self.post_id, "publish_date": self.publish_date,
                 "fingerprint": self.fingerprint, "stage": stage}
 
@@ -87,15 +89,23 @@ def _postiz_minute(value: Any) -> str:
     return minute(parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc))
 
 
-def fingerprint(post: dict[str, Any]) -> str:
+def _wire_settings(post: dict[str, Any]) -> Any:
     settings = post.get("settings")
     if isinstance(settings, str):
         try:
             settings = json.loads(settings)
         except ValueError:
             pass
+    return settings
+
+
+def _showcase_marker(slot: Slot, channel: Channel) -> dict[str, str]:
+    return {"tenant_slug": slot.tenant_slug, "slot_id": slot.id, "channel_id": channel.id}
+
+
+def fingerprint(post: dict[str, Any]) -> str:
     canonical = {"integration": (post.get("integration") or {}).get("id"), "date": _postiz_minute(post.get("publishDate")),
-                 "content": post.get("content"), "settings": settings}
+                 "content": post.get("content"), "settings": _wire_settings(post)}
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode()).hexdigest()
 
@@ -128,6 +138,9 @@ class PostizPublisher(HttpPublisher):
         self.link_post = link_post
         # Durable lookup of a draft mirrored earlier (Slot.postiz_post_ids, PLAN 4). None means "create inline".
         self.lookup_draft: Callable[[Slot, Channel], DraftRef | None] = lambda slot, channel: None
+        self.record_replacement: Callable[[str, str, str], None] = lambda old_id, post_id, date: None
+        self.after_draft_update: Callable[[str, str], None] = lambda post_id, date: None
+        self.record_draft_fingerprint: Callable[[str, str], None] = lambda post_id, digest: None
         # True only if the guard journal PROVES nothing of this post went out (every attempt `none` or `failed`,
         # guard_journal.no_effect_proven; wired by the scheduler). Default is fail-closed.
         self.guard_denied: Callable[[str], bool] = lambda post_id: False
@@ -187,9 +200,9 @@ class PostizPublisher(HttpPublisher):
         return {"type": kind, "date": date, "shortLink": False, "tags": [],
                 "posts": [{"integration": {"id": channel.external_id}, "value": [value], "settings": settings}]}
 
-    def _upload(self, media: list[Asset], note: Callable[[dict], None]) -> list[dict]:
-        images: list[dict] = []
-        for asset in media:
+    def _upload(self, media: list[Asset], note: Callable[[dict], None], uploaded_images: tuple[dict, ...]) -> list[dict]:
+        images = list(uploaded_images)
+        for asset in media[len(images):]:
             if asset.source.startswith(("http://", "https://")):
                 uploaded = self._call("POST", "/upload-from-url", json={"url": remote_url(asset), "adjust": False})
             else:
@@ -212,17 +225,60 @@ class PostizPublisher(HttpPublisher):
             raise UnknownResult("Postiz create response missing postId or integration mismatch")
         return created[0]["postId"]
 
-    def _find(self, post_id: str, around: datetime) -> dict[str, Any] | None:
-        payload = self._call("GET", "/posts", params={"startDate": (around - timedelta(days=1)).isoformat(),
-                                                      "endDate": (around + timedelta(days=1)).isoformat()})
+    def _list(self, around: datetime) -> list[dict[str, Any]]:
+        return self._list_between(around - timedelta(days=1), around + timedelta(days=1))
+
+    def _list_between(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
+        payload = self._call("GET", "/posts", params={"startDate": start.isoformat(), "endDate": end.isoformat()})
         if not isinstance(payload, dict) or not isinstance(payload.get("posts"), list):
             raise UnknownResult("Postiz list response missing posts")
-        return next((p for p in payload["posts"] if isinstance(p, dict) and p.get("id") == post_id), None)
+        return [post for post in payload["posts"] if isinstance(post, dict)]
 
-    def _read_draft(self, post_id: str, around: str, channel: Channel, date: str) -> dict[str, Any]:
+    def _find(self, post_id: str, around: datetime) -> dict[str, Any] | None:
+        return next((p for p in self._list(around) if p.get("id") == post_id), None)
+
+    def _find_showcase(self, slot: Slot, channel: Channel, known_id: str | None = None) -> dict[str, Any] | None:
+        # A Public API client can change publishDate arbitrarily. Only use the full range on recovery;
+        # regular reads still use the small calendar window around the recorded date.
+        matches = {}
+        marker = _showcase_marker(slot, channel)
+        for post in self._list_between(datetime.min.replace(tzinfo=timezone.utc),
+                                       datetime.max.replace(tzinfo=timezone.utc)):
+            post_id = post.get("id")
+            settings = _wire_settings(post)
+            if (known_id is not None and post_id == known_id
+                    or isinstance(settings, dict) and settings.get("__factory") == marker):
+                if not isinstance(post_id, str) or not post_id:
+                    raise UnknownResult("Postiz post with the factory label is missing its id")
+                matches[post_id] = post
+        if len(matches) > 1:
+            raise UnknownResult("multiple Postiz posts have this factory label; draft creation remains paused")
+        return next(iter(matches.values()), None)
+
+    def find_showcase_post(self, slot: Slot, channel: Channel) -> str | None:
+        post = self._find_showcase(slot, channel)
+        return post["id"] if post is not None else None
+
+    def draft_exists(self, ref: DraftRef, slot: Slot, channel: Channel) -> bool:
+        return self._read_draft(ref.post_id, ref.publish_date, channel, pending_date=ref.pending_date,
+                                slot=slot, missing_ok=True) is not None
+
+    def _read_draft(self, post_id: str, date: str, channel: Channel, *, pending_date: str | None = None,
+                    slot: Slot | None = None, missing_ok: bool = False) -> dict[str, Any] | None:
         """Postiz's own view of the draft; refuses anything that is not our untouched DRAFT."""
-        post = self._find(post_id, datetime.fromisoformat(around.replace("Z", "+00:00")))
+        dates = dict.fromkeys((date, pending_date or date))
+        post = None
+        for around in dates:
+            post = self._find(post_id, datetime.fromisoformat(around.replace("Z", "+00:00")))
+            if post is not None:
+                break
+        if post is None and slot is not None:
+            post = self._find_showcase(slot, channel, post_id)
+            if post is not None and post["id"] != post_id:
+                raise PublishRejected("Postiz factory label belongs to another post; refusing to replace the draft")
         if post is None:
+            if missing_ok:
+                return None
             raise PublishRejected("Postiz draft not found; nothing was promoted")
         state = str(post.get("state", "")).upper()
         if state != "DRAFT":
@@ -233,12 +289,18 @@ class PostizPublisher(HttpPublisher):
         if str(integration.get("providerIdentifier", "")).split("-")[0] != PROVIDERS[channel.type]:
             raise PublishRejected(f"Postiz integration is {integration.get('providerIdentifier')!r}, "
                                   f"channel type {channel.type!r} expects {PROVIDERS[channel.type]!r}")
-        if _postiz_minute(post.get("publishDate")) != date:
+        if _postiz_minute(post.get("publishDate")) not in dates:
             raise PublishRejected("Postiz draft publishDate differs from the slot time")
         return post
 
     def upsert_draft(self, slot: Slot, channel: Channel, media: list[Asset], *, note: Callable[[dict], None],
-                     existing: DraftRef | None = None) -> DraftRef:
+                     existing: DraftRef | None = None,
+                     showcase: bool = False,
+                     replace_missing: bool = False,
+                     uploaded_images: tuple[dict, ...] = (),
+                     before_create: Callable[[], None] = lambda: None,
+                     before_update: Callable[[str, str, str], None] = lambda post_id, current_date, date: None,
+                     after_update: Callable[[str, str], None] = lambda post_id, date: None) -> DraftRef:
         """Create or re-sync the DRAFT mirror from the slot. `note` journals ids durably and MUST raise if it
         cannot: it is called right after Postiz returns the post id and again with the fingerprint, both before
         any promote. A re-sync overwrites only what the factory itself wrote: the draft must still match the
@@ -247,27 +309,55 @@ class PostizPublisher(HttpPublisher):
         self._require_gate()
         validate_slot_context(slot, channel, media)
         settings = self._check_provider(slot, channel, media)
+        if showcase:
+            # The fork uses this marker to make the factory's showcase read-only in its native editor.
+            settings["__factory"] = _showcase_marker(slot, channel)
         date = minute(slot.at)
+        current_date = date
+        missing_id = None
         if existing is not None:
             # The id is known to the factory already: journal it before reading, so whatever the read finds
             # (a post another route moved out of DRAFT) stays reconcilable.
             note({"post_id": existing.post_id, "publish_date": existing.publish_date, "stage": STAGE_DRAFT})
             # type=update would overwrite a published or queued post in place: only a DRAFT is touched.
-            current = self._read_draft(existing.post_id, existing.publish_date, channel, existing.publish_date)
-            if fingerprint(current) != existing.fingerprint:
-                raise PublishRejected("Postiz draft changed after it was recorded")
-        images = self._upload(media, note)
+            current = self._read_draft(existing.post_id, existing.publish_date, channel,
+                                       pending_date=existing.pending_date, slot=slot, missing_ok=replace_missing)
+            if current is None:
+                missing_id = existing.post_id
+                existing = None
+            else:
+                current_date = _postiz_minute(current.get("publishDate"))
+                if (existing.fingerprint is not None and existing.pending_date is None
+                        and fingerprint(current) != existing.fingerprint):
+                    raise PublishRejected("Postiz draft changed after it was recorded")
+        images = self._upload(media, note, uploaded_images)
         if existing is None:
+            before_create()
             post_id = self._write(self._body("draft", date, channel, slot.caption, images, settings), channel)
             note({"post_id": post_id, "publish_date": date, "stage": STAGE_DRAFT})
+            if missing_id is not None:
+                self.record_replacement(missing_id, post_id, date)
         else:
             post_id = existing.post_id
         # State-neutral update: the controller validates it as a real publication (provider rules, length).
+        before_update(post_id, current_date, date)
         self._write(self._body("update", date, channel, slot.caption, images, settings, post_id), channel, post_id)
-        post = self._read_draft(post_id, date, channel, date)
+        after_update(post_id, date)
+        post = self._read_draft(post_id, date, channel)
+        assert post is not None
         ref = DraftRef(post_id, date, fingerprint(post), tuple(image["path"] for image in images))
         note(ref.ids(STAGE_VERIFIED))
         return ref
+
+    def delete_draft(self, post_id: str, date: str, channel: Channel, *, pending_date: str | None = None,
+                     slot: Slot | None = None) -> None:
+        """Remove a showcase post only while Postiz still reports that integration's DRAFT."""
+        self._require_gate()
+        if self._read_draft(post_id, date, channel, pending_date=pending_date, slot=slot, missing_ok=True) is None:
+            return
+        body = self._call("DELETE", f"/posts/{post_id}")
+        if not isinstance(body, dict) or body.get("id") != post_id:
+            raise UnknownResult("Postiz delete response does not confirm the draft id")
 
     def _promote(self, ref: DraftRef) -> None:
         """PUT status=schedule: the only call that starts a workflow. publishDate and content stay as drafted.
@@ -292,14 +382,21 @@ class PostizPublisher(HttpPublisher):
         self.reserve_post()
 
         def note(ids: dict) -> None:
+            if ids.get("stage") == STAGE_VERIFIED:
+                self.record_draft_fingerprint(ids["post_id"], ids["fingerprint"])
             self.save(delivery, ids=ids)
 
         try:
             # A mirrored draft is re-synced from the slot like a new one: the plan may have been edited and
             # re-approved since it was mirrored, and Postiz's list view does not show the media it holds.
-            existing = (DraftRef(ids["post_id"], ids["publish_date"], ids["fingerprint"])
-                        if rejected else self.lookup_draft(slot, channel))
-            ref = self.upsert_draft(slot, channel, media, note=note, existing=existing)
+            existing = self.lookup_draft(slot, channel)
+            if rejected:
+                # The delivery fence pins the id. The mirror journal, when it tracks that id,
+                # also knows about any rewrite made after the last verified delivery checkpoint.
+                if existing is None or existing.post_id != ids["post_id"]:
+                    existing = DraftRef(ids["post_id"], ids["publish_date"], ids["fingerprint"])
+            ref = self.upsert_draft(slot, channel, media, note=note, existing=existing, replace_missing=not rejected,
+                                    after_update=self.after_draft_update)
             self.link_post(slot, channel, ref.post_id, ref.media_paths)
             note({**ref.ids(STAGE_PROMOTING), PROMOTION_REJECTED: False})
             try:

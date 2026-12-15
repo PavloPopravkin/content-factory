@@ -1,6 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import wraps
+import json
 import logging
 import os
 from pathlib import Path
@@ -12,6 +13,9 @@ import typer
 
 from .bot.telegram_io import HttpTelegramIO
 from .config import Tenant, load_tenant
+from .curator.batches import enqueue_ready_batches, finish_bot_batches
+from .curator.runner import CuratorRunner, load_curator_config
+from .facts import load_facts_policy
 from .importers.autopost import read_autopost
 from .importers.common import Report, process_report, read_channel_owners
 from .importers.yourhelp import read_yourhelp
@@ -19,7 +23,7 @@ from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
 from .models import Asset, BotBinding, BotMode, Kind, Member, Role, Slot
-from .scheduler import tick as run_tick
+from .scheduler import mirror_drafts as run_mirror_drafts, tick as run_tick
 from .storage import LockedError, Store, Via
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
@@ -32,6 +36,7 @@ import_app = typer.Typer(no_args_is_help=True)
 health_app = typer.Typer(no_args_is_help=True)
 bot_app = typer.Typer(no_args_is_help=True)
 member_app = typer.Typer(no_args_is_help=True)
+curator_app = typer.Typer(no_args_is_help=True)
 app.add_typer(tenant_app, name="tenant")
 app.add_typer(approver_app, name="approver")
 app.add_typer(db_app, name="db")
@@ -41,6 +46,7 @@ app.add_typer(import_app, name="import")
 app.add_typer(health_app, name="health")
 app.add_typer(bot_app, name="bot")
 app.add_typer(member_app, name="member")
+app.add_typer(curator_app, name="curator")
 
 
 @dataclass
@@ -348,12 +354,64 @@ def slot_cancel(ctx: typer.Context, slot_id: str, tenant: Annotated[str | None, 
 
 @app.command("tick")
 @user_errors
-def tick(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
+def tick(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
+         mirror: Annotated[bool, typer.Option("--mirror-drafts")] = False) -> None:
     config = tenant_config(ctx, tenant)
     with Store(ctx.obj.db) as store:
         store.migrate()
-        report = run_tick(store, config, emit=typer.echo)
+        report = run_tick(store, config, emit=typer.echo, mirror=mirror)
     typer.echo(f"tick tenant={tenant} {report}")
+    if report.mirror is not None and report.mirror.failed:
+        raise typer.Exit(1)
+
+
+@app.command("mirror-drafts")
+@user_errors
+def mirror_drafts(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
+    config = tenant_config(ctx, tenant)
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        report = run_mirror_drafts(store, config, emit=typer.echo)
+    counts = " ".join(f"{key}={value}" for key, value in vars(report).items())
+    typer.echo(f"mirror-drafts tenant={tenant} {counts}")
+    if report.failed:
+        raise typer.Exit(1)
+
+
+@curator_app.command("drain")
+@user_errors
+def curator_drain(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
+                  facts: Annotated[Path | None, typer.Option()] = None,
+                  bot_media_dir: Annotated[Path | None, typer.Option(envvar="CF_CURATOR_BOT_MEDIA_DIR")] = None,
+                  limit: Annotated[int, typer.Option(min=1)] = 100) -> None:
+    config = tenant_config(ctx, tenant)
+    tenant_dir = ctx.obj.tenants_root / tenant
+    curator = load_curator_config(tenant_dir)
+    if curator.sandbox != "bwrap":
+        raise ValueError("curator drain requires sandbox: bwrap")
+    policy = None
+    if config.facts_ref is not None:
+        if facts is None:
+            raise ValueError("tenant pins a facts file; pass --facts")
+        policy = load_facts_policy(tenant_dir / "claims.yaml", facts, tenant_slug=tenant)
+        if policy.version != config.facts_version:
+            raise ValueError("facts file does not match the tenant's pinned facts_version")
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        store.register(config)
+        runner = CuratorRunner(store, config, curator, tenant_dir=tenant_dir, facts=policy,
+                               bot_media_dir=bot_media_dir)
+        queue_errors = []
+        jobs = enqueue_ready_batches(runner, on_error=queue_errors.append)
+        typer.echo(f"curator tenant={tenant} enqueued={len(jobs)}")
+        reports = runner.drain(limit=limit)
+        finish_bot_batches(runner, on_error=queue_errors.append)
+        for report in reports:
+            typer.echo(json.dumps(asdict(report), default=str, ensure_ascii=False))
+        for error in queue_errors:
+            typer.echo(error, err=True)
+        if queue_errors or any(report.outcome in ("failed", "lost") or report.rejected for report in reports):
+            raise typer.Exit(1)
 
 
 @app.command("status")
