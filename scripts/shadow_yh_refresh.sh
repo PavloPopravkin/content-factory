@@ -43,6 +43,13 @@ for name in slots.json slots-state.json posted.jsonl; do
     fi
 done
 
+# One refresh per output database: a slower parallel run must not swap an older plan over a newer one.
+exec 9>>"$out_db.refresh.lock"
+if ! flock -n 9; then
+    echo "Another refresh of $out_db is running; nothing changed" >&2
+    exit 1
+fi
+
 scratch=$(mktemp -d -- "$out_dir/.shadow-yh-refresh.XXXXXXXX")
 temp_db="$scratch/shadow.sqlite3"
 cleanup() {

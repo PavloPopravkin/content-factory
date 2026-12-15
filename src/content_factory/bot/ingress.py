@@ -182,6 +182,26 @@ def asset_id(bot_id: str, update_id: int) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"cf-tg:{bot_id}:{update_id}"))
 
 
+def batch_notes(db: sqlite3.Connection, tenant_slug: str, batch_id: str) -> str | None:
+    """Return notes in arrival order, or None while a voice transcript is pending."""
+    rows = db.execute("""SELECT r.body, json_extract(a.data, '$.transcript') AS transcript,
+        u.kind='voice' AND u.asset_id IS NULL AND u.media_error IS NULL AS pending_voice
+        FROM ingress_update u JOIN ingress_raw r USING (bot_id, update_id)
+        LEFT JOIN asset a ON a.id=u.asset_id AND a.tenant_slug=u.tenant_slug
+        WHERE u.tenant_slug=? AND u.batch_id=? ORDER BY u.ts,u.update_id""",
+                           (tenant_slug, batch_id))
+    notes: list[str] = []
+    for row in rows:
+        if row["pending_voice"]:
+            return None
+        parsed = parse_update(json.loads(row["body"]))
+        if parsed and parsed.text.strip():
+            notes.append(parsed.text.strip())
+        if row["transcript"]:
+            notes.append(row["transcript"])
+    return "\n\n".join(notes)
+
+
 class Ingress:
     def __init__(self, store: Store, sessions: Sessions,
                  on_reject: Callable[[IngressRow, str], None] | None = None) -> None:
@@ -261,23 +281,7 @@ class Ingress:
     # --- phase three: files ----------------------------------------------------------------------------------
 
     def batch_notes(self, tenant_slug: str, batch_id: str) -> str | None:
-        """Return notes in arrival order, or None while a voice transcript is pending."""
-        rows = self.db.execute("""SELECT r.body, json_extract(a.data, '$.transcript') AS transcript,
-            u.kind='voice' AND u.asset_id IS NULL AND u.media_error IS NULL AS pending_voice
-            FROM ingress_update u JOIN ingress_raw r USING (bot_id, update_id)
-            LEFT JOIN asset a ON a.id=u.asset_id AND a.tenant_slug=u.tenant_slug
-            WHERE u.tenant_slug=? AND u.batch_id=? ORDER BY u.ts,u.update_id""",
-                               (tenant_slug, batch_id))
-        notes: list[str] = []
-        for row in rows:
-            if row["pending_voice"]:
-                return None
-            parsed = parse_update(json.loads(row["body"]))
-            if parsed and parsed.text.strip():
-                notes.append(parsed.text.strip())
-            if row["transcript"]:
-                notes.append(row["transcript"])
-        return "\n\n".join(notes)
+        return batch_notes(self.db, tenant_slug, batch_id)
 
     def materialize(self, bot_id: str, *, io: TelegramIO, media_dir: Path, gate: Callable[[str, datetime], Verdict],
                     clock: Callable[[], datetime], transcriber: Transcriber | None = None,

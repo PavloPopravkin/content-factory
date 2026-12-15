@@ -132,7 +132,7 @@ def seed(path: Path, tenant: Tenant) -> dict[str, str]:
                     store.db.execute('''INSERT INTO ingress_update(bot_id,update_id,tenant_slug,tg_user_id,kind,raw_ref,batch_id,ts,media_error)
                         VALUES(?,?,?,?,?,?,?,?,?)''', ('test-bot', index+(100 if slug == 'other' else 0), slug, 1, kind, 'NEVER-RENDER-RAW', batch_id, utc_text(NOW), XSS if index == 0 else None))
                 store.db.execute('''INSERT INTO curator_job(id,tenant_slug,batch_key,input,input_hash,state,enqueued_at)
-                    VALUES(?,?,?,?,?,?,?)''', (f'{slug}-job', slug, batch_id, '{}', 'c'*64, 'queued', utc_text(NOW)))
+                    VALUES(?,?,?,?,?,?,?)''', (f'{slug}-job', slug, f'bot:{batch_id}', '{}', 'c'*64, 'queued', utc_text(NOW)))
                 store.db.execute('''INSERT INTO curator_run(id,tenant_slug,job_id,run_no,worker,started_at,ended_at,outcome)
                     VALUES(?,?,?,?,?,?,?,?)''', (uuid4().hex, slug, f'{slug}-job', 1, 'test', utc_text(NOW), utc_text(NOW), 'ok'))
             store.db.execute('''INSERT INTO bot_batch(batch_id,bot_id,tg_user_id,state,opened_at,last_at,expires_at)

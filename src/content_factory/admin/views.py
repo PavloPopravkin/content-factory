@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from .. import shabbat
 from ..config import Tenant
+from ..curator.runner import BOT_ATTEMPT_SUFFIX, BOT_BATCH_PREFIX
 from ..health import TICK_SERVICE, HealthConfig
 from ..importers.common import IMPORT_RUN_EVENT
 from ..library import catalog
@@ -342,6 +343,15 @@ def approve_panel(store: Store, session: Session, slot: dict[str, Any]) -> dict[
             "content_hash": slot["hash"], "slot_id": slot["id"], "message": None, "history": []}
 
 
+def is_local_file(path: str) -> bool:
+    """A legacy source path is display data: a name the OS refuses (too long, a NUL byte) means "not on this
+    server", never a 500 that would also hide the approval panel and the hash diagnostics."""
+    try:
+        return bool(path) and Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime,
                 img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     slug = session.tenant_slug
@@ -352,7 +362,7 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
         asset["image_url"] = thumbnails([asset], img_hosts)["tiles"][0]["image_url"]
         # Display only (approval still reads `previewable`): a legacy file that is not on this server would be a
         # broken <img>, so the sheet says so instead.
-        asset["on_disk"] = asset["previewable"] and Path(sources.get(asset["id"], "")).is_file()
+        asset["on_disk"] = asset["previewable"] and is_local_file(sources.get(asset["id"], ""))
     channels = channels_view(store, slug, data, now)["channels"]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? AND slot_id=? ORDER BY ts DESC,rowid DESC""", (slug, slot.id))]
@@ -375,9 +385,11 @@ def inbox_view(store: Store, slug: str, query: Mapping[str, str]) -> dict[str, A
     batches = [dict(r) for r in store.db.execute("""SELECT b.*,m.display_name,
         j.state AS curator_state FROM bot_batch b LEFT JOIN member m
         ON m.tenant_slug=b.tenant_slug AND m.id=b.member_id LEFT JOIN curator_job j
-        ON j.tenant_slug=b.tenant_slug AND j.batch_key=b.batch_id
+        ON j.tenant_slug=b.tenant_slug AND j.batch_key=? || b.batch_id ||
+           CASE WHEN b.curator_attempt > 1 THEN ? || b.curator_attempt ELSE '' END
         WHERE b.tenant_slug=? AND b.state!='choosing' AND (?='' OR b.state=?)
-        ORDER BY b.last_at DESC,b.batch_id LIMIT ? OFFSET ?""", (slug, state, state, PAGE_SIZE, (page-1)*PAGE_SIZE))]
+        ORDER BY b.last_at DESC,b.batch_id LIMIT ? OFFSET ?""",
+                               (BOT_BATCH_PREFIX, BOT_ATTEMPT_SUFFIX, slug, state, state, PAGE_SIZE, (page-1)*PAGE_SIZE))]
     for row in batches:
         counts = store.db.execute("""SELECT kind,COUNT(*) AS n,
             SUM(media_error IS NOT NULL OR process_error IS NOT NULL) AS errors FROM ingress_update

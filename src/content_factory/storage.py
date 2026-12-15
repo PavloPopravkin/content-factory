@@ -671,9 +671,24 @@ class Store:
         with self.db:
             self._event(tenant, event, slot_id=slot_id, delivery_id=delivery_id, details=details)
 
+    def log_postiz_draft_fence(self, tenant: str, slot_id: str, channel_id: str, reason: str) -> bool:
+        with self.db:
+            changed = self.db.execute("""UPDATE postiz_draft SET fence_deferred_logged=1
+                WHERE tenant_slug=? AND slot_id=? AND channel_id=?
+                  AND post_id IS NULL AND fence_deferred_logged=0""", (tenant, slot_id, channel_id)).rowcount
+            if changed:
+                self._event(tenant, "postiz_draft_fence_deferred", slot_id=slot_id,
+                            details={"channel_id": channel_id, "reason": reason})
+        return bool(changed)
+
+    def _reset_postiz_mirror_backoff(self, tenant: str, slot_id: str) -> None:
+        self.db.execute("""UPDATE postiz_mirror_work SET next_attempt_at=NULL,write_failures=0
+            WHERE tenant_slug=? AND slot_id=?""", (tenant, slot_id))
+
     def miss(self, slot: Slot) -> None:
         with self.db:
             self.db.execute("UPDATE slot SET missed=1 WHERE tenant_slug=? AND id=?", (slot.tenant_slug, slot.id))
+            self._reset_postiz_mirror_backoff(slot.tenant_slug, slot.id)
             self._event(slot.tenant_slug, "slot_missed", slot_id=slot.id)
 
     def beat_start(self, tenant: str, service: str, at: datetime) -> None:
@@ -752,6 +767,7 @@ class Store:
                 (tenant, slot_id, expected_version, expected_version)).rowcount
             if not changed:
                 raise ApprovalError(f"slot is no longer at version {expected_version}; review the new version")
+            self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_cancelled", slot_id=slot_id)
 
     def revise(self, tenant: str, slot_id: str, *, caption: str, at: datetime) -> Slot:
@@ -763,6 +779,7 @@ class Store:
         with self.db:
             self.db.execute("""UPDATE slot SET caption=?,at=?,version=?,approved_version=NULL,approved_hash=NULL
                 WHERE tenant_slug=? AND id=?""", (candidate.caption, utc_text(candidate.at), candidate.version, tenant, slot_id))
+            self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_revised", slot_id=slot_id)
         return candidate
 

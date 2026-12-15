@@ -403,6 +403,22 @@ def test_plan_models_match_hash_approval_journal_and_read_only_state(kit):
         assert views.journal_view(store, 'demo', {'tab': 'unknown'})['rows'][0]['row_type'] in {'attempt', 'delivery'}
 
 
+def test_inbox_shows_curator_state_for_current_attempt_and_final_outcome(kit):
+    http, path, clock, _ = kit
+    login(http, clock)
+    assert re.search(r'data-label="Curator">[^<]*<span[^>]+>queued</span>', http.get('/cf/inbox').text)
+    with Store(path) as store, store.db:
+        store.db.execute("UPDATE curator_job SET state='failed',finished_at=enqueued_at WHERE id='demo-job'")
+        store.db.execute("""INSERT INTO curator_job(id,tenant_slug,batch_key,input,input_hash,state,enqueued_at)
+            SELECT 'demo-job-2',tenant_slug,'bot:demo-batch:attempt:2',input,input_hash,'queued',enqueued_at
+            FROM curator_job WHERE id='demo-job'""")
+        store.db.execute("UPDATE bot_batch SET curator_attempt=2 WHERE batch_id='demo-batch'")
+        row, = views.inbox_view(store, 'demo', {})['batches']
+        assert row['curator_state'] == 'queued'
+        store.db.execute("UPDATE bot_batch SET curator_outcome='skipped' WHERE batch_id='demo-batch'")
+    assert re.search(r'data-label="Curator">[^<]*<span[^>]+>skipped</span>', http.get('/cf/inbox').text)
+
+
 def test_hash_failure_disables_approval_without_showing_local_paths(kit, monkeypatch):
     http, path, clock, ids = kit
     login(http, clock, 'demo-approver')
@@ -813,6 +829,21 @@ def test_slot_sheet_embeds_allowlisted_photos_and_never_points_at_a_missing_file
     assert re.findall(r'<img class="media-preview" src="([^"]+)"', sheet) == ['https://media.test/a.jpg']
     assert 'href="https://elsewhere.test/b.jpg"' in sheet and '/cf/media/' not in sheet
     assert 'This file is not on this server' in sheet and 'gone.jpg' not in sheet
+
+
+def test_slot_sheet_survives_a_source_path_the_os_refuses(img_kit, tmp_path):
+    # Review B3 (Sol P2): Path.is_file() raises on a name longer than NAME_MAX; the sheet must still render with its
+    # approval panel instead of answering 500.
+    http, path, clock, _ = img_kit
+    add_media(path, 'long-slot', [('photo', '/' + 'a' * 300 + '.jpg'), ('photo', 'https://media.test/a.jpg')])
+    login(http, clock)
+    response = http.get('/cf/plan/long-slot')
+    assert response.status_code == 200
+    assert 'This file is not on this server' in response.text and 'a' * 300 not in response.text
+    # The preview route of the same file answers 404 like any missing file, not 500 (review B3 round 2, P3).
+    with Store(path) as store:
+        long_id = next(a.id for a in store.media(store.get_slot('demo', 'long-slot')) if a.source.startswith('/aaa'))
+    assert http.get(f'/cf/media/long-slot/{long_id}').status_code == 404
 
 
 def set_owner(path, owner, channel=None):

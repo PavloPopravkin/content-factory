@@ -30,9 +30,10 @@ def demo(tmp_path):
 def test_quick_start_cli(tmp_path, monkeypatch):
     demo(tmp_path)
     # A fixed Sunday avoids a clock-dependent weekly blackout in the test.
-    monkeypatch.setattr("content_factory.cli.run_tick", lambda store, tenant, emit:
+    monkeypatch.setattr("content_factory.cli.run_tick", lambda store, tenant, emit, mirror:
                         __import__("content_factory.scheduler", fromlist=["tick"]).tick(
-                            store, tenant, clock=lambda: datetime(2026, 10, 25, 12, tzinfo=timezone.utc), emit=emit))
+                            store, tenant, clock=lambda: datetime(2026, 10, 25, 12, tzinfo=timezone.utc),
+                            emit=emit, mirror=mirror))
     assert invoke(tmp_path, "tenant", "validate", str(tmp_path / "tenants/demo")).exit_code == 0
     assert invoke(tmp_path, "db", "migrate").exit_code == 0
     added = invoke(tmp_path, "slot", "add", "--tenant", "demo", "--at", "2026-10-25T10:00:00Z", "--kind", "post",
