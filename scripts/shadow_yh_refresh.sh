@@ -62,6 +62,24 @@ trap 'exit 143' TERM
 
 cd -- "$repo_root"
 export PYTHONDONTWRITEBYTECODE=1
+
+# The swap destroys the evidence of anything the current shadow DB did. Prove first that it sent nothing (database
+# checks only: the Postiz counts need psql and belong to the caller; the age check is off because a stalled refresh
+# must stay repairable). One failed check keeps the old database as evidence and the refresh does not run.
+# sends_clean DB: checks 1-3 of scripts/shadow_yh_verify.py, exit 0 and exactly three PASS lines.
+sends_clean() {
+    local checks rc=0
+    checks=$(PYTHONPATH=src .venv/bin/python scripts/shadow_yh_verify.py --db "$1" --sends-only 2>&1) || rc=$?
+    if [[ "$rc" != 0 || "$checks" == *'FAIL '* || $(grep -c '^PASS ' <<< "$checks") != 3 ]]; then
+        printf '%s\n' "$checks" >&2
+        return 1
+    fi
+}
+if [[ -s "$out_db" ]] && ! sends_clean "$out_db"; then
+    echo "The current shadow DB shows traces of sends or cannot be verified; keeping it as evidence: $out_db" >&2
+    exit 1
+fi
+
 summary=$(PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants \
     import yourhelp --tenant yourhelp --source "$snapshot_dir/slots.json" \
     --state "$snapshot_dir/slots-state.json" --journal "$snapshot_dir/posted.jsonl" --db "$temp_db" --apply)
@@ -128,5 +146,10 @@ if [[ -s "$out_db" ]]; then
         echo "Snapshot has fewer published posts ($new_published) than the current shadow DB ($old_published); keeping the old database" >&2
         exit 1
     fi
+fi
+# The new database must be as clean as the old one before it takes its place.
+if ! sends_clean "$temp_db"; then
+    echo "The freshly imported shadow DB fails the send checks; keeping the old database" >&2
+    exit 1
 fi
 mv -fT -- "$temp_db" "$out_db"
