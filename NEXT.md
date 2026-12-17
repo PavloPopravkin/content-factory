@@ -20,6 +20,13 @@
 - C3a+C3b 17.12 влиты в `platform` (`4f067b5`): `input_files` куратора, офлайн-куратор и тенант `kolos`. Ревью Sol (1 low) и Sonnet (4 low) исправлены, S3 2302 passed. Подпись "Колоса" идёт из шаблона утверждения: проза коммерческого тенанта только латиницей, долг в DEBT.
 - C1 17.12: `deploy/stand/build.sh` (форк `p10-c1` `99d466c9`). Живая сборка из клона bundle под `env -i` с пустым HOME: 730 с, образ `postiz-cf-clean:99d466c`, порт 4057. Ревью Sonnet: 2 medium (BuildKit, проверка порта только по `127.0.0.1:N`), правки у Sol.
 - C2 17.12: параметры `reset.sh` и compose (форк `p10-c2` `1351041d`), прежний сухой прогон байт в байт, настоящий `docker compose config` без 4017. Ревью у Sol. C4 (оверлей `compose.clean.yml`) у Opus.
+- передача 17.12 07:00 UTC (контекст смотрителя 76%). Ветки и состояние:
+  - фабрика `platform` `e9b50c7`: C3a+C3b (тенант `kolos`, офлайн-куратор, `input_files`) и C5-хелпер `scripts/approve_via_admin.py` влиты, ревью закрыты, остаток в DEBT.
+  - форк C1 `p10-c1` `efc628c8`: `deploy/stand/build.sh`, 5 кругов ревью закрыты, живая сборка из клона 730 с.
+  - форк C2 `p10-c2` `48ad7941`: параметры `reset.sh`/compose; второй круг правок у Sonnet (`.cf-task.md` в `~/www/.worktrees/postiz-cf-p10-c2`: новый проект только на пустое место, снос по записанным ID в `objects.json`, `--teardown`). Вывод `/tmp/claude-1003/s/634314082889/scratchpad/exec-sonnet-c2fix2.out`. После: ревью Sol круг 3.
+  - форк C4 `p10-c4` `e80d6d57` (от `p10-c2` `1351041d`): `compose.clean.yml`, роль ADMIN для `cft-web-user`, ревью Sol 2 круга, остаток в DEBT.
+  - дальше: ветка `p10-int` в форке = `p10-c2` после ревью + `p10-c4` + `p10-c1`; `build.sh --port 4057` из клона bundle `p10-int`; C6 (Opus): README "Чистая установка" с метками блоков и `scripts/clean-install-check.sh`; C5 живой проход смотрителем по README; C7 голос; C8 второй взгляд Codex с чистым контекстом. Потом запись экрана для Штаба с честным временем.
+  - рабочие копии: `~/www/.worktrees/postiz-cf-p10-c{1,2,4}`, `~/www/.worktrees/cf-p10-c{3a,3b,5}`; клон и work живой сборки C1 в `/var/tmp/cf-clean-c1` (удалить после C6).
 - доказательство: C0 `/tmp/claude-1003/s/634314082889/scratchpad/c0.out`.
 
 ## Предложено
