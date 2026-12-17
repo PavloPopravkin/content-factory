@@ -1,17 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 
+import pytest
 from typer.testing import CliRunner
 
 from content_factory.admin.auth import link_postiz_user, member_for
 from content_factory.cli import app
 from content_factory.config import load_tenant
-from content_factory.models import Role
+from content_factory.models import Result, Role, State
 from content_factory.storage import Store
 
 runner = CliRunner()
@@ -52,6 +54,7 @@ def test_quick_start_cli(tmp_path, monkeypatch):
     assert repeat.exit_code == 0 and "published=0" in repeat.output and "skipped=1" in repeat.output
     status = invoke(tmp_path, "status", "--tenant", "demo")
     assert status.exit_code == 0 and "demo-feed=published" in status.output
+    assert '  demo-feed: external_ids={"dry_id":' in status.output
     assert invoke(tmp_path, "slot", "cancel", slot_id, "--tenant", "demo").exit_code == 0
     with Store(tmp_path / "db.sqlite3") as store:
         assert store.get_slot("demo", slot_id).cancelled
@@ -87,6 +90,136 @@ def test_cli_add_media_and_cancel_tenant_scope(tmp_path):
         slot = store.get_slot("demo", slot_id)
         assert store.media(slot)[0].source == str(file)
         assert not slot.cancelled
+
+
+def add_slot(tmp_path, at="2026-10-25T10:00:00Z"):
+    demo(tmp_path)
+    added = invoke(tmp_path, "slot", "add", "--tenant", "demo", "--at", at, "--kind", "post",
+                   "--channels", "demo-feed", "--caption", "Demo")
+    assert added.exit_code == 0, added.output
+    return added.output.strip()
+
+
+def test_slot_move_bumps_version_and_clears_approval(tmp_path):
+    slot_id = add_slot(tmp_path)
+    assert invoke(tmp_path, "approver", "add", "--tenant", "demo", "--actor", "cli:operator").exit_code == 0
+    assert invoke(tmp_path, "slot", "approve", slot_id, "--actor", "cli:operator").exit_code == 0
+    with Store(tmp_path / "db.sqlite3") as store:
+        before = store.get_slot("demo", slot_id)
+    assert before.version == 1 and before.approved_version == 1
+    target = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+    moved = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", target.isoformat())
+    assert moved.exit_code == 0, moved.output
+    assert "v2" in moved.output and "approval cleared" in moved.output
+    with Store(tmp_path / "db.sqlite3") as store:
+        after = store.get_slot("demo", slot_id)
+    assert after.at == target and after.version == 2
+    assert after.approved_version is None and after.approved_hash is None
+    assert after.caption == before.caption and not after.cancelled
+
+
+def test_slot_move_refuses_another_tenants_slot(tmp_path):
+    slot_id = add_slot(tmp_path)
+    target = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    result = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "other", "--at", target)
+    assert result.exit_code == 1
+    with Store(tmp_path / "db.sqlite3") as store:
+        slot = store.get_slot("demo", slot_id)
+    assert slot.version == 1 and slot.at == datetime(2026, 10, 25, 10, tzinfo=timezone.utc)
+
+
+def test_slot_move_refuses_naive_or_past_time(tmp_path):
+    slot_id = add_slot(tmp_path)
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    naive = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo",
+                   "--at", future.replace(tzinfo=None).isoformat())
+    assert naive.exit_code == 1 and "timezone" in naive.output
+    past = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo",
+                  "--at", (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat())
+    assert past.exit_code == 1 and "future" in past.output
+    junk = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", "tomorrow")
+    assert junk.exit_code == 1 and "ISO 8601" in junk.output
+    with Store(tmp_path / "db.sqlite3") as store:
+        assert store.get_slot("demo", slot_id).version == 1
+
+
+def test_slot_move_refuses_a_slot_with_a_delivery(tmp_path, monkeypatch):
+    slot_id = add_slot(tmp_path)
+    monkeypatch.setattr("content_factory.cli.run_tick", lambda store, tenant, emit, mirror:
+                        __import__("content_factory.scheduler", fromlist=["tick"]).tick(
+                            store, tenant, clock=lambda: datetime(2026, 10, 25, 12, tzinfo=timezone.utc),
+                            emit=emit, mirror=mirror))
+    assert invoke(tmp_path, "approver", "add", "--tenant", "demo", "--actor", "cli:operator").exit_code == 0
+    assert invoke(tmp_path, "slot", "approve", slot_id, "--actor", "cli:operator").exit_code == 0
+    assert "published=1" in invoke(tmp_path, "tick", "--tenant", "demo").output
+    target = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    result = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", target)
+    assert result.exit_code == 1 and "after delivery started" in result.output
+    with Store(tmp_path / "db.sqlite3") as store:
+        slot = store.get_slot("demo", slot_id)
+    assert slot.version == 1 and slot.approved_version == 1
+
+
+def test_slot_move_cannot_overtake_a_delivery_that_begins_during_it(tmp_path, monkeypatch):
+    """Review probe: a worker began a delivery right after `cf slot move` saw none, and the slot ended at v2 with a
+    v1 delivery in `submitting`. The move now holds the write lock from its delivery check to the version bump."""
+    slot_id = add_slot(tmp_path)
+    outcome = []
+    original = Store.deliveries
+    with Store(tmp_path / "db.sqlite3") as worker:
+        worker.db.execute("PRAGMA busy_timeout=50")
+        stale = worker.get_slot("demo", slot_id)
+
+        def interleave(self, tenant, slot_id=None):
+            rows = original(self, tenant, slot_id)
+            if self is not worker and not rows and not outcome:
+                try:
+                    worker.begin_delivery(stale, "demo-feed")
+                    outcome.append("began")
+                except sqlite3.OperationalError:
+                    outcome.append("locked")
+            return rows
+
+        monkeypatch.setattr(Store, "deliveries", interleave)
+        target = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=2)
+        moved = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", target.isoformat())
+        monkeypatch.setattr(Store, "deliveries", original)
+        assert moved.exit_code == 0 and "v2" in moved.output, moved.output
+        assert outcome == ["locked"]
+        assert worker.deliveries("demo", slot_id) == []
+        with pytest.raises(ValueError, match="stale slot"):
+            worker.begin_delivery(stale, "demo-feed")
+
+
+def test_status_prints_only_safe_receipt_fields(tmp_path):
+    """An imported legacy receipt keeps the old system's whole dictionary, credentials included."""
+    slot_id = add_slot(tmp_path)
+    receipt = {"message_id": 4417, "message_ids": [4417, 4418], "url": "https://t.me/demo/4417?token=SYNTH-URL-TOKEN#top",
+               "permalink": "https://user:SYNTH-PASSWORD@example.test/p/9?sig=SYNTH-SIG",
+               "access_token": "SYNTH-ACCESS", "Api-Key": "SYNTH-APIKEY", "clientSecret": "SYNTH-SECRET",
+               "refresh_token": "SYNTH-REFRESH", "cookie": "SYNTH-COOKIE", "signature": "SYNTH-SIGNATURE",
+               "containers": [{"id": "c1", "auth": "SYNTH-AUTH"}], "raw_response": {"note": "SYNTH-RAW"}, "note": "SYNTH-NOTE"}
+    with Store(tmp_path / "db.sqlite3") as store:
+        delivery = store.begin_delivery(store.get_slot("demo", slot_id), "demo-feed")
+        store.checkpoint(delivery, Result(state=State.PUBLISHED, external_ids=receipt))
+    status = invoke(tmp_path, "status", "--tenant", "demo")
+    assert status.exit_code == 0, status.output
+    line = next(row for row in status.output.splitlines() if "external_ids=" in row)
+    assert '"message_id":4417' in line and '"message_ids":[4417,4418]' in line
+    assert '"url":"https://t.me/demo/4417"' in line and '"permalink":"https://example.test/p/9"' in line
+    assert '"containers":[{"auth":"***","id":"c1"}]' in line
+    for key in ("access_token", "Api-Key", "clientSecret", "refresh_token", "cookie", "signature"):
+        assert f'"{key}":"***"' in line
+    assert "(+2 not shown)" in line  # raw_response and note
+    assert "SYNTH" not in status.output and "raw_response" not in line
+
+
+def test_status_receipt_view_keeps_publisher_ids(tmp_path):
+    from content_factory.receipt_view import safe_receipt
+    kept = {"dry_id": "d1", "post_id": "p1", "ig_id": "i1", "release_id": "r1", "story_ids": ["s1"], "stage": "promoted",
+            "publish_date": "2026-10-25T10:00:00.000Z", "sequence_complete": True, "network": "instagram",
+            "video_sessions": ["v1"], "video_post_ids": {"v1": "p2"}, "photo_uploads": ["u1"], "name": "accounts/1/posts/2"}
+    assert safe_receipt(kept) == (kept, 0)
 
 
 def add_member(tmp_path, tg_user_id, role="admin"):
@@ -208,3 +341,14 @@ def test_shadow_entry_restores_the_admin_link_after_a_refresh(tmp_path):
         missing = subprocess.run(["sh", str(ROOT / "deploy/shadow/entry.sh")], capture_output=True, text=True,
                                  env={**env, name: ""})
         assert missing.returncode != 0 and name in missing.stderr
+
+
+def test_status_receipt_view_hides_sessions_and_unknown_nested_fields():
+    from content_factory.receipt_view import safe_receipt
+    shown, hidden = safe_receipt({
+        "post_id": "p1", "session_id": "SYNTH-SESSION",
+        "containers": [{"id": "c1", "upload_url": "https://u.example/x?sig=1", "auth_hint": "SYNTH-AUTH", "note": "SYNTH-NOTE"}],
+    })
+    text = repr(shown)
+    assert shown["post_id"] == "p1" and "c1" in text
+    assert "SYNTH-SESSION" not in text and "SYNTH-AUTH" not in text and "SYNTH-NOTE" not in text and "sig=1" not in text

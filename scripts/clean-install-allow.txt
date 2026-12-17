@@ -1,0 +1,95 @@
+# Exceptions of the author-path gate of scripts/clean-install-check.sh (README, "Clean install check script").
+#
+# The gate reads every tracked file of the two clones and refuses a line that holds one of these:
+#   /Users/   /home/<the user running the check>/   ~/www   $HOME/www   ${HOME}/www   /mnt/   /secure   server-root
+#   vault   inv-   "mint "   ~/.claude   "heavy "   /root/compute
+#
+# One exception per line:   <repo> <path glob> [<text the line must contain>]
+#   repo   factory (content-factory) or postiz (the postiz-cf fork)
+#   glob   a path relative to the clone, fnmatch style: * also matches /
+#   text   optional, the rest of the line: only hit lines that contain it are excepted; without it the whole file is.
+# Comments say why. Whole-file exceptions are for files that are not part of the install. Every entry here is either
+# outside the install path or a word that only looks like an author path; the residuals of the install path are DEBT.
+
+# --- factory: the gate itself names the patterns ---
+factory scripts/clean-install-check.sh
+factory scripts/clean-install-allow.txt
+factory tests/test_clean_install_check.py
+
+# --- factory: journals, plans and research of the author (not installed, not run) ---
+factory DEBT.md
+factory DECISIONS.md
+factory MANIFEST.md
+factory NEXT.md
+factory NEXT-DONE.md
+factory JOURNAL.md
+factory research/*
+factory .claude/*
+# Operator docs of the author's own deployment (WWG, YourHelp, the shadow); the install reads only README.md.
+factory docs/*
+# Recorded dry runs of the WWG curator on the author's media.
+factory examples/curator-dry-run/*
+# Shadow YourHelp, outside the clean-install set (PLAN-p10-clean-install, section 1).
+factory scripts/shadow_yh_daily.sh
+factory scripts/shadow_yh_refresh.sh
+factory tests/shadow_yh_daily_mock.sh
+factory tests/test_shadow_daily.py
+factory tests/test_importers.py home/www/server-root/scripts/lib/shabbat.py
+
+# --- factory: source lines that only look like author paths ---
+factory src/content_factory/models.py environment/vault name
+factory src/content_factory/storage.py mint and spend
+# The legacy WWG engine the bridge writes for, by its name in that project; the install never runs the bridge.
+factory src/content_factory/publishers/bridge_legacy.py server-root/scripts/autopost/engine.py
+# Usage text of the WWG dry run (a real curator login), not used by the install.
+factory src/content_factory/curator/dry_run.py --oauth-profile ~/.claude-
+
+# --- factory: tests that read the author's real files and skip without them ---
+factory tests/test_bridge_legacy.py /www/server-root/scripts/autopost/engine.py
+factory tests/test_derivatives.py /secure/automation/wwg-content/
+factory tests/test_derivatives.py /Users/
+factory tests/test_facts.py ~/www/wwgwow/
+factory tests/test_bot_gateway.py vault closed
+factory tests/test_media_qa.py a closed vault
+factory tests/test_curator_runner.py heavy = Asset(
+factory tests/test_curator_runner.py ("/secure", "/root", "/home"
+
+# --- postiz: upstream Postiz ---
+postiz pnpm-lock.yaml
+postiz README.md snyk-labs/secure-developer
+postiz apps/orchestrator/.swcrc /Users/nevodavid/
+postiz libraries/nestjs-libraries/src/integrations/social/nostr.provider.ts wss://vault.iris.to
+postiz libraries/nestjs-libraries/src/upload/upload.interface.ts only cloud storage can mint them
+
+# --- postiz: fork notes and words that only look like author paths ---
+postiz FACTORY-*.md
+postiz apps/backend/jest.factory.config.js the heavy upstream graph
+postiz apps/backend/src/api/routes/factory.token.controller.spec.ts heavy graph
+postiz deploy/stand/fake/test_telegram_fake.py as heavy as the original
+postiz deploy/stand/fake/test_telegram_fake.py heavy = jpeg_header(
+
+# --- postiz: the stand, the demo recording and the shadow on the author's host (DEBT: one public deploy README) ---
+# The clean install uses only build.sh, reset.sh with explicit flags, compose.*.yml and the "Clean install overlay".
+postiz deploy/stand/demo/*
+postiz deploy/README.md heavy docker build
+postiz deploy/README.md heavy docker compose
+postiz deploy/README.md heavy $demo up
+postiz deploy/README.md heavy $cfs up
+postiz deploy/README.md --factory-src ~/www/content-factory
+postiz deploy/README.md `~/www/content-factory` if that checkout exists
+postiz deploy/README.md ~/www/server-root/scripts/lib/shabbat.py
+postiz deploy/README.md --oauth-profile ~/.claude-<profile>
+postiz deploy/README.md through the vault
+postiz deploy/README.md /root/compute/yourhelp-autopost
+postiz deploy/stand/fixtures/README.md heavy docker build
+# reset.sh: `heavy` wraps builds only when it is on PATH; the author's checkout is a default only when it exists
+# (the README always passes --factory-src).
+postiz deploy/stand/reset.sh heavy keeps its
+postiz deploy/stand/reset.sh Without it ~/www/content-factory is used
+postiz deploy/stand/reset.sh [ -d "$HOME/www/content-factory" ]
+postiz deploy/stand/reset.sh command -v heavy
+# Fork tests: they carry the same forbidden lists and stub `heavy`.
+postiz scripts/test/clean-compose.test.sh
+postiz scripts/test/stand-reset.test.sh
+postiz scripts/test/shadow-compose.test.sh heavy docker build
+postiz scripts/test/behavior-matrix.test.sh $HOME/www/content-factory/research/

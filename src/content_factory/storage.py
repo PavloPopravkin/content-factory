@@ -770,15 +770,26 @@ class Store:
             self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_cancelled", slot_id=slot_id)
 
-    def revise(self, tenant: str, slot_id: str, *, caption: str, at: datetime) -> Slot:
-        slot = self.get_slot(tenant, slot_id)
-        if self.deliveries(tenant, slot_id):
-            raise ValueError("cannot revise a slot after delivery started; create a new slot")
-        candidate = Slot.model_validate({**slot.model_dump(), "caption": caption, "at": at,
-                                        "version": slot.version + 1, "approved_version": None, "approved_hash": None})
+    def revise(self, tenant: str, slot_id: str, *, caption: str | None, at: datetime) -> Slot:
+        """Edit the slot: a new version, with the approval cleared and any open card stale.
+
+        The delivery check and the version bump share one write transaction, and the bump names the version it
+        read. A delivery cannot begin between them, and two revisions get two versions (a card issued for the
+        older one stays invalid). `caption=None` keeps the caption as the transaction reads it, so a move does
+        not overwrite a caption edited a moment earlier."""
         with self.db:
-            self.db.execute("""UPDATE slot SET caption=?,at=?,version=?,approved_version=NULL,approved_hash=NULL
-                WHERE tenant_slug=? AND id=?""", (candidate.caption, utc_text(candidate.at), candidate.version, tenant, slot_id))
+            self.db.execute("BEGIN IMMEDIATE")
+            slot = self.get_slot(tenant, slot_id)
+            if self.deliveries(tenant, slot_id):
+                raise ValueError("cannot revise a slot after delivery started; create a new slot")
+            candidate = Slot.model_validate({**slot.model_dump(), "caption": slot.caption if caption is None else caption,
+                                            "at": at, "version": slot.version + 1,
+                                            "approved_version": None, "approved_hash": None})
+            changed = self.db.execute("""UPDATE slot SET caption=?,at=?,version=version+1,approved_version=NULL,
+                approved_hash=NULL WHERE tenant_slug=? AND id=? AND version=?""",
+                (candidate.caption, utc_text(candidate.at), tenant, slot_id, slot.version)).rowcount
+            if not changed:
+                raise ValueError("slot changed during the revision; read it again")
             self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_revised", slot_id=slot_id)
         return candidate
@@ -797,13 +808,15 @@ class Store:
         return result
 
     def begin_delivery(self, slot: Slot, channel_id: str, *, at: datetime | None = None) -> Delivery:
-        persisted = self.get_slot(slot.tenant_slug, slot.id)
-        if persisted.version != slot.version or channel_id not in persisted.channel_ids:
-            raise ValueError("stale slot or channel outside slot")
         delivery = Delivery(tenant_slug=slot.tenant_slug, slot_id=slot.id, channel_id=channel_id,
                             delivery_key=f"{slot.tenant_slug}:{slot.id}:v{slot.version}:{channel_id}",
                             created_at=at or datetime.now(timezone.utc))
         with self.db:
+            # The version check and the insert share one write transaction: `revise` cannot slip in between.
+            self.db.execute("BEGIN IMMEDIATE")
+            persisted = self.get_slot(slot.tenant_slug, slot.id)
+            if persisted.version != slot.version or channel_id not in persisted.channel_ids:
+                raise ValueError("stale slot or channel outside slot")
             self._insert_delivery(delivery)
             self._event(slot.tenant_slug, "submitting", slot_id=slot.id, delivery_id=delivery.id)
         return delivery

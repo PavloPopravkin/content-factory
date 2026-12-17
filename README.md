@@ -45,6 +45,410 @@ The first tick prints a `DRY` log and `published=1`. The second prints `publishe
 The full example in `examples/tenants/demo/` retains both weekly and sunset blackout rules.
 A normal tenant must keep its blackout policy enabled. No worker or cron is installed by these commands.
 
+## Clean install (second tenant)
+
+This section takes an invented second tenant through the whole path on a machine without any of the author's setup:
+materials into the bot, the curator, a slot, approval in the factory admin, a DRAFT in Postiz, publication to the
+provider stub and its receipt. The tenant is `kolos` ([examples/tenants/kolos](examples/tenants/kolos), "Пекарня Колос":
+commerce, claim catalogue, manual approval). The charity tenant `demo` (dry channel) shares the database and must stay
+untouched. Everything runs in one Compose project, `postiz-cf-clean`, on `127.0.0.1:4057`. Every provider request goes
+to a stub: no social account, no token, no login of anybody.
+
+The host needs Linux, Docker Engine with Compose v2 and buildx, git, curl, python3 3.12 or newer with `venv`,
+bubblewrap (`bwrap`), 25 GB free disk, and network access to Docker Hub, `ghcr.io`, npm, PyPI, GitHub and Hugging Face
+(the speech model). The Postiz build takes 10-15 minutes; the whole run takes about an hour on a busy host.
+
+Run the blocks in order from one empty directory on a local disk: the factory database is SQLite in WAL mode, which
+network file systems break. Block 1 writes `./cf-clean.rc`; every later block reads it first, so each block also runs in
+a fresh shell. Keep other `CFT_*` and `CF_*` variables out of the environment: Compose prefers them to the install's
+env files. Do not start within three hours of Shabbat. `cft-tick` holds the tick and the DRAFT mirror while the window
+is open (the tenants' places plus the platform envelope, `content_factory.shabbat`), so a run would wait for it.
+[`scripts/clean-install-check.sh`](#clean-install-check-script) runs the same blocks and checks the result.
+
+**1. Inputs.** `CF_FACTORY_SRC` and `CF_POSTIZ_SRC` are git URLs or local bundle files
+(`git bundle create postiz-cf.bundle HEAD <branch>`). A bundle without `HEAD` needs `CF_FACTORY_REF` or
+`CF_POSTIZ_REF` (a branch or a tag); empty means the source's default branch. `CF_DIST_CACHE` (optional, for debugging)
+is a directory of prebuilt Postiz `dist` and `.next` that the build reuses. The port must be free and must not be
+4007, 4017, 4027 or 4047.
+
+<!-- clean-install:1 -->
+```bash
+: "${CF_FACTORY_SRC:?set CF_FACTORY_SRC to a git URL or bundle of content-factory}"
+: "${CF_POSTIZ_SRC:?set CF_POSTIZ_SRC to a git URL or bundle of the postiz-cf fork}"
+root=$PWD
+{
+  printf '# Clean install of content-factory (README, "Clean install"). Every block reads this file first.\n'
+  printf '%s=%q\n' root "$root" work "$root/work" state "$root/state" \
+    factory "$root/work/content-factory" postiz "$root/work/postiz-cf" venv "$root/work/venv" \
+    project postiz-cf-clean CFT_PORT "${CFT_PORT:-4057}" \
+    CF_FACTORY_SRC "$CF_FACTORY_SRC" CF_FACTORY_REF "${CF_FACTORY_REF:-}" \
+    CF_POSTIZ_SRC "$CF_POSTIZ_SRC" CF_POSTIZ_REF "${CF_POSTIZ_REF:-}" CF_DIST_CACHE "${CF_DIST_CACHE:-}" \
+    CFT_STAND_SUBNET "${CFT_STAND_SUBNET:-}" CFT_GATEWAY_SUBNET "${CFT_GATEWAY_SUBNET:-}"
+  cat <<'RC'
+# The factory CLI on this host (the curator runs here, next to bubblewrap), on the install's database and tenants.
+cf() { "$venv/bin/cf" --db "$state/factory-data/factory.sqlite3" --tenants-root "$state/tenants" "$@"; }
+# The install's Compose project: the command of the fork's deploy/README.md, "Clean install overlay".
+# On a host whose Docker address pools are exhausted the two subnets are set and compose.ipam.yml joins every command.
+clean() {
+  local ipam=()
+  [ -z "$CFT_STAND_SUBNET" ] || ipam=(-f deploy/compose.ipam.yml)
+  (cd "$postiz" && CFT_STAND_SUBNET="$CFT_STAND_SUBNET" CFT_GATEWAY_SUBNET="$CFT_GATEWAY_SUBNET" \
+    docker compose --env-file "$state/compose.env" --env-file "$state/clean.env" -p postiz-cf-clean \
+    -f deploy/compose.test.yml -f deploy/compose.demo.yml "${ipam[@]}" -f deploy/compose.clean.yml "$@")
+}
+RC
+} > cf-clean.rc
+cat cf-clean.rc
+```
+<!-- /clean-install:1 -->
+
+**2. Clone both, install the factory CLI for the host.** The venv serves the curator, the photo of block 8 and the
+checks. Later blocks find the factory revision and the Postiz image tag in `cf-clean.rc`.
+
+<!-- clean-install:2 -->
+```bash
+. ./cf-clean.rc
+mkdir -p "$work"
+git clone --quiet ${CF_FACTORY_REF:+--branch "$CF_FACTORY_REF"} "$CF_FACTORY_SRC" "$factory"
+git clone --quiet ${CF_POSTIZ_REF:+--branch "$CF_POSTIZ_REF"} "$CF_POSTIZ_SRC" "$postiz"
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir "$factory"
+printf '%s=%q\n' factory_rev "$(git -C "$factory" rev-parse HEAD | cut -c1-7)" \
+  postiz_image "postiz-cf-clean:$(git -C "$postiz" rev-parse HEAD | cut -c1-7)" >> cf-clean.rc
+tail -n 2 cf-clean.rc
+```
+<!-- /clean-install:2 -->
+
+**3. Build Postiz for the port.** The fork's `deploy/stand/build.sh` runs `pnpm install --frozen-lockfile` and the three
+builds in a pinned `node:22` container, bakes `http://127.0.0.1:$CFT_PORT/api` into the frontend, and puts the result
+as a thin layer over the public `ghcr.io/gitroomhq/postiz-app:v2.26.0`. Peak disk use is about 10 GB under `work/`.
+
+<!-- clean-install:3 -->
+```bash
+. ./cf-clean.rc
+mkdir -p "$work/build"
+(cd "$postiz" && deploy/stand/build.sh --port "$CFT_PORT" --tag "$postiz_image" --work "$work/build" \
+  ${CF_DIST_CACHE:+--dist-cache "$CF_DIST_CACHE"})
+test "$(docker image inspect "$postiz_image" --format '{{index .Config.Labels "cf.clean.port"}}')" = "$CFT_PORT"
+```
+<!-- /clean-install:3 -->
+
+**4. Build the speech service.** `cft-stt` is whisper.cpp v1.8.2 with its model (about 600 MB, checked by SHA-256),
+built from the factory's [deploy/stt](deploy/stt). The bot sends voice notes to it; this run sends a photo and text.
+
+<!-- clean-install:4 -->
+```bash
+. ./cf-clean.rc
+# Fork detail not final: compose.demo.yml runs the image cft-stt:whisper-v1.8.2, a name without the project prefix.
+# A build over an existing tag would move the image under other Compose projects of this host, so the image is built
+# only when the tag is missing.
+if docker image inspect cft-stt:whisper-v1.8.2 >/dev/null 2>&1; then
+  echo "cft-stt:whisper-v1.8.2 is present: reused"
+else
+  docker build -t cft-stt:whisper-v1.8.2 "$factory/deploy/stt"
+fi
+```
+<!-- /clean-install:4 -->
+
+**5. Fresh stand of the project.** `deploy/stand/reset.sh` builds the factory image from the clone's `HEAD` (wheels
+from PyPI by the hash lock) and the fake provider image, writes a new CA and `compose.env` into the state directory,
+starts the plain stand of `postiz-cf-clean`, smokes it, and records the Docker IDs of everything it started in
+`state/objects.json`. It refuses a project that already exists and the ports of other projects. Where nothing answers
+on `127.0.0.1:4007`, the production snapshot is skipped.
+
+<!-- clean-install:5 -->
+```bash
+. ./cf-clean.rc
+(cd "$postiz" && CFT_STAND_SUBNET="$CFT_STAND_SUBNET" CFT_GATEWAY_SUBNET="$CFT_GATEWAY_SUBNET" \
+  deploy/stand/reset.sh "$state" --project "$project" --port "$CFT_PORT" \
+  --postiz-image "$postiz_image" --factory-src "$factory" --apply)
+test -s "$state/objects.json"
+```
+<!-- /clean-install:5 -->
+
+**6. Tenants and the install's env file.** The tenants come from the factory's committed `HEAD`, the revision of its
+image. `clean.env` holds the synthetic keys of this install and a new SSO secret shared by Postiz and the factory admin.
+
+<!-- clean-install:6 -->
+```bash
+. ./cf-clean.rc
+install -d -m 0700 "$state/tenants" "$state/factory-data"
+git -C "$factory" archive HEAD examples/tenants/kolos examples/tenants/demo | tar -x -C "$state/tenants" --strip-components=2
+cf tenant validate "$state/tenants/kolos/tenant.yaml"
+cf tenant validate "$state/tenants/demo/tenant.yaml"
+(
+  cd "$postiz"
+  umask 077
+  python3 - "$state" "$factory_rev" > "$state/clean.env" <<'PY'
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+
+state, rev = str(Path(sys.argv[1]).resolve()), sys.argv[2]
+identity = json.loads(Path("deploy/stand/fixtures/identity.json").read_text())
+# The overlay binds $CFT_CLEAN_STATE/factory-data; compose.demo.yml still requires CFT_DEMO_DATA, the overlay replaces it.
+print(f"CFT_CLEAN_STATE={state}")
+print(f"CF_TENANTS_ROOT={state}/tenants")
+print(f"CFT_DEMO_DATA={state}/factory-data")
+print(f"CFT_DEMO_FACTORY_REV={rev}")
+print(f"CFT_DEMO_UID={os.getuid()}")
+print(f"CFT_DEMO_GID={os.getgid()}")
+print(f"CFT_DEMO_ORG_API_KEY={identity['org_api_key']}")
+print(f"CFT_DEMO_BOT_TOKEN=7001:{secrets.token_urlsafe(24)}")
+print(f"CFT_DEMO_WEBHOOK_SECRET={secrets.token_urlsafe(32)}")
+# FACTORY_JWT_SECRET of Postiz and CF_ADMIN_JWT_SECRET of the factory: new for every install.
+print(f"CFT_CLEAN_SSO_SECRET={secrets.token_hex(32)}")
+PY
+)
+```
+<!-- /clean-install:6 -->
+
+**7. The install: overlay up, checks, bot bound to `kolos`.** The fork's `deploy/compose.clean.yml` turns the stand
+into the install: `cft-factory` serves the admin under `/cf`
+and the policy API, `cft-tick` runs `cf tick` and the DRAFT mirror every 10 s outside Shabbat, `cft-bot` and the chat
+simulator (`/sim`) take the materials. The person of the simulator (Telegram user 111) is the approver of `kolos`, and
+the Postiz web user is an organization admin linked to that member.
+
+<!-- clean-install:7 -->
+```bash
+. ./cf-clean.rc
+clean config -q
+clean up -d --no-build --pull never --wait --wait-timeout 300
+# The up recreated stand containers and added the overlay's: record the project's IDs again for the teardown.
+(cd "$postiz" && deploy/stand/reset.sh --record "$state" --apply)
+test "$(curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CFT_PORT/api/")" = 200
+test "$(curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CFT_PORT/sim")" = 200
+curl -sS -o /dev/null -D - "http://127.0.0.1:$CFT_PORT/cf/plan" | grep -i "frame-ancestors 'self'" >/dev/null
+test "$(clean port cft-gateway 8080)" = "127.0.0.1:$CFT_PORT"
+test "$(docker network inspect postiz-cf-clean_stand --format '{{.Internal}}')" = true
+clean logs cft-seed | grep -F 'Web fixture user (ADMIN)' >/dev/null
+clean exec -T cft-bot python -m content_factory.cli bot bind 7001 --tenant kolos \
+  --token-ref CFT_DEMO_BOT_TOKEN --secret-token-ref CFT_DEMO_WEBHOOK_SECRET
+clean restart cft-bot
+bot=$(clean ps -q cft-bot)
+for _ in $(seq 1 60); do
+  [ "$(docker inspect --format '{{.State.Health.Status}}' "$bot")" = healthy ] && break
+  sleep 2
+done
+test "$(docker inspect --format '{{.State.Health.Status}}' "$bot")" = healthy
+clean logs --tail 5 cft-tick
+```
+<!-- /clean-install:7 -->
+
+**8. Materials into the bot.** A synthetic photo (drawn here, no camera, no stock), a caption, then "готово", which
+closes the batch. The simulator turns each request into a real Telegram update for the bot. The block waits for the
+bot's answer to "готово".
+
+<!-- clean-install:8 -->
+```bash
+. ./cf-clean.rc
+mkdir -p materials
+"$venv/bin/python" - materials/kolos-bread.jpg <<'PY'
+import sys
+
+from PIL import Image, ImageDraw, ImageOps
+
+image = ImageOps.colorize(Image.linear_gradient("L").resize((1080, 1350)), black="#f6e7c8", white="#b9772f")
+draw = ImageDraw.Draw(image)
+draw.ellipse((190, 480, 890, 900), fill="#c98a3d", outline="#7a4a1c", width=12)
+for x in (330, 470, 610, 750):
+    draw.arc((x - 60, 560, x + 60, 820), 250, 290, fill="#f3d9a4", width=14)
+image.save(sys.argv[1], "JPEG", quality=88)
+PY
+curl -fsS --form-string 'text=Свіжий житній хліб з печі' -F 'photo=@materials/kolos-bread.jpg;type=image/jpeg' \
+  "http://127.0.0.1:$CFT_PORT/sim/inject"
+echo
+curl -fsS -H 'Content-Type: application/json' -d '{"text":"готово"}' "http://127.0.0.1:$CFT_PORT/sim/inject"
+echo
+"$venv/bin/python" - "http://127.0.0.1:$CFT_PORT/sim/log?wait=0" <<'PY'
+import json
+import sys
+import time
+import urllib.request
+
+deadline = time.monotonic() + 120
+while True:
+    with urllib.request.urlopen(sys.argv[1], timeout=30) as reply:
+        messages = json.load(reply)["messages"]
+    done = [i for i, m in enumerate(messages) if m.get("side") != "bot" and m.get("text") == "готово"]
+    answers = [m for m in messages[done[-1] + 1:] if m.get("side") == "bot"] if done else []
+    if answers:
+        for message in messages:
+            print(f"{message.get('side')}: {message.get('text', '')[:120]}")
+        break
+    if time.monotonic() > deadline:
+        sys.exit("the bot did not answer 'готово' within 120 s")
+    time.sleep(2)
+PY
+```
+<!-- /clean-install:8 -->
+
+**9. The curator.** It runs on this host, not in a container: bubblewrap inside a container needs privileges. `kolos`
+uses its offline curator ([curator.yaml](examples/tenants/kolos/curator.yaml)): no login, no key, no network, the same
+runner, jail and contract v2 as a model curator. To use a model, replace `command` and `env_allow` in
+`state/tenants/kolos/curator.yaml` (see `tenants/wwg/curator.yaml`) and drop `input_files`. `drain` takes the closed
+batch, runs the curator once and writes the slot; the loop waits until the bot has stored the photo.
+
+<!-- clean-install:9 -->
+```bash
+. ./cf-clean.rc
+command -v bwrap >/dev/null || { echo "bubblewrap (bwrap) is required on the host" >&2; exit 1; }
+slot=
+for _ in $(seq 1 24); do
+  cf curator drain --tenant kolos --facts "$state/tenants/kolos/facts.json" \
+    --bot-media-dir "$state/factory-data/bot-media"
+  slot=$(cf status --tenant kolos | awk 'NR == 1 {print $1}')
+  [ -n "$slot" ] && break
+  sleep 5
+done
+test -n "$slot"
+printf '%s=%q\n' slot "$slot" >> cf-clean.rc
+cf status --tenant kolos
+```
+<!-- /clean-install:9 -->
+
+**10. Approval in the admin.** The offline curator plans the first free working day after today (it skips Friday and
+Saturday), so its slot would publish days after this run. The operator first moves the slot five minutes ahead: a new
+version, approval cleared, the DRAFT follows on the next mirror pass. Then the approver signs in to Postiz as the
+fixture web user, opens "Factory" and approves the card; `scripts/approve_via_admin.py` makes exactly the browser's
+requests. The audit row says `via=admin`.
+
+<!-- clean-install:10 -->
+```bash
+. ./cf-clean.rc
+# The same call an edit of the slot makes: new version, approval cleared. The time must be in the future.
+cf slot move "$slot" --tenant kolos --at "$(date -u -d '+5 minutes' '+%Y-%m-%dT%H:%M:00+00:00')"
+(
+  cd "$postiz"
+  umask 077
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["web_password"])' \
+    deploy/stand/fixtures/identity.json > "$state/web-password"
+)
+email=$(cd "$postiz" && python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["web_email"])' \
+  deploy/stand/fixtures/identity.json)
+"$venv/bin/python" "$factory/scripts/approve_via_admin.py" --base "http://127.0.0.1:$CFT_PORT" --email "$email" \
+  --password-file "$state/web-password" --slot "$slot" --tenant kolos
+```
+<!-- /clean-install:10 -->
+
+**11. The DRAFT and the publication.** `cft-tick` mirrors the slot into Postiz as a DRAFT (the factory keeps its Postiz
+ID in `postiz_draft`). At the slot's time it promotes the DRAFT; the Postiz worker asks the factory policy API, sends
+the post to the provider stub and reports the release; the next tick reads it back. The block waits up to ten minutes
+past the slot's time.
+
+<!-- clean-install:11 -->
+```bash
+. ./cf-clean.rc
+"$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" <<'PY'
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+
+db, slot = sys.argv[1:3]
+
+
+def row(sql):
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    try:
+        return con.execute(sql, (slot,)).fetchone()
+    finally:
+        con.close()
+
+
+at = datetime.fromisoformat(row("SELECT at FROM slot WHERE tenant_slug='kolos' AND id=?")[0])
+deadline = time.monotonic() + max(0, (at - datetime.now(timezone.utc)).total_seconds()) + 600
+draft = None
+while True:
+    if draft is None:
+        found = row("SELECT post_id FROM postiz_draft WHERE tenant_slug='kolos' AND slot_id=? AND post_id IS NOT NULL")
+        if found:
+            draft = found[0]
+            print(f"DRAFT in Postiz: {draft}", flush=True)
+    delivery = row("SELECT state, error FROM delivery WHERE tenant_slug='kolos' AND slot_id=? ORDER BY created_at DESC")
+    if delivery and delivery[0] == "published":
+        print(f"published at {datetime.now(timezone.utc).isoformat(timespec='seconds')}")
+        break
+    if delivery and delivery[0] in ("failed", "unknown", "missed"):
+        sys.exit(f"delivery {delivery[0]}: {delivery[1]}")
+    if time.monotonic() > deadline:
+        sys.exit(f"no publication 10 minutes after {at.isoformat()} (DRAFT {draft}, delivery {delivery})")
+    time.sleep(5)
+PY
+```
+<!-- /clean-install:11 -->
+
+**12. The receipt.** The stub's `/receipts` lists every message it accepted; `cf status` shows the delivery with its
+external IDs (`release_id` is the stub's message ID); the audit row of the approval says `via=admin`. `demo` has no
+Postiz channel and must have no DRAFT and no Postiz post.
+
+<!-- clean-install:12 -->
+```bash
+. ./cf-clean.rc
+# The fake keeps receipts in memory: the overlay recreated cft-fake after the smoke of reset.sh, so the list holds
+# this run's publication alone.
+clean exec -T cft-bot python - <<'PY'
+import json
+import ssl
+import urllib.request
+
+context = ssl.create_default_context(cafile="/run/cft-tls/ca.pem")
+with urllib.request.urlopen("https://cft-fake/receipts", context=context, timeout=10) as reply:
+    print(json.dumps(json.load(reply), ensure_ascii=False))
+PY
+cf status --tenant kolos
+"$venv/bin/python" - "$state/factory-data/factory.sqlite3" <<'PY'
+import sqlite3
+import sys
+
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
+for row in con.execute("""SELECT at, slot_id, json_extract(details, '$.via'), json_extract(details, '$.actor')
+                          FROM event_log WHERE tenant_slug='kolos' AND event='slot_approved' ORDER BY at"""):
+    print("approved", *row)
+demo = con.execute("""SELECT (SELECT count(*) FROM postiz_draft WHERE tenant_slug='demo')
+                           + (SELECT count(*) FROM postiz_post WHERE tenant_slug='demo')""").fetchone()[0]
+print(f"demo Postiz rows: {demo}")
+PY
+```
+<!-- /clean-install:12 -->
+
+**13. Teardown.** `reset.sh --teardown` removes exactly the containers, volumes and networks recorded in
+`state/objects.json`, by ID, and refuses (changing nothing) when the install differs from the record. Images and the
+install directory stay; remove the directory yourself.
+
+<!-- clean-install:13 -->
+```bash
+. ./cf-clean.rc
+# Removes exactly the IDs recorded in block 7, never by label or name; a dry run first prints what it will remove.
+(cd "$postiz" && deploy/stand/reset.sh --teardown "$state")
+(cd "$postiz" && deploy/stand/reset.sh --teardown "$state" --apply)
+```
+<!-- /clean-install:13 -->
+
+### Clean install check script
+
+`scripts/clean-install-check.sh --postiz-src <bundle or URL>` repeats the blocks above on a fresh root and checks the
+result. Nothing of the caller's environment reaches the install:
+
+- Preflight, before anything starts: the Shabbat window through `content_factory.shabbat` for the whole run horizon
+  (default 180 minutes, `--horizon`): window open or near prints `HOLD` and exits 10; then the port (not 4007, 4017,
+  4027 or 4047, and free) and 25 GB free next to the root and in the Docker root.
+- The root is `mktemp -d` under `/var/tmp` (`--root-parent`) with `home/`, `work/` and `state/`. Each block runs from the
+  root under `env -i HOME=$root/home PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 bash --noprofile --norc -euo
+  pipefail`; only block 1 also gets the inputs. The factory source defaults to a bundle of this checkout's `HEAD`.
+- Gates: the README of the factory clone has the same blocks; no author path in either clone (the list and its
+  exceptions are in `scripts/clean-install-allow.txt`); before block 7 every bind of `docker compose config` lies under
+  the root; at the end no credential file in `home/`.
+- Checks: exactly one receipt in the stub; the delivery of the slot is `published` and `cf status` shows its
+  `release_id`, equal to the receipt's message ID; the approval audit says `via=admin`; `demo` has no Postiz row.
+- Without `--keep` it then runs block 13 and removes only its own root; with `--keep` the install stays up, for a
+  recording. It never names another Compose project.
+
+It prints one line, `PASS curator=offline voice=skipped dist=build t=<seconds>s` (exit 0) or `FAIL <step> <reason>`
+(exit 1). The logs of every block are in `<root>/check/logs`; a failed run keeps the root.
+
 ## CLI
 
 Global options precede the command. `--db` / `CF_DB` defaults to `.cf/content_factory.sqlite3`;
@@ -58,6 +462,7 @@ cf slot add --tenant demo --at '2026-10-26T10:00:00+02:00' --kind post \
 cf approver add --tenant demo --actor tg:12345
 cf approver list --tenant demo
 cf slot approve SLOT_ID --tenant demo --actor tg:12345
+cf slot move SLOT_ID --tenant demo --at '2026-10-27T10:00:00+02:00'
 cf slot cancel SLOT_ID --tenant demo
 cf tick --tenant demo
 cf status --tenant demo

@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import wraps
 import json
 import logging
@@ -23,6 +23,7 @@ from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
 from .models import Asset, BotBinding, BotMode, Kind, Member, Role, Slot
+from .receipt_view import safe_receipt
 from .scheduler import mirror_drafts as run_mirror_drafts, tick as run_tick
 from .storage import LockedError, Store, Via
 
@@ -330,6 +331,24 @@ def slot_approve(ctx: typer.Context, slot_id: str,
     typer.echo(f"approved {slot_id} v{record.slot_version} hash={record.content_hash[:12]} by {actor}")
 
 
+@slot_app.command("move")
+@user_errors
+def slot_move(ctx: typer.Context, slot_id: str, tenant: Annotated[str, typer.Option()],
+              at: Annotated[str, typer.Option(help="New time, ISO 8601 with UTC offset, in the future")]) -> None:
+    try:
+        moved_at = datetime.fromisoformat(at)
+    except ValueError:
+        raise ValueError(f"--at is not an ISO 8601 datetime: {at}") from None
+    if moved_at.tzinfo is None or moved_at.utcoffset() is None:
+        raise ValueError("--at needs a timezone offset, for example 2026-12-18T10:00:00+02:00 or ...Z")
+    if moved_at <= datetime.now(timezone.utc):
+        raise ValueError(f"--at must be in the future: {at}")
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        revised = store.revise(tenant, slot_id, caption=None, at=moved_at)  # None: keep the caption as stored now
+    typer.echo(f"moved {slot_id} to {revised.at.isoformat()} v{revised.version}; approval cleared")
+
+
 @approver_app.command("add")
 @user_errors
 def approver_add(ctx: typer.Context, tenant: Annotated[str, typer.Option()], actor: Annotated[str, typer.Option()]) -> None:
@@ -442,6 +461,10 @@ def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
             typer.echo(f"{slot.id} {slot.at.isoformat()} {slot.kind} v{slot.version} "
                        f"approved={slot.approved_version} cancelled={slot.cancelled} missed={slot.missed} {states}")
             for delivery in deliveries:
+                if delivery.external_ids:
+                    receipt, hidden = safe_receipt(delivery.external_ids)  # a credential never reaches the terminal
+                    ids = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    typer.echo(f"  {delivery.channel_id}: external_ids={ids}" + (f" (+{hidden} not shown)" if hidden else ""))
                 if delivery.error:
                     typer.echo(f"  {delivery.channel_id}: {delivery.error}")
                 if delivery.next_attempt_at:
