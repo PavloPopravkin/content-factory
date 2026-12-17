@@ -467,6 +467,8 @@ db, slot = sys.argv[1:3]
 sent = json.loads(os.environ["RECEIPTS"]).get("receipts") or []
 if len(sent) != 1 or sent[0].get("message_id") in (None, ""):
     sys.exit(f"expected exactly one receipt with a message_id in the stub, found {len(sent)}: {sent}")
+if sent[0].get("method") != "sendPhoto":  # the post of kolos carries a photo
+    sys.exit(f"the receipt was made by {sent[0].get('method')!r}, expected 'sendPhoto'")
 con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
 # The receipt is the one of this slot: its delivery's release_id is the stub's message ID.
 releases = [json.loads(ids or "{}").get("release_id") for (ids,) in con.execute(

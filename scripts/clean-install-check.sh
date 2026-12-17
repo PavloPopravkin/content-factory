@@ -414,6 +414,9 @@ def missing(value):
 if missing(sent[0].get("message_id")):
     fail("check-receipts", "the receipt in the stub has no message_id")
 message = str(sent[0]["message_id"])
+# The post of kolos carries a photo: the stub must have taken it through sendPhoto, not a text-only sendMessage.
+if sent[0].get("method") != "sendPhoto":
+    fail("check-receipts", f"the receipt was made by {sent[0].get('method')!r}, expected 'sendPhoto' (the post has a photo)")
 if len(db["deliveries"]) != 1:
     fail("check-status", f"{len(db['deliveries'])} deliveries of slot {slot}, expected 1")
 state, ids = db["deliveries"][0][0], json.loads(db["deliveries"][0][1] or "{}")

@@ -386,9 +386,10 @@ cf() {{ echo "cf $*"; }}
     return run_block(blocks / "12.sh", tmp_path)
 
 
-def receipts(count=1, message_id=True):
-    return {"provider_posts": count, "receipts": [{"chat_id": -100, **({"message_id": n + 1} if message_id else {})}
-                                                   for n in range(count)]}
+def receipts(count=1, message_id=True, method="sendPhoto"):
+    return {"provider_posts": count, "receipts": [{"chat_id": -100, "method": method,
+                                                   **({"message_id": n + 1} if message_id else {})}
+                                                  for n in range(count)]}
 
 
 def test_block_twelve_passes_on_the_good_run(blocks, tmp_path):
@@ -408,6 +409,7 @@ def test_block_twelve_passes_on_the_good_run(blocks, tmp_path):
     ("no approval at all", receipts(), {"approvals": []}, "via=admin"),
     ("demo rows", receipts(), {"demo": 1}, "tenant demo has 1 Postiz rows"),
     ("receipt of another publication", receipts(), {"release": "99"}, "is not the receipt's message_id"),
+    ("text instead of the photo", receipts(method="sendMessage"), {}, "expected 'sendPhoto'"),
 ])
 def test_block_twelve_fails_when_a_claim_does_not_hold(blocks, tmp_path, name, got, db, message):
     result = receipt_block(blocks, tmp_path, got, **db)
@@ -695,10 +697,10 @@ def test_the_bind_snippet_keeps_the_bind_list_and_none_of_the_secrets(tmp_path):
 
 
 def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True, status=None, version=2, approved=2,
-             approval_version=2):
+             approval_version=2, method="sendPhoto"):
     path.mkdir()
     (path / "receipts.json").write_text(json.dumps({"provider_posts": receipts, "receipts": [
-        {"chat_id": -100, **({"message_id": n + 1} if message_id else {})} for n in range(receipts)]}))
+        {"chat_id": -100, "method": method, **({"message_id": n + 1} if message_id else {})} for n in range(receipts)]}))
     (path / "slot.txt").write_text("slot1\n")
     ids = {"post_id": "p1", **({"release_id": release} if release is not None else {})}
     (path / "status.txt").write_text(status if status is not None else (
@@ -715,7 +717,7 @@ def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True
 def test_checks_of_the_receipt_status_audit_and_demo(tmp_path):
     good = call("check_result", str(evidence(tmp_path / "good")))
     assert good.returncode == 0 and good.stdout.strip() == "receipt message 1, published, via=admin, demo untouched"
-    for name, kwargs, step in (("two", {"receipts": 2}, "check-receipts"), ("release", {"release": "7"}, "check-status"),
+    for name, kwargs, step in (("two", {"receipts": 2}, "check-receipts"), ("text", {"method": "sendMessage"}, "check-receipts"), ("release", {"release": "7"}, "check-status"),
                                ("via", {"via": "cli"}, "check-audit"), ("demo", {"demo": 1}, "check-demo")):
         failed = call("check_result", str(evidence(tmp_path / name, **kwargs)))
         assert failed.returncode == 1 and failed.stdout.split()[0] == step, (name, failed.stdout)
