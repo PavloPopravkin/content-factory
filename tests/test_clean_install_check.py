@@ -200,7 +200,7 @@ def evidence(path, receipts=1, release="1", via="admin", demo=0):
     (path / "slot.txt").write_text("slot1\n")
     (path / "status.txt").write_text(
         "slot1 2026-12-15T10:05:00+00:00 post v2 approved=2 cancelled=False missed=False cft-telegram=published\n"
-        f'  cft-telegram: external_ids={{"post_id":"p1","release_id":"{release}"}}\n')
+        f'  cft-telegram: external_ids={{"post_id":"p1","release_id":"{release}"}} (+1 not shown)\n')
     (path / "db.json").write_text(json.dumps({
         "slot": [[2, 2]], "approvals": [[via, 2]],
         "deliveries": [["published", json.dumps({"post_id": "p1", "release_id": release})]],

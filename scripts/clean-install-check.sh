@@ -329,7 +329,8 @@ if state != "published" or str(ids.get("release_id")) != message:
     fail("check-status", f"delivery {state} release {ids.get('release_id')}, receipt message {message}")
 heads = [line for line in status if line.startswith(slot + " ")]
 prefix = "  cft-telegram: external_ids="
-shown = [json.loads(line[len(prefix):]) for line in status if line.startswith(prefix)]
+# `cf status` may end the line with " (+N not shown)" after the JSON: read the JSON value alone.
+shown = [json.JSONDecoder().raw_decode(line[len(prefix):])[0] for line in status if line.startswith(prefix)]
 if not heads or "cft-telegram=published" not in heads[0]:
     fail("check-status", f"cf status does not show slot {slot} published")
 if not shown or str(shown[0].get("release_id")) != message:
@@ -553,6 +554,8 @@ main() {
 
   snippet checks write_checks || { finish_fail; return 1; }
   if ! reason=$(check_result "$root/check"); then
+    # A crash of the checker prints nothing on stdout: name it, never "no reason given".
+    [[ -n $reason ]] || reason="check-result the checker crashed on the evidence in $root/check"
     fail_at "${reason%% *}" "${reason#* }"; finish_fail; return 1
   fi
   say "checks: $reason"
