@@ -3,6 +3,7 @@
 #
 #   scripts/clean-install-check.sh --postiz-src URL|BUNDLE [--postiz-ref REF] [--factory-src URL|BUNDLE]
 #       [--factory-ref REF] [--port N] [--dist-cache DIR] [--horizon MIN] [--root-parent DIR] [--readme FILE] [--keep]
+#       [--stand-subnet CIDR --gateway-subnet CIDR]   (only on a host whose Docker address pools are exhausted)
 #   scripts/clean-install-check.sh --list-blocks [--readme FILE]
 #   scripts/clean-install-check.sh --gate-paths factory=DIR postiz=DIR
 #
@@ -405,17 +406,19 @@ last_line() { grep -v '^[[:space:]]*$' "$1" 2>/dev/null | tail -n 1 || true; }
 
 main() {
   local postiz_src="" postiz_ref="" factory_src="" factory_ref="" port=4057 dist_cache="" horizon=180
+  local stand_subnet="" gateway_subnet=""
   local root_parent=/var/tmp readme=$REPO/README.md keep=0 mode=run
   local -a gate_args=()
   while (($#)); do
     case $1 in
-      --postiz-src|--postiz-ref|--factory-src|--factory-ref|--port|--dist-cache|--horizon|--root-parent|--readme)
+      --postiz-src|--postiz-ref|--factory-src|--factory-ref|--port|--dist-cache|--horizon|--root-parent|--readme|--stand-subnet|--gateway-subnet)
         (($# >= 2)) || usage
         case $1 in
           --postiz-src) postiz_src=$2 ;; --postiz-ref) postiz_ref=$2 ;;
           --factory-src) factory_src=$2 ;; --factory-ref) factory_ref=$2 ;;
           --port) port=$2 ;; --dist-cache) dist_cache=$2 ;; --horizon) horizon=$2 ;;
           --root-parent) root_parent=$2 ;; --readme) readme=$2 ;;
+          --stand-subnet) stand_subnet=$2 ;; --gateway-subnet) gateway_subnet=$2 ;;
         esac
         shift 2 ;;
       --keep) keep=1; shift ;;
@@ -486,7 +489,8 @@ main() {
     log=$root/check/logs/$n-$step.log
     if ((n == 1)); then
       inputs=(CF_FACTORY_SRC="$factory_src" CF_FACTORY_REF="$factory_ref" CF_POSTIZ_SRC="$postiz_src"
-              CF_POSTIZ_REF="$postiz_ref" CFT_PORT="$port" CF_DIST_CACHE="$dist_cache")
+              CF_POSTIZ_REF="$postiz_ref" CFT_PORT="$port" CF_DIST_CACHE="$dist_cache"
+              CFT_STAND_SUBNET="$stand_subnet" CFT_GATEWAY_SUBNET="$gateway_subnet")
     fi
     local t0=$SECONDS rc=0
     say "block $n $step"

@@ -82,14 +82,19 @@ root=$PWD
     factory "$root/work/content-factory" postiz "$root/work/postiz-cf" venv "$root/work/venv" \
     project postiz-cf-clean CFT_PORT "${CFT_PORT:-4057}" \
     CF_FACTORY_SRC "$CF_FACTORY_SRC" CF_FACTORY_REF "${CF_FACTORY_REF:-}" \
-    CF_POSTIZ_SRC "$CF_POSTIZ_SRC" CF_POSTIZ_REF "${CF_POSTIZ_REF:-}" CF_DIST_CACHE "${CF_DIST_CACHE:-}"
+    CF_POSTIZ_SRC "$CF_POSTIZ_SRC" CF_POSTIZ_REF "${CF_POSTIZ_REF:-}" CF_DIST_CACHE "${CF_DIST_CACHE:-}" \
+    CFT_STAND_SUBNET "${CFT_STAND_SUBNET:-}" CFT_GATEWAY_SUBNET "${CFT_GATEWAY_SUBNET:-}"
   cat <<'RC'
 # The factory CLI on this host (the curator runs here, next to bubblewrap), on the install's database and tenants.
 cf() { "$venv/bin/cf" --db "$state/factory-data/factory.sqlite3" --tenants-root "$state/tenants" "$@"; }
 # The install's Compose project: the command of the fork's deploy/README.md, "Clean install overlay".
+# On a host whose Docker address pools are exhausted the two subnets are set and compose.ipam.yml joins every command.
 clean() {
-  (cd "$postiz" && docker compose --env-file "$state/compose.env" --env-file "$state/clean.env" -p postiz-cf-clean \
-    -f deploy/compose.test.yml -f deploy/compose.demo.yml -f deploy/compose.clean.yml "$@")
+  local ipam=()
+  [ -z "$CFT_STAND_SUBNET" ] || ipam=(-f deploy/compose.ipam.yml)
+  (cd "$postiz" && CFT_STAND_SUBNET="$CFT_STAND_SUBNET" CFT_GATEWAY_SUBNET="$CFT_GATEWAY_SUBNET" \
+    docker compose --env-file "$state/compose.env" --env-file "$state/clean.env" -p postiz-cf-clean \
+    -f deploy/compose.test.yml -f deploy/compose.demo.yml "${ipam[@]}" -f deploy/compose.clean.yml "$@")
 }
 RC
 } > cf-clean.rc
@@ -157,7 +162,8 @@ on `127.0.0.1:4007`, the production snapshot is skipped.
 . ./cf-clean.rc
 # Fork detail not final: --project, --port, --postiz-image, objects.json and --teardown come from fork branch p10-c2
 # (review open).
-(cd "$postiz" && deploy/stand/reset.sh "$state" --project "$project" --port "$CFT_PORT" \
+(cd "$postiz" && CFT_STAND_SUBNET="$CFT_STAND_SUBNET" CFT_GATEWAY_SUBNET="$CFT_GATEWAY_SUBNET" \
+  deploy/stand/reset.sh "$state" --project "$project" --port "$CFT_PORT" \
   --postiz-image "$postiz_image" --factory-src "$factory" --apply)
 test -s "$state/objects.json"
 ```
