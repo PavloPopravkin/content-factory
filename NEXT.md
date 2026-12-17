@@ -17,7 +17,9 @@
 - запреты: прод Postiz, его сети, Temporal и Caddy; настоящие соцсети и токены; публикация форка или репозитория наружу (только локальный bundle); `docker system prune` и чужие образы; стоп при свободном диске меньше 12 ГБ; Chromium на хосте S2.
 - план: Fable 17.12, `research/2026-12-17/PLAN-p10-clean-install.md`. Блоки C0 (проба сборки HEAD форка из bundle, смотритель), C1 `build.sh` (Sol), C2 параметры `reset.sh` и compose (Sonnet), C3a офлайн-куратор (Sonnet), C3b тенант `kolos` (Sol), C4 оверлей с админкой (Opus), C5 живой проход, C6 README и `clean-install-check.sh` (Opus), C7 голос, C8 второй взгляд. Шабат пятницы: финальный PASS до 18.12 13:00 UTC.
 - C0 17.12 05:40 UTC: bundle форка 53 МБ (`0531e3a0`, 0 недостающих объектов), клон, `node:22.23.4-bookworm-slim`: install 293 с, backend 71 с, orchestrator 48 с, frontend 97 с, тонкий слой 108 с, всего 655 с. Диск 10,4 ГБ (дерево 8,9 ГБ под `/var/tmp/cf-clean-c0`). Во фронте порт 4057, строки `4017` нет. Образ `postiz-cf-clean:0531e3a`. Риск "HEAD не собирается" снят.
-- C3b 17.12: тенант `kolos` (`p10-c3b` `2634423`), тест примеров 4 passed.
+- C3a+C3b 17.12 влиты в `platform` (`4f067b5`): `input_files` куратора, офлайн-куратор и тенант `kolos`. Ревью Sol (1 low) и Sonnet (4 low) исправлены, S3 2302 passed. Подпись "Колоса" идёт из шаблона утверждения: проза коммерческого тенанта только латиницей, долг в DEBT.
+- C1 17.12: `deploy/stand/build.sh` (форк `p10-c1` `99d466c9`). Живая сборка из клона bundle под `env -i` с пустым HOME: 730 с, образ `postiz-cf-clean:99d466c`, порт 4057. Ревью Sonnet: 2 medium (BuildKit, проверка порта только по `127.0.0.1:N`), правки у Sol.
+- C2 17.12: параметры `reset.sh` и compose (форк `p10-c2` `1351041d`), прежний сухой прогон байт в байт, настоящий `docker compose config` без 4017. Ревью у Sol. C4 (оверлей `compose.clean.yml`) у Opus.
 - доказательство: C0 `/tmp/claude-1003/s/634314082889/scratchpad/c0.out`.
 
 ## Предложено
