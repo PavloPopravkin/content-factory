@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
@@ -88,6 +88,74 @@ def test_cli_add_media_and_cancel_tenant_scope(tmp_path):
         slot = store.get_slot("demo", slot_id)
         assert store.media(slot)[0].source == str(file)
         assert not slot.cancelled
+
+
+def add_slot(tmp_path, at="2026-10-25T10:00:00Z"):
+    demo(tmp_path)
+    added = invoke(tmp_path, "slot", "add", "--tenant", "demo", "--at", at, "--kind", "post",
+                   "--channels", "demo-feed", "--caption", "Demo")
+    assert added.exit_code == 0, added.output
+    return added.output.strip()
+
+
+def test_slot_move_bumps_version_and_clears_approval(tmp_path):
+    slot_id = add_slot(tmp_path)
+    assert invoke(tmp_path, "approver", "add", "--tenant", "demo", "--actor", "cli:operator").exit_code == 0
+    assert invoke(tmp_path, "slot", "approve", slot_id, "--actor", "cli:operator").exit_code == 0
+    with Store(tmp_path / "db.sqlite3") as store:
+        before = store.get_slot("demo", slot_id)
+    assert before.version == 1 and before.approved_version == 1
+    target = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+    moved = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", target.isoformat())
+    assert moved.exit_code == 0, moved.output
+    assert "v2" in moved.output and "approval cleared" in moved.output
+    with Store(tmp_path / "db.sqlite3") as store:
+        after = store.get_slot("demo", slot_id)
+    assert after.at == target and after.version == 2
+    assert after.approved_version is None and after.approved_hash is None
+    assert after.caption == before.caption and not after.cancelled
+
+
+def test_slot_move_refuses_another_tenants_slot(tmp_path):
+    slot_id = add_slot(tmp_path)
+    target = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    result = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "other", "--at", target)
+    assert result.exit_code == 1
+    with Store(tmp_path / "db.sqlite3") as store:
+        slot = store.get_slot("demo", slot_id)
+    assert slot.version == 1 and slot.at == datetime(2026, 10, 25, 10, tzinfo=timezone.utc)
+
+
+def test_slot_move_refuses_naive_or_past_time(tmp_path):
+    slot_id = add_slot(tmp_path)
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    naive = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo",
+                   "--at", future.replace(tzinfo=None).isoformat())
+    assert naive.exit_code == 1 and "timezone" in naive.output
+    past = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo",
+                  "--at", (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat())
+    assert past.exit_code == 1 and "future" in past.output
+    junk = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", "tomorrow")
+    assert junk.exit_code == 1 and "ISO 8601" in junk.output
+    with Store(tmp_path / "db.sqlite3") as store:
+        assert store.get_slot("demo", slot_id).version == 1
+
+
+def test_slot_move_refuses_a_slot_with_a_delivery(tmp_path, monkeypatch):
+    slot_id = add_slot(tmp_path)
+    monkeypatch.setattr("content_factory.cli.run_tick", lambda store, tenant, emit, mirror:
+                        __import__("content_factory.scheduler", fromlist=["tick"]).tick(
+                            store, tenant, clock=lambda: datetime(2026, 10, 25, 12, tzinfo=timezone.utc),
+                            emit=emit, mirror=mirror))
+    assert invoke(tmp_path, "approver", "add", "--tenant", "demo", "--actor", "cli:operator").exit_code == 0
+    assert invoke(tmp_path, "slot", "approve", slot_id, "--actor", "cli:operator").exit_code == 0
+    assert "published=1" in invoke(tmp_path, "tick", "--tenant", "demo").output
+    target = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    result = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", target)
+    assert result.exit_code == 1 and "after delivery started" in result.output
+    with Store(tmp_path / "db.sqlite3") as store:
+        slot = store.get_slot("demo", slot_id)
+    assert slot.version == 1 and slot.approved_version == 1
 
 
 def add_member(tmp_path, tg_user_id, role="admin"):

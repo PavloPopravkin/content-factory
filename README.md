@@ -314,20 +314,8 @@ requests. The audit row says `via=admin`.
 <!-- clean-install:10 -->
 ```bash
 . ./cf-clean.rc
-# The CLI has no reschedule command yet: Store.revise is the call an edit of the slot makes.
-"$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" <<'PY'
-import sys
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-
-from content_factory.storage import Store
-
-at = (datetime.now(timezone.utc) + timedelta(minutes=5)).replace(second=0, microsecond=0)
-with Store(Path(sys.argv[1])) as store:
-    slot = store.get_slot("kolos", sys.argv[2])
-    revised = store.revise("kolos", slot.id, caption=slot.caption, at=at)
-print(f"slot {revised.id} v{revised.version} at {revised.at.isoformat()}")
-PY
+# The same call an edit of the slot makes: new version, approval cleared. The time must be in the future.
+cf slot move "$slot" --tenant kolos --at "$(date -u -d '+5 minutes' '+%Y-%m-%dT%H:%M:00+00:00')"
 (
   cd "$postiz"
   umask 077
@@ -475,6 +463,7 @@ cf slot add --tenant demo --at '2026-10-26T10:00:00+02:00' --kind post \
 cf approver add --tenant demo --actor tg:12345
 cf approver list --tenant demo
 cf slot approve SLOT_ID --tenant demo --actor tg:12345
+cf slot move SLOT_ID --tenant demo --at '2026-10-27T10:00:00+02:00'
 cf slot cancel SLOT_ID --tenant demo
 cf tick --tenant demo
 cf status --tenant demo

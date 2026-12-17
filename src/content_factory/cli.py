@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import wraps
 import json
 import logging
@@ -328,6 +328,25 @@ def slot_approve(ctx: typer.Context, slot_id: str,
         store.migrate()
         record = store.approve(slot_tenant(store, slot_id, tenant), slot_id, actor=actor, via=Via.CLI)
     typer.echo(f"approved {slot_id} v{record.slot_version} hash={record.content_hash[:12]} by {actor}")
+
+
+@slot_app.command("move")
+@user_errors
+def slot_move(ctx: typer.Context, slot_id: str, tenant: Annotated[str, typer.Option()],
+              at: Annotated[str, typer.Option(help="New time, ISO 8601 with UTC offset, in the future")]) -> None:
+    try:
+        moved_at = datetime.fromisoformat(at)
+    except ValueError:
+        raise ValueError(f"--at is not an ISO 8601 datetime: {at}") from None
+    if moved_at.tzinfo is None or moved_at.utcoffset() is None:
+        raise ValueError("--at needs a timezone offset, for example 2026-12-18T10:00:00+02:00 or ...Z")
+    if moved_at <= datetime.now(timezone.utc):
+        raise ValueError(f"--at must be in the future: {at}")
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        slot = store.get_slot(tenant, slot_id)
+        revised = store.revise(tenant, slot_id, caption=slot.caption, at=moved_at)
+    typer.echo(f"moved {slot_id} to {revised.at.isoformat()} v{revised.version}; approval cleared")
 
 
 @approver_app.command("add")
