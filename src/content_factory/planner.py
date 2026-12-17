@@ -49,7 +49,9 @@ def shabbat_violations(at: datetime, tenant: Tenant, step: str, media: Sequence[
     This is not a tenant rule: no tenant config narrows it, and an unreadable window denies. The send lead covers a
     transfer that may end after the window opens, so it applies to the reservation of `send` AND to every step of it
     (a later album item uploads again). `finalize` publishes what an earlier send uploaded: only the window holds it.
-    Every gate before a publishing request asks this one function: the scheduler's send gate and the Postiz guard."""
+    Every gate before a publishing request asks this one function: the scheduler's send, read and mirror gates and
+    the Postiz guard. The caller takes `at` from its clock as the LAST step of its gate, after every database read,
+    hash and history load: a slow read must not carry an allow across the opening of the window."""
     lead = None if step != "send" or not media else "video" if any(a.kind == "video" for a in media) else "photo"
     return shabbat.check(at, tenant.shabbat_locations, lead).reasons
 

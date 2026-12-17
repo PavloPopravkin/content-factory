@@ -384,3 +384,121 @@ def test_window_opening_between_meta_steps_stops_the_next_request(
     delivery = store.deliveries(tenant.slug)[0]
     assert delivery.external_ids["photo_uploads"] == ["uploaded-photo"]
     assert "shabbat_window" in delivery.error
+
+
+# --- time of check vs time of use: the window is asked LAST, after every read of the gate --------------------------
+# A gate that takes the clock first and then reads the database, hashes a file or loads the history carries its allow
+# across the opening of the window when that read is slow. Each test below makes ONE read slow: it moves the fake
+# clock to the first minute of the window, as a lock wait or a large video would.
+
+def crossing_read(monkeypatch, moment, at, method, *, when=lambda store: True):
+    original = getattr(Store, method)
+
+    def slow(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if when(self):
+            moment[0] = at
+        return result
+    monkeypatch.setattr(Store, method, slow)
+
+
+def planned_before_window(tenant, slot, store, hours=3):
+    start = window_start(tenant)
+    moment = [start - timedelta(hours=hours)]
+    slot.at = moment[0]
+    store.add_slot(slot)
+    return moment, start + timedelta(minutes=1)
+
+
+@pytest.mark.parametrize("publisher,crosses", [("dry", False), ("dry", True), ("telegram", True), ("meta", True)])
+def test_window_opening_during_the_selection_reads_writes_no_fence_and_builds_no_adapter(
+        respx_mock, store, tenant, slot, client, monkeypatch, publisher, crosses):
+    use_publisher(tenant, monkeypatch, publisher)
+    provider = respx_mock.route().respond(200, json={"ok": True, "result": {"message_id": 1}, "id": "1"})
+    moment, inside = planned_before_window(tenant, slot, store)
+    if crosses:
+        crossing_read(monkeypatch, moment, inside, "history")
+    spy = Spy()
+    report = tick(store, tenant, clock=lambda: moment[0], client=client, factory=spy, emit=spy.lines.append)
+    if not crosses:
+        assert (report.published, report.blocked) == (1, 0)  # the same tick without the slow read publishes
+        return
+    assert (report.blocked, report.published, report.failed, report.unknown) == (1, 0, 0, 0)
+    assert spy.built == [] and provider.call_count == 0
+    assert store.deliveries(tenant.slug) == []
+    assert spy.lines == [f"blocked {slot.id}/{slot.channel_ids[0]}: shabbat_window"]
+
+
+def test_window_opening_while_the_slot_is_hashed_writes_no_fence(respx_mock, store, tenant, slot, client, monkeypatch):
+    use_publisher(tenant, monkeypatch, "telegram")
+    provider = respx_mock.route().respond(200, json={"ok": True, "result": {"message_id": 1}})
+    moment, inside = planned_before_window(tenant, slot, store)
+    crossing_read(monkeypatch, moment, inside, "content_hash")  # the fingerprint taken after the selection gate
+    spy = Spy()
+    report = tick(store, tenant, clock=lambda: moment[0], client=client, factory=spy, emit=spy.lines.append)
+    assert (report.blocked, report.published, report.failed, report.unknown) == (1, 0, 0, 0)
+    assert provider.call_count == 0
+    assert store.deliveries(tenant.slug) == []  # a delivery written now would end `failed` and the tick would skip it
+    assert spy.lines == [f"blocked {slot.id}/{slot.channel_ids[0]}: shabbat_window"]
+
+
+def test_window_opening_during_a_request_gate_read_sends_nothing(respx_mock, store, tenant, slot, client, monkeypatch):
+    use_publisher(tenant, monkeypatch, "telegram")
+    provider = respx_mock.route().respond(200, json={"ok": True, "result": {"message_id": 1}})
+    moment, inside = planned_before_window(tenant, slot, store)
+    # Quick until the fence is written: only the gate of the adapter's own request reads slowly.
+    crossing_read(monkeypatch, moment, inside, "history", when=lambda s: bool(s.deliveries(tenant.slug)))
+    report = tick(store, tenant, clock=lambda: moment[0], client=client)
+    assert report.failed == 1 and provider.call_count == 0
+    [delivery] = store.deliveries(tenant.slug)
+    assert delivery.state == State.FAILED and "shabbat_window" in delivery.error
+
+
+def accepted_postiz_delivery(store, tenant, slot, monkeypatch, at):
+    channel = tenant.channels[0]
+    channel.publisher = "postiz"
+    monkeypatch.setenv(channel.secret_ref, "fake-key")
+    monkeypatch.setenv("CF_POSTIZ_URL", "https://postiz.test")
+    slot.at = at
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, slot.channel_ids[0], at=at)
+    store.checkpoint(delivery, Result(state=State.ACCEPTED, external_ids={"post_id": "p1"}))
+
+
+def test_reconciliation_makes_no_provider_read_in_the_window_without_a_tenant_blackout(
+        respx_mock, store, tenant, slot, client, monkeypatch):
+    assert tenant.schedule.blackout == []
+    accepted_postiz_delivery(store, tenant, slot, monkeypatch, SATURDAY_IN_WINDOW - timedelta(days=1))
+    report = tick(store, tenant, clock=lambda: SATURDAY_IN_WINDOW, client=client)
+    assert report.reconciled == 0 and len(respx_mock.calls) == 0
+    assert store.deliveries(tenant.slug)[0].state == State.ACCEPTED
+
+
+def test_an_unreadable_window_stops_reconciliation(respx_mock, store, tenant, slot, client, monkeypatch):
+    accepted_postiz_delivery(store, tenant, slot, monkeypatch, SATURDAY_IN_WINDOW - timedelta(days=3))
+    monkeypatch.setattr(shabbat, "check", lambda *args, **kwargs: shabbat.Verdict(
+        False, shabbat.Code.ERR_BAD_TZ, "unknown tz for Kyiv"))
+    report = tick(store, tenant, clock=lambda: SATURDAY_IN_WINDOW + timedelta(days=3), client=client)
+    assert report.reconciled == 0 and len(respx_mock.calls) == 0
+
+
+@pytest.mark.parametrize("crosses", [False, True])
+def test_window_opening_during_the_mirror_reads_creates_no_draft(
+        respx_mock, store, tenant, slot, client, monkeypatch, crosses):
+    channel = tenant.channels[0]
+    channel.publisher, channel.type, channel.external_id = "postiz", "ig", "int-1"
+    monkeypatch.setenv(channel.secret_ref, "fake-key")
+    monkeypatch.setenv("CF_POSTIZ_URL", "https://postiz.test")
+    start = window_start(tenant)
+    moment = [start - timedelta(hours=3)]
+    slot.at = moment[0] + timedelta(hours=1)  # planned, not due: only the mirror may touch it
+    store.add_slot(slot)
+    fake = FakePostiz(respx_mock, {"int-1": "instagram"}, moment[0])
+    if crosses:
+        crossing_read(monkeypatch, moment, start + timedelta(minutes=1), "content_hash")  # the slot hash before the gate
+    report = tick(store, tenant, clock=lambda: moment[0], client=client, mirror=True)
+    if not crosses:
+        assert report.mirror.synced == 1 and [p["state"] for p in fake.posts.values()] == ["DRAFT"]
+        return
+    assert fake.calls == [] and fake.posts == {}  # not one request of the mirror: no DRAFT created or updated
+    assert report.mirror.synced == 0

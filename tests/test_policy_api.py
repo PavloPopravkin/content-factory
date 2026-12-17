@@ -555,6 +555,44 @@ def test_a_channel_owned_by_a_legacy_engine_is_denied(world):
     assert "channel_owner:legacy_autopost" in world.reasons()
 
 
+# --- the window is asked LAST: a slow read must not carry an allow across its opening -----------------------------
+
+def slow_read_opens_the_window(monkeypatch, world, at):
+    """The history read of the live rules is slow: when it returns, the decision clock stands inside the window."""
+    original = Store.channel_attempts
+
+    def slow(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        world.clock.at = at
+        return result
+    monkeypatch.setattr(Store, "channel_attempts", slow)
+
+
+@pytest.mark.parametrize("crosses", [False, True])
+def test_a_reservation_is_denied_when_a_slow_read_crosses_the_window(store, tenant, tmp_path, monkeypatch, crosses):
+    start = window_of(tenant).start
+    world = build_world(store, tenant, tmp_path, now=start - timedelta(hours=3))
+    if not crosses:
+        assert world.reserve().status_code == 200  # the same call without the slow read is allowed
+        return
+    slow_read_opens_the_window(monkeypatch, world, start + timedelta(minutes=1))
+    assert "shabbat_window" in world.reasons()
+    assert world.attempts() == []  # no reservation: nothing may go out
+
+
+@pytest.mark.parametrize("crosses", [False, True])
+def test_a_step_is_denied_when_a_slow_read_crosses_the_window(store, tenant, tmp_path, monkeypatch, crosses):
+    start = window_of(tenant).start
+    world = build_world(store, tenant, tmp_path, now=start - timedelta(hours=3))
+    attempt = world.reserved()
+    if not crosses:
+        assert world.step(attempt, 1).status_code == 200
+        return
+    slow_read_opens_the_window(monkeypatch, world, start + timedelta(minutes=1))
+    assert "shabbat_window" in world.step_reasons(attempt, 1)
+    assert world.events()[-1]["verdict"] == "deny"
+
+
 # --- state that changes between the hash and the writer lock -----------------------------------------------------
 
 def race_in_settle(monkeypatch, change):
