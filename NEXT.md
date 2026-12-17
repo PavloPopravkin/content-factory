@@ -27,6 +27,8 @@
   - форк C4 `p10-c4` `e80d6d57` (от `p10-c2` `1351041d`): `compose.clean.yml`, роль ADMIN для `cft-web-user`, ревью Sol 2 круга, остаток в DEBT.
   - дальше: ветка `p10-int` в форке = `p10-c2` после ревью + `p10-c4` + `p10-c1`; `build.sh --port 4057` из клона bundle `p10-int`; C6 (Opus): README "Чистая установка" с метками блоков и `scripts/clean-install-check.sh`; C5 живой проход смотрителем по README; C7 голос; C8 второй взгляд Codex с чистым контекстом. Потом запись экрана для Штаба с честным временем.
   - рабочие копии: `~/www/.worktrees/postiz-cf-p10-c{1,2,4}`, `~/www/.worktrees/cf-p10-c{3a,3b,5}`; клон и work живой сборки C1 в `/var/tmp/cf-clean-c1` (удалить после C6).
+- 17.12 07:40 UTC найдено ревью `cf slot move` (Sol): прямой путь публикации планировщика (`tick` через `planner.admit`) не зовёт `shabbat.check` по местам тенанта; тенант с пустым `blackout` публикует в окне шабата через dry, Telegram, Meta. У `tenants/wwg` и `tenants/yourhelp` `blackout` не задан; их каналы сейчас идут через Postiz (guard проверяет) или legacy, живой утечки нет. Починка с TDD у Sonnet (`fix-shabbat-direct`), ревью Sol и Fable, выше очереди. Там же: гонка `Store.revise` с началом доставки и маскирование токенов в `cf status` (`p10-c6`).
+- C6 17.12: README "Clean install (second tenant)" 13 блоков и `scripts/clean-install-check.sh` (`p10-c6` `0273d2a`, `cf slot move` `a36256d`), тесты 26 passed. Заглушка Telegram получила `sendPhoto` (форк `p10-fake` `a00a0b7a`). Интеграция `p10-int` у Opus.
 - доказательство: C0 `/tmp/claude-1003/s/634314082889/scratchpad/c0.out`.
 
 ## Предложено
