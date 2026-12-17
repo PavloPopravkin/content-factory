@@ -261,7 +261,7 @@ host_problem() {
     echo "the Docker daemon at $DOCKER_SOCK does not answer: $(tail_of "$info")"; return
   fi
   # Rootless is a security option of the daemon (name=rootless), not a word in its data path.
-  [[ ,${info#*|}, != *,name=rootless,* ]] ||
+  [[ ,${info##*|}, != *,name=rootless,* ]] ||   # the options follow the LAST "|": the data path may hold one
     { echo "the Docker daemon at $DOCKER_SOCK is rootless, the install needs rootful Docker"; return; }
   clean_docker compose version >/dev/null 2>&1 </dev/null || { echo "docker compose v2 is missing"; return; }
   clean_docker buildx version >/dev/null 2>&1 </dev/null || { echo "docker buildx is missing"; return; }
@@ -411,7 +411,7 @@ def missing(value):
 
 
 # An ID that is absent on either side is no match: "None" must never equal "None".
-if missing(sent[0].get("message_id")):
+if missing(sent[0].get("message_id")) or not str(sent[0].get("message_id")).strip().isdigit():
     fail("check-receipts", "the receipt in the stub has no message_id")
 message = str(sent[0]["message_id"])
 # The post of kolos carries a photo: the stub must have taken it through sendPhoto, not a text-only sendMessage.

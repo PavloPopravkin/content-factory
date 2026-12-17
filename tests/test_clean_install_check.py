@@ -165,6 +165,8 @@ GOOD_SOURCE = "https://example.org/r.git"
     f"ssh://git:{SECRET}@example.org/r.git",
     f"https://example.org/r.git?access_token={SECRET}",
     f"https://example.org/r.git#{SECRET}",
+    f"ftp://{SECRET}@example.org/r.git",
+    f"git://{SECRET}@example.org/r.git",
 ])
 @pytest.mark.parametrize("which", ["CF_FACTORY_SRC", "CF_POSTIZ_SRC"])
 def test_block_one_refuses_a_url_with_credentials_and_writes_nothing(blocks, tmp_path, url, which):
@@ -410,6 +412,8 @@ def test_block_twelve_passes_on_the_good_run(blocks, tmp_path):
     ("demo rows", receipts(), {"demo": 1}, "tenant demo has 1 Postiz rows"),
     ("receipt of another publication", receipts(), {"release": "99"}, "is not the receipt's message_id"),
     ("text instead of the photo", receipts(method="sendMessage"), {}, "expected 'sendPhoto'"),
+    ("message_id that is not a number", {"provider_posts": 1, "receipts": [
+        {"chat_id": -100, "method": "sendPhoto", "message_id": "None"}]}, {"release": None}, "exactly one receipt"),
 ])
 def test_block_twelve_fails_when_a_claim_does_not_hold(blocks, tmp_path, name, got, db, message):
     result = receipt_block(blocks, tmp_path, got, **db)
@@ -590,6 +594,8 @@ def test_the_preflight_names_the_docker_problem(host):
     assert "is rootless, the install needs rootful Docker" in host.problem()
     host.docker(info="/srv/rootless-migration/docker|name=seccomp,profile=builtin")
     assert "rootless" not in host.problem()
+    host.docker(info="/srv/data|volume/docker|name=rootless")
+    assert "is rootless, the install needs rootful Docker" in host.problem()
     host.docker(compose=False)
     assert host.problem() == "docker compose v2 is missing"
     host.docker(buildx=False)

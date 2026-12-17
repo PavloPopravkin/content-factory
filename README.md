@@ -92,14 +92,15 @@ helper of your own git config, or hand over a bundle file.
 : "${CF_FACTORY_SRC:?set CF_FACTORY_SRC to a git URL or bundle of content-factory}"
 : "${CF_POSTIZ_SRC:?set CF_POSTIZ_SRC to a git URL or bundle of the postiz-cf fork}"
 # Credentials in a URL would be written to cf-clean.rc and printed below: refuse before anything is written.
-# Refused: a password (user:pass@) in any URL; any user (a token often sits there), query or fragment in an http(s)
-# URL. A user name alone over ssh, git+ssh, ssh+git or file (git@host) carries no secret and passes.
+# Refused: a password (user:pass@) in any URL; a user name in any URL but ssh, git+ssh, ssh+git and file (git@host
+# carries no secret there; in http(s), ftp and others a token often sits in it); a query or fragment in any URL but file.
 for var in CF_FACTORY_SRC CF_POSTIZ_SRC; do
   src=${!var}
   if [[ $src =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*@)? ]]; then
     scheme=${BASH_REMATCH[1],,} userinfo=${BASH_REMATCH[2]}
-    if [[ $userinfo == *:* ]] || { [[ $scheme == http || $scheme == https ]] &&
-                                    { [[ -n $userinfo ]] || [[ $src == *[?#]* ]]; }; }; then
+    case $scheme in ssh|git+ssh|ssh+git|file) user_ok=1 ;; *) user_ok=0 ;; esac
+    if [[ $userinfo == *:* ]] || { [[ -n $userinfo ]] && ((!user_ok)); } ||
+       { [[ $scheme != file ]] && [[ $src == *[?#]* ]]; }; then
       echo "$var holds credentials in the URL. Use a git credential helper or a bundle file instead." >&2
       exit 1
     fi
@@ -465,7 +466,7 @@ import sys
 
 db, slot = sys.argv[1:3]
 sent = json.loads(os.environ["RECEIPTS"]).get("receipts") or []
-if len(sent) != 1 or sent[0].get("message_id") in (None, ""):
+if len(sent) != 1 or not str(sent[0].get("message_id", "")).isdigit():  # a Telegram message ID is a number
     sys.exit(f"expected exactly one receipt with a message_id in the stub, found {len(sent)}: {sent}")
 if sent[0].get("method") != "sendPhoto":  # the post of kolos carries a photo
     sys.exit(f"the receipt was made by {sent[0].get('method')!r}, expected 'sendPhoto'")
