@@ -442,6 +442,9 @@ def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
             typer.echo(f"{slot.id} {slot.at.isoformat()} {slot.kind} v{slot.version} "
                        f"approved={slot.approved_version} cancelled={slot.cancelled} missed={slot.missed} {states}")
             for delivery in deliveries:
+                if delivery.external_ids:
+                    ids = json.dumps(delivery.external_ids, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    typer.echo(f"  {delivery.channel_id}: external_ids={ids}")
                 if delivery.error:
                     typer.echo(f"  {delivery.channel_id}: {delivery.error}")
                 if delivery.next_attempt_at:

@@ -52,6 +52,7 @@ def test_quick_start_cli(tmp_path, monkeypatch):
     assert repeat.exit_code == 0 and "published=0" in repeat.output and "skipped=1" in repeat.output
     status = invoke(tmp_path, "status", "--tenant", "demo")
     assert status.exit_code == 0 and "demo-feed=published" in status.output
+    assert '  demo-feed: external_ids={"dry_id":' in status.output
     assert invoke(tmp_path, "slot", "cancel", slot_id, "--tenant", "demo").exit_code == 0
     with Store(tmp_path / "db.sqlite3") as store:
         assert store.get_slot("demo", slot_id).cancelled
