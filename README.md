@@ -126,7 +126,6 @@ as a thin layer over the public `ghcr.io/gitroomhq/postiz-app:v2.26.0`. Peak dis
 <!-- clean-install:3 -->
 ```bash
 . ./cf-clean.rc
-# Fork detail not final: build.sh comes from fork branch p10-c1; the install bundle is the integration branch with it.
 mkdir -p "$work/build"
 (cd "$postiz" && deploy/stand/build.sh --port "$CFT_PORT" --tag "$postiz_image" --work "$work/build" \
   ${CF_DIST_CACHE:+--dist-cache "$CF_DIST_CACHE"})
@@ -160,8 +159,6 @@ on `127.0.0.1:4007`, the production snapshot is skipped.
 <!-- clean-install:5 -->
 ```bash
 . ./cf-clean.rc
-# Fork detail not final: --project, --port, --postiz-image, objects.json and --teardown come from fork branch p10-c2
-# (review open).
 (cd "$postiz" && CFT_STAND_SUBNET="$CFT_STAND_SUBNET" CFT_GATEWAY_SUBNET="$CFT_GATEWAY_SUBNET" \
   deploy/stand/reset.sh "$state" --project "$project" --port "$CFT_PORT" \
   --postiz-image "$postiz_image" --factory-src "$factory" --apply)
@@ -217,9 +214,10 @@ the Postiz web user is an organization admin linked to that member.
 <!-- clean-install:7 -->
 ```bash
 . ./cf-clean.rc
-# Fork detail not final: the overlay and gateway.clean.conf come from fork branch p10-c4.
 clean config -q
 clean up -d --no-build --pull never --wait --wait-timeout 300
+# The up recreated stand containers and added the overlay's: record the project's IDs again for the teardown.
+(cd "$postiz" && deploy/stand/reset.sh --record "$state" --apply)
 test "$(curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CFT_PORT/api/")" = 200
 test "$(curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CFT_PORT/sim")" = 200
 curl -sS -o /dev/null -D - "http://127.0.0.1:$CFT_PORT/cf/plan" | grep -i "frame-ancestors 'self'" >/dev/null
@@ -343,9 +341,6 @@ past the slot's time.
 <!-- clean-install:11 -->
 ```bash
 . ./cf-clean.rc
-# Fork detail not final: a post with one photo goes out through sendPhoto (Postiz telegram.provider.ts), and the
-# fake provider of fork branch p10-c4 answers sendMessage and sendMediaGroup only. Until the fake takes sendPhoto,
-# the delivery ends failed here.
 "$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" <<'PY'
 import sqlite3
 import sys
@@ -426,9 +421,7 @@ install directory stay; remove the directory yourself.
 <!-- clean-install:13 -->
 ```bash
 . ./cf-clean.rc
-# Fork detail not final (p10-c2, 48ad7941): the record holds what reset.sh started. The overlay recreated several of
-# those containers and added cft-bot, cft-stt and cft-tick, so this teardown refuses until the fork records the overlay
-# too. The way out then is the fork's own stop of the overlay, which removes only this project: clean down -v
+# Removes exactly the IDs recorded in block 7, never by label or name; a dry run first prints what it will remove.
 (cd "$postiz" && deploy/stand/reset.sh --teardown "$state")
 (cd "$postiz" && deploy/stand/reset.sh --teardown "$state" --apply)
 ```

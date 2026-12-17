@@ -510,7 +510,17 @@ main() {
   }
   teardown() {
     [[ -f $root/state/objects.json ]] || { say "nothing recorded, nothing to tear down"; return 0; }
-    run_step ${#STEPS[@]}
+    run_step ${#STEPS[@]} || return 1
+    # The teardown block exits 0: the project must also be empty and the port free.
+    local left
+    left="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | wc -l) containers,"
+    left+=" $(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l) volumes,"
+    left+=" $(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l) networks"
+    if [[ $left != "0 containers, 0 volumes, 0 networks" ]] || [[ -n $(ss -Hltn "sport = :$port") ]]; then
+      failed_reason="after the teardown $PROJECT still has $left; port $port: $(ss -Hltn "sport = :$port" | wc -l) listeners"
+      return 1
+    fi
+    say "teardown: $PROJECT empty, port $port free"
   }
   finish_fail() {
     result_fail "$failed_step" "$failed_reason"
