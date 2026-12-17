@@ -163,6 +163,8 @@ GOOD_SOURCE = "https://example.org/r.git"
     f"https://{SECRET}@example.org/r.git",
     f"http://u:{SECRET}@example.org/r.git",
     f"ssh://git:{SECRET}@example.org/r.git",
+    f"https://example.org/r.git?access_token={SECRET}",
+    f"https://example.org/r.git#{SECRET}",
 ])
 @pytest.mark.parametrize("which", ["CF_FACTORY_SRC", "CF_POSTIZ_SRC"])
 def test_block_one_refuses_a_url_with_credentials_and_writes_nothing(blocks, tmp_path, url, which):
@@ -181,6 +183,9 @@ def test_block_one_refuses_a_url_with_credentials_and_writes_nothing(blocks, tmp
     "https://example.org/path/a@b.git",
     "/var/tmp/postiz-cf.bundle",
     "file:///var/tmp/postiz-cf.bundle",
+    "git+ssh://git@example.org/r.git",
+    "ssh+git://git@example.org/r.git",
+    "file://someone@localhost/var/tmp/postiz-cf.bundle",
 ])
 def test_block_one_accepts_urls_without_a_secret(blocks, tmp_path, url):
     result = run_block(blocks / "1.sh", tmp_path, {"CF_FACTORY_SRC": url, "CF_POSTIZ_SRC": GOOD_SOURCE})
@@ -316,14 +321,14 @@ def test_the_batch_finished_phrase_is_still_what_the_bot_says():
 
 # --- block 11: the DRAFT row is required next to `published` -------------------------------------------------------
 
-def slot_db(path, *, version=2, approved=2, approvals=(("admin", 2),), demo=0, drafts=(), deliveries=()):
+def slot_db(path, *, version=2, approved=2, approvals=(("admin", 2),), demo=0, drafts=(), deliveries=(), release="1"):
     con = sqlite3.connect(path)
     con.executescript("""
         CREATE TABLE slot(tenant_slug, id, version, approved_version, at);
         CREATE TABLE event_log(tenant_slug, slot_id, event, details, at);
         CREATE TABLE postiz_draft(tenant_slug, slot_id, post_id);
         CREATE TABLE postiz_post(tenant_slug, slot_id, post_id);
-        CREATE TABLE delivery(tenant_slug, slot_id, state, error, created_at);
+        CREATE TABLE delivery(tenant_slug, slot_id, state, error, created_at, external_ids);
     """)
     con.execute("INSERT INTO slot VALUES('kolos','slot1',?,?,'2026-12-15T10:05:00+00:00')", (version, approved))
     for number, (via, at_version) in enumerate(approvals):
@@ -332,7 +337,8 @@ def slot_db(path, *, version=2, approved=2, approvals=(("admin", 2),), demo=0, d
     for post_id in drafts:
         con.execute("INSERT INTO postiz_draft VALUES('kolos','slot1',?)", (post_id,))
     for state in deliveries:
-        con.execute("INSERT INTO delivery VALUES('kolos','slot1',?,NULL,'2026-12-15T10:05:10+00:00')", (state,))
+        con.execute("INSERT INTO delivery VALUES('kolos','slot1',?,NULL,'2026-12-15T10:05:10+00:00',?)",
+                    (state, json.dumps({"release_id": release})))
     for _ in range(demo):
         con.execute("INSERT INTO postiz_draft VALUES('demo','slot9','d1')")
     con.commit()
@@ -368,6 +374,7 @@ def receipt_block(blocks, tmp_path, receipts, **db):
     """Block 12 whole, with `clean exec` answering `receipts` and the install's database built by slot_db."""
     state = tmp_path / "state"
     (state / "factory-data").mkdir(parents=True)
+    db.setdefault("deliveries", ["published"])
     slot_db(state / "factory-data/factory.sqlite3", **db)
     (tmp_path / "venv/bin").mkdir(parents=True)
     (tmp_path / "venv/bin/python").symlink_to(sys.executable)
@@ -400,6 +407,7 @@ def test_block_twelve_passes_on_the_good_run(blocks, tmp_path):
     ("slot moved after the approval", receipts(), {"version": 3, "approved": 2}, "current version"),
     ("no approval at all", receipts(), {"approvals": []}, "via=admin"),
     ("demo rows", receipts(), {"demo": 1}, "tenant demo has 1 Postiz rows"),
+    ("receipt of another publication", receipts(), {"release": "99"}, "is not the receipt's message_id"),
 ])
 def test_block_twelve_fails_when_a_claim_does_not_hold(blocks, tmp_path, name, got, db, message):
     result = receipt_block(blocks, tmp_path, got, **db)
@@ -578,6 +586,8 @@ def test_the_preflight_names_the_docker_problem(host):
     assert "does not answer: Cannot connect" in host.problem()
     host.docker(info="/home/u/.local/share/docker|name=seccomp,name=rootless")
     assert "is rootless, the install needs rootful Docker" in host.problem()
+    host.docker(info="/srv/rootless-migration/docker|name=seccomp,profile=builtin")
+    assert "rootless" not in host.problem()
     host.docker(compose=False)
     assert host.problem() == "docker compose v2 is missing"
     host.docker(buildx=False)

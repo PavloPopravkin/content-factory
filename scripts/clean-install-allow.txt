@@ -73,6 +73,7 @@ postiz deploy/stand/fake/test_telegram_fake.py heavy = jpeg_header(
 postiz deploy/stand/demo/*
 postiz deploy/README.md heavy docker build
 postiz deploy/README.md heavy docker compose
+postiz deploy/README.md heavy "${stand[@]}" up
 postiz deploy/README.md heavy $demo up
 postiz deploy/README.md heavy $cfs up
 postiz deploy/README.md --factory-src ~/www/content-factory

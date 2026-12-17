@@ -260,7 +260,9 @@ host_problem() {
   if ! info=$(clean_docker info --format '{{.DockerRootDir}}|{{join .SecurityOptions ","}}' 2>&1 </dev/null); then
     echo "the Docker daemon at $DOCKER_SOCK does not answer: $(tail_of "$info")"; return
   fi
-  [[ $info != *rootless* ]] || { echo "the Docker daemon at $DOCKER_SOCK is rootless, the install needs rootful Docker"; return; }
+  # Rootless is a security option of the daemon (name=rootless), not a word in its data path.
+  [[ ,${info#*|}, != *,name=rootless,* ]] ||
+    { echo "the Docker daemon at $DOCKER_SOCK is rootless, the install needs rootful Docker"; return; }
   clean_docker compose version >/dev/null 2>&1 </dev/null || { echo "docker compose v2 is missing"; return; }
   clean_docker buildx version >/dev/null 2>&1 </dev/null || { echo "docker buildx is missing"; return; }
   env -i PATH="$CLEAN_PATH" python3 -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 12))' \

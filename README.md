@@ -92,12 +92,17 @@ helper of your own git config, or hand over a bundle file.
 : "${CF_FACTORY_SRC:?set CF_FACTORY_SRC to a git URL or bundle of content-factory}"
 : "${CF_POSTIZ_SRC:?set CF_POSTIZ_SRC to a git URL or bundle of the postiz-cf fork}"
 # Credentials in a URL would be written to cf-clean.rc and printed below: refuse before anything is written.
-# (ssh://git@host/... carries a user name only, no secret; any other user@ or user:pass@ in a URL is refused.)
-url_re='^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)@'
+# Refused: a password (user:pass@) in any URL; any user (a token often sits there), query or fragment in an http(s)
+# URL. A user name alone over ssh, git+ssh, ssh+git or file (git@host) carries no secret and passes.
 for var in CF_FACTORY_SRC CF_POSTIZ_SRC; do
-  if [[ ${!var} =~ $url_re ]] && { [[ ${BASH_REMATCH[1]} != ssh ]] || [[ ${BASH_REMATCH[2]} == *:* ]]; }; then
-    echo "$var holds credentials in the URL. Use a git credential helper or a bundle file instead." >&2
-    exit 1
+  src=${!var}
+  if [[ $src =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*@)? ]]; then
+    scheme=${BASH_REMATCH[1],,} userinfo=${BASH_REMATCH[2]}
+    if [[ $userinfo == *:* ]] || { [[ $scheme == http || $scheme == https ]] &&
+                                    { [[ -n $userinfo ]] || [[ $src == *[?#]* ]]; }; }; then
+      echo "$var holds credentials in the URL. Use a git credential helper or a bundle file instead." >&2
+      exit 1
+    fi
   fi
 done
 root=$PWD
@@ -400,7 +405,7 @@ def row(sql):
         con.close()
 
 
-DRAFT = "SELECT post_id FROM postiz_draft WHERE tenant_slug='kolos' AND slot_id=? AND post_id IS NOT NULL"
+DRAFT = "SELECT post_id FROM postiz_draft WHERE tenant_slug='kolos' AND slot_id=? AND post_id IS NOT NULL AND post_id != ''"
 at = datetime.fromisoformat(row("SELECT at FROM slot WHERE tenant_slug='kolos' AND id=?")[0])
 deadline = time.monotonic() + max(0, (at - datetime.now(timezone.utc)).total_seconds()) + 600
 draft = None
@@ -463,6 +468,11 @@ sent = json.loads(os.environ["RECEIPTS"]).get("receipts") or []
 if len(sent) != 1 or sent[0].get("message_id") in (None, ""):
     sys.exit(f"expected exactly one receipt with a message_id in the stub, found {len(sent)}: {sent}")
 con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+# The receipt is the one of this slot: its delivery's release_id is the stub's message ID.
+releases = [json.loads(ids or "{}").get("release_id") for (ids,) in con.execute(
+    "SELECT external_ids FROM delivery WHERE tenant_slug='kolos' AND slot_id=?", (slot,))]
+if [str(r) for r in releases] != [str(sent[0]["message_id"])]:
+    sys.exit(f"the slot's delivery release_id {releases} is not the receipt's message_id {sent[0]['message_id']}")
 current = con.execute("SELECT version, approved_version FROM slot WHERE tenant_slug='kolos' AND id=?", (slot,)).fetchone()
 approvals = con.execute("""SELECT at, json_extract(details, '$.via'), json_extract(details, '$.version'),
                                   json_extract(details, '$.actor')
