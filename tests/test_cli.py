@@ -341,3 +341,14 @@ def test_shadow_entry_restores_the_admin_link_after_a_refresh(tmp_path):
         missing = subprocess.run(["sh", str(ROOT / "deploy/shadow/entry.sh")], capture_output=True, text=True,
                                  env={**env, name: ""})
         assert missing.returncode != 0 and name in missing.stderr
+
+
+def test_status_receipt_view_hides_sessions_and_unknown_nested_fields():
+    from content_factory.receipt_view import safe_receipt
+    shown, hidden = safe_receipt({
+        "post_id": "p1", "session_id": "SYNTH-SESSION",
+        "containers": [{"id": "c1", "upload_url": "https://u.example/x?sig=1", "auth_hint": "SYNTH-AUTH", "note": "SYNTH-NOTE"}],
+    })
+    text = repr(shown)
+    assert shown["post_id"] == "p1" and "c1" in text
+    assert "SYNTH-SESSION" not in text and "SYNTH-AUTH" not in text and "SYNTH-NOTE" not in text and "sig=1" not in text
