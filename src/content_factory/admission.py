@@ -34,9 +34,9 @@ from . import guard_journal
 from .config import Tenant
 from .guard_journal import LEASE, STEP_OF_METHOD
 from .models import ActivePublisher, Asset, Kind, Model, Slot, new_id
-from .planner import admit as plan_admit
+from .planner import admit as plan_admit, shabbat_violations
 from .publishers.postiz import PROMOTION_REJECTED, PROMOTION_STAGES, PROVIDERS
-from .shabbat import Code, Verdict, check as shabbat_check
+from .shabbat import check as shabbat_check
 from .storage import Store, media_digest, payload_hash, utc_text
 
 PLATFORM_KEY_ID = "platform"
@@ -266,22 +266,6 @@ def entry_path(post: PostFacts | None) -> str:
     return method if method in ENTRY_PATHS else "unknown"
 
 
-def _shabbat_reasons(verdict: Verdict) -> list[str]:
-    """Stable codes from docs/automation-inventory.md CF-5. A computation error is told apart from a real Shabbat."""
-    if verdict.is_error:
-        return ["shabbat_unknown", f"shabbat_error:{verdict.code.value}"]
-    return ["shabbat_deadline" if verdict.code == Code.SEND_DEADLINE else "shabbat_window"]
-
-
-def _shabbat(now: datetime, tenant: Tenant, step: str, media: Sequence[Asset]) -> list[str]:
-    # The send lead covers a transfer that may end after the window opens, so it applies to the reservation of
-    # `send` AND to every step of it (a later album item uploads again). `finalize` publishes what an earlier send
-    # uploaded: only the window holds it.
-    lead = None if step != "send" or not media else "video" if any(a.kind == "video" for a in media) else "photo"
-    verdict = shabbat_check(now, tenant.shabbat_locations, lead)
-    return [] if verdict.allowed else _shabbat_reasons(verdict)
-
-
 def _owner_reasons(store: Store, tenant: str, channel_id: str) -> list[str]:
     owner = store.active_publisher(tenant, channel_id)
     return [] if owner == ActivePublisher.FACTORY else [f"channel_owner:{owner.value}"]
@@ -303,7 +287,7 @@ def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, post_
         if (not isinstance(ids, dict) or ids.get("post_id") != post_id or ids.get("stage") not in PROMOTION_STAGES
                 or ids.get(PROMOTION_REJECTED, False) is not False):
             reasons.append("promotion_unproven")
-    reasons += _shabbat(now, tenant, step, media)
+    reasons += shabbat_violations(now, tenant, step, media)
     reasons += _owner_reasons(store, tenant.slug, channel_id)
     candidate = slot.model_copy(update={"at": now, "channel_ids": [channel_id]})
     reasons += [f"policy:{v}" for v in plan_admit(candidate, tenant, store.history(tenant.slug),
@@ -538,7 +522,7 @@ def decide_context(store: Store, tenants: Sequence[Tenant], request: ContextRequ
             reasons = [] if is_connect_call(request) else ["connect_method_disabled"]
             if key_id != PLATFORM_KEY_ID:
                 reasons.append("connect_needs_platform_key")  # an organisation key speaks only inside its attempts
-            reasons += [] if verdict.allowed else _shabbat_reasons(verdict)
+            reasons += verdict.reasons
         else:
             reasons = [f"unclassified_method:{request.method or 'unknown'}"[:128]]
         _record(store, tenant_slug=None, org=key_id, post_id="", slot_id=None, path="unknown", step=request.context,
@@ -574,9 +558,7 @@ def decide_automation(store: Store, tenants: Mapping[str, Tenant], everyone: Seq
     if not reasons:
         locations = (tenant.shabbat_locations if tenant is not None
                      else [place for owner in everyone for place in owner.shabbat_locations])
-        verdict = shabbat_check(now, locations)
-        if not verdict.allowed:
-            reasons = _shabbat_reasons(verdict)
+        reasons = shabbat_check(now, locations).reasons
     if reasons:
         with store.db:
             _record(store, tenant_slug=tenant.slug if tenant is not None else None, org=key_id, post_id="",

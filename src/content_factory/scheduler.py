@@ -11,7 +11,7 @@ import httpx
 from . import admission, guard_journal, shabbat
 from .config import Channel, Tenant
 from .models import ActivePublisher, Asset, Delivery, Result, Slot, State, is_imported_delivery_key
-from .planner import admit, blackout_violations
+from .planner import admit, blackout_violations, shabbat_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError, PublishRejected
 from .publishers.postiz import DraftRef, PROMOTION_REJECTED, PROMOTION_STAGES, STAGE_VERIFIED, guard_doubt_error, minute
@@ -518,6 +518,14 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         or fresh.media_ids != slot.media_ids or set(fresh.channel_ids) != set(slot.channel_ids)
                         or (fingerprint is not None and store.content_hash(fresh) != fingerprint)):
                     raise PolicyBlocked("slot content changed during submission")
+                # The platform window is not a tenant blackout: it holds with `schedule.blackout: []`, and a window
+                # that cannot be computed denies. Every request of every adapter passes here (MANIFEST: Shabbat,
+                # approval and limits before every publishing HTTP request), so this is also the selection gate that
+                # runs before the delivery fence: a deny writes no delivery and builds no adapter. The media of the
+                # fresh slot set the send lead (a transfer may end after the window opens).
+                closed = shabbat_violations(clock(), tenant, "send", store.media(fresh))
+                if closed:
+                    raise PolicyBlocked(", ".join(closed))
                 if clock() - fresh.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
                     raise PolicyBlocked("maximum lateness exceeded")
                 candidate = fresh.model_copy(update={"at": clock(), "channel_ids": [channel_id]})

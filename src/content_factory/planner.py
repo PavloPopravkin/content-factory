@@ -1,8 +1,10 @@
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from . import shabbat
 from .config import SunsetShabbat, Tenant, WeeklyBlackout
-from .models import Kind, Slot
+from .models import Asset, Kind, Slot
 from .solar import sunset
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -39,6 +41,17 @@ def blackout_violations(at: datetime, tenant: Tenant) -> list[str]:
                         < end + timedelta(minutes=rule.margin_after_min)):
                     return ["blackout: sunset_shabbat"]
     return []
+
+
+def shabbat_violations(at: datetime, tenant: Tenant, step: str, media: Sequence[Asset]) -> list[str]:
+    """The platform Shabbat window for one request that publishes, as stable codes (`Verdict.reasons`); [] = allowed.
+
+    This is not a tenant rule: no tenant config narrows it, and an unreadable window denies. The send lead covers a
+    transfer that may end after the window opens, so it applies to the reservation of `send` AND to every step of it
+    (a later album item uploads again). `finalize` publishes what an earlier send uploaded: only the window holds it.
+    Every gate before a publishing request asks this one function: the scheduler's send gate and the Postiz guard."""
+    lead = None if step != "send" or not media else "video" if any(a.kind == "video" for a in media) else "photo"
+    return shabbat.check(at, tenant.shabbat_locations, lead).reasons
 
 
 def admit(slot: Slot, tenant: Tenant, existing: list[Slot], *,

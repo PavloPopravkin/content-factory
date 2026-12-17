@@ -134,6 +134,16 @@ class Verdict:
     def is_error(self) -> bool:
         return self.code.value.startswith("error_")
 
+    @property
+    def reasons(self) -> list[str]:
+        """Stable deny codes of docs/automation-inventory.md CF-5, empty when allowed. A computation error is told
+        apart from a real Shabbat. The one mapping every gate of the platform uses."""
+        if self.allowed:
+            return []
+        if self.is_error:
+            return ["shabbat_unknown", f"shabbat_error:{self.code.value}"]
+        return ["shabbat_deadline" if self.code == Code.SEND_DEADLINE else "shabbat_window"]
+
     def as_dict(self) -> dict[str, Any]:
         window = None if self.window is None else {
             "start": _iso(self.window.start), "end": _iso(self.window.end), "locations": list(self.window.names)}

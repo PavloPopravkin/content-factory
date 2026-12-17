@@ -3,10 +3,26 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from content_factory import shabbat
 from content_factory.config import SunsetShabbat, WeeklyBlackout
 from content_factory.models import Kind
-from content_factory.planner import admit, blackout_violations
+from content_factory.planner import admit, blackout_violations, shabbat_violations
 from content_factory.solar import sunset
+
+
+def test_shabbat_violations_are_stable_codes_with_the_send_lead(tenant, photo, video):
+    # One function for every gate before a publishing request (scheduler send gate, Postiz guard).
+    start = shabbat.check(datetime(2026, 10, 23, 6, tzinfo=timezone.utc), tenant.shabbat_locations).window.start
+    ten_before = start - timedelta(minutes=10)
+    assert tenant.schedule.blackout == []                                       # no tenant rule is involved
+    assert shabbat_violations(ten_before, tenant, "send", []) == []             # no upload: lead 0
+    assert shabbat_violations(ten_before, tenant, "send", [photo]) == ["shabbat_deadline"]
+    assert shabbat_violations(start - timedelta(minutes=50), tenant, "send", [video]) == ["shabbat_deadline"]
+    assert shabbat_violations(start - timedelta(minutes=50), tenant, "send", [photo]) == []
+    assert shabbat_violations(ten_before, tenant, "finalize", [photo]) == []    # finalize: only the window holds it
+    assert shabbat_violations(start, tenant, "finalize", [photo]) == ["shabbat_window"]
+    assert shabbat_violations(start.replace(tzinfo=None), tenant, "send", []) == [
+        "shabbat_unknown", "shabbat_error:error_naive_time"]                    # unreadable window denies
 
 
 def test_admitted_is_pure(tenant, slot):

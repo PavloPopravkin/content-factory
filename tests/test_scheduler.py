@@ -1,8 +1,9 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
+from content_factory import shabbat
 from content_factory.config import WeeklyBlackout
 from content_factory.models import Kind, Result, State
 from content_factory.publishers.dry import DryPublisher
@@ -272,3 +273,114 @@ def test_reconciliation_obeys_blackout(respx_mock, store, tenant, slot, client, 
     report = tick(store, tenant, clock=lambda: datetime.fromisoformat("2026-10-23T16:00:00+03:00"), client=client)
     assert report.reconciled == 0 and len(respx_mock.calls) == 0
     assert store.deliveries(tenant.slug)[0].state == State.ACCEPTED
+
+
+# --- the platform Shabbat window on the direct publish path ----------------------------------------------------------
+# The conftest tenant has `schedule.blackout == []` and the Kyiv place: only the platform window can stop it.
+
+SATURDAY_IN_WINDOW = datetime(2026, 10, 24, 10, tzinfo=timezone.utc)
+
+
+def use_publisher(tenant, monkeypatch, name):
+    channel = tenant.channels[0]
+    if name == "dry":
+        return
+    channel.publisher = name
+    if name == "meta":
+        channel.type, channel.external_id = "fb_page", "page"
+    monkeypatch.setenv(channel.secret_ref, "fake-token")
+
+
+def window_start(tenant):
+    """First denied instant of the window of Friday 2026-10-23: the Spain envelope opens before Kyiv."""
+    verdict = shabbat.check(datetime(2026, 10, 23, 6, tzinfo=timezone.utc), tenant.shabbat_locations)
+    assert verdict.allowed and verdict.window is not None
+    return verdict.window.start
+
+
+class Spy:
+    """A factory that counts the adapters built; a denied tick must not build one."""
+    def __init__(self):
+        self.built, self.lines = [], []
+
+    def __call__(self, channel, session, gate, checkpoint):
+        self.built.append(channel.id)
+        return publisher_for(channel, session, gate, checkpoint)
+
+
+@pytest.mark.parametrize("publisher", ["dry", "telegram", "meta"])
+def test_shabbat_window_denies_a_direct_publish_without_any_tenant_blackout(
+        respx_mock, store, tenant, slot, client, monkeypatch, publisher):
+    use_publisher(tenant, monkeypatch, publisher)
+    assert tenant.schedule.blackout == [] and tenant.shabbat_locations
+    assert shabbat.check(SATURDAY_IN_WINDOW, tenant.shabbat_locations).code == shabbat.Code.IN_WINDOW
+    provider = respx_mock.route().respond(200, json={"ok": True, "result": {"message_id": 1}, "id": "1"})
+    slot.at = SATURDAY_IN_WINDOW
+    store.add_slot(slot)
+    spy = Spy()
+    report = tick(store, tenant, clock=lambda: SATURDAY_IN_WINDOW, client=client, factory=spy, emit=spy.lines.append)
+    assert (report.blocked, report.published, report.failed, report.unknown) == (1, 0, 0, 0)
+    assert spy.built == [] and provider.call_count == 0
+    assert store.deliveries(tenant.slug) == []
+    assert spy.lines == [f"blocked {slot.id}/{slot.channel_ids[0]}: shabbat_window"]
+
+
+@pytest.mark.parametrize("media,minutes_before_window,reason", [
+    (None, 10, None),                  # nothing to upload: lead 0, the window is still ahead
+    ("photo", 20, None),               # 15 minute photo lead not reached
+    ("photo", 10, "shabbat_deadline"),
+    ("video", 70, None),               # 60 minute video lead not reached
+    ("video", 50, "shabbat_deadline"),
+])
+def test_send_lead_of_the_media_applies_before_the_window_opens(
+        store, tenant, slot, photo, video, client, media, minutes_before_window, reason):
+    moment = window_start(tenant) - timedelta(minutes=minutes_before_window)
+    if media:
+        asset = {"photo": photo, "video": video}[media]
+        store.add_asset(asset)
+        slot.media_ids = [asset.id]
+    assert shabbat.check(moment, tenant.shabbat_locations, media).allowed is (reason is None)
+    slot.at = moment
+    store.add_slot(slot)
+    spy = Spy()
+    report = tick(store, tenant, clock=lambda: moment, client=client, factory=spy, emit=spy.lines.append)
+    if reason is None:
+        assert (report.published, report.blocked) == (1, 0)
+    else:
+        assert (report.published, report.blocked) == (0, 1)
+        assert spy.built == [] and store.deliveries(tenant.slug) == []
+        assert spy.lines == [f"blocked {slot.id}/{slot.channel_ids[0]}: {reason}"]
+
+
+def test_an_unreadable_shabbat_window_denies(store, tenant, slot, now, client, monkeypatch):
+    monkeypatch.setattr(shabbat, "check", lambda *args, **kwargs: shabbat.Verdict(
+        False, shabbat.Code.ERR_BAD_TZ, "unknown tz for Kyiv"))
+    store.add_slot(slot)
+    spy = Spy()
+    report = tick(store, tenant, clock=lambda: now, client=client, factory=spy, emit=spy.lines.append)
+    assert (report.blocked, report.published) == (1, 0)
+    assert spy.built == [] and store.deliveries(tenant.slug) == []
+    assert spy.lines == [f"blocked {slot.id}/{slot.channel_ids[0]}: shabbat_unknown, shabbat_error:error_bad_tz"]
+
+
+def test_window_opening_between_meta_steps_stops_the_next_request(
+        respx_mock, store, tenant, slot, photo, client, monkeypatch):
+    use_publisher(tenant, monkeypatch, "meta")
+    tenant.schedule.max_lateness_minutes = 240  # only the window may stop the second request
+    moment = [window_start(tenant) - timedelta(minutes=40)]
+    slot.at = moment[0]
+    slot.media_ids = [photo.id]
+    store.add_asset(photo)
+    store.add_slot(slot)
+
+    def response(request):
+        moment[0] += timedelta(minutes=50)  # the upload ends inside the window
+        return httpx.Response(200, json={"id": "uploaded-photo"})
+
+    respx_mock.post("https://graph.facebook.com/v25.0/page/photos").mock(side_effect=response)
+    report = tick(store, tenant, clock=lambda: moment[0], client=client)
+    assert report.unknown == 1
+    assert len(respx_mock.calls) == 1
+    delivery = store.deliveries(tenant.slug)[0]
+    assert delivery.external_ids["photo_uploads"] == ["uploaded-photo"]
+    assert "shabbat_window" in delivery.error
