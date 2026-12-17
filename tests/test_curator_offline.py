@@ -334,3 +334,13 @@ def test_a_tenant_without_the_hours_claim_fails_loudly(make_world, jail):
     assert report.outcome == "failed", report
     assert "curator exited with code 2" in report.reason and "no active `hours` claim" in report.reason
     assert world.store.slots("kolos") == []
+
+
+def test_the_shipped_kolos_catalogue_admits_the_offline_caption():
+    # The example tenant's own claims.yaml and facts.json (block C3b), not the fixture above: the caption the offline
+    # curator prints must pass the FactClaim judge of the files a clean install ships.
+    policy = load_facts_policy(EXAMPLE / "claims.yaml", EXAMPLE / "facts.json", tenant_slug="kolos")
+    composed = compose("\U0001F956 {{claim:hours}}", ["hours"], policy)
+    assert composed.ok, composed.reasons
+    assert composed.text == "\U0001F956 Години роботи: неділя-п’ятниця, 08:00-14:00."
+    assert policy.check_text(composed.text).ok
