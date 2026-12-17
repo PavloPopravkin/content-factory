@@ -29,7 +29,12 @@
   - рабочие копии: `~/www/.worktrees/postiz-cf-p10-c{1,2,4}`, `~/www/.worktrees/cf-p10-c{3a,3b,5}`; клон и work живой сборки C1 в `/var/tmp/cf-clean-c1` (удалить после C6).
 - 17.12 07:40 UTC найдено ревью `cf slot move` (Sol): прямой путь публикации планировщика (`tick` через `planner.admit`) не зовёт `shabbat.check` по местам тенанта; тенант с пустым `blackout` публикует в окне шабата через dry, Telegram, Meta. У `tenants/wwg` и `tenants/yourhelp` `blackout` не задан; их каналы сейчас идут через Postiz (guard проверяет) или legacy, живой утечки нет. Починка с TDD у Sonnet (`fix-shabbat-direct`), ревью Sol и Fable, выше очереди. Там же: гонка `Store.revise` с началом доставки и маскирование токенов в `cf status` (`p10-c6`).
 - C6 17.12: README "Clean install (second tenant)" 13 блоков и `scripts/clean-install-check.sh` (`p10-c6` `0273d2a`, `cf slot move` `a36256d`), тесты 26 passed. Заглушка Telegram получила `sendPhoto` (форк `p10-fake` `a00a0b7a`). Интеграция `p10-int` у Opus.
-- доказательство: C0 `/tmp/claude-1003/s/634314082889/scratchpad/c0.out`.
+- C5 17.12 живые проходы на S2, порт 4057, bundle форка `p10-int` `329e7032` (C1+C2+C4+`--record`+`sendPhoto`+ошибка `inspect` фатальна, 737 тестов `reset`):
+  - проход 1 07:05 UTC: блок 5 упал, у Docker S2 кончились адресные пулы ("all predefined address pools have been fully subnetted"). Ничего не создано. Блоки 1 и 5 и `clean()` получили `CFT_STAND_SUBNET`/`CFT_GATEWAY_SUBNET` (`b584ba9`), для S2 `10.247.210.0/27` и `10.247.210.32/29`.
+  - проход 2 07:20 UTC: все 12 блоков прошли, квитанция в заглушке одна, доставка `published` `release_id=1`, аудит `via=admin`, у `demo` 0 записей Postiz. Упал разбор строки `cf status` с хвостом `(+1 not shown)`; исправлено (`6fe46fd`). Живые `--record` (14 контейнеров, 5 томов, 2 сети) и `--teardown` по ID оставили проект пустым; README блок 7 и 13 обновлены (`8bed801`).
+  - проход 3 07:44 UTC без `--keep`, с блоком 13 и проверкой "проект пуст, порт свободен".
+- ветки 17.12 07:50 UTC: фабрика `p10-c6` `8bed801` (README, проверка, `cf slot move`, гонка `revise`, маска `cf status`); `fix-shabbat-direct` `224639b` (P1 шабат, 2 круга, ревью круга 2 у Sol и Fable); форк `p10-int` `329e7032`. После PASS: `fix-shabbat-direct` и `p10-c6` в `platform`, `p10-int` в `cf-stand-v2.26.0`, C8 (Codex с чистым контекстом по README и скрипту), запись экрана `kolos` для Штаба.
+- доказательство: C0 `/tmp/claude-1003/s/634314082889/scratchpad/c0.out`; C5 `/tmp/claude-1003/s/634314082889/scratchpad/clean-run{1,2,3}.out`.
 
 ## Предложено
 - T4.11 Telegram provider P7 (длинный текст, обложка видео, все message_id) + PR в upstream.
