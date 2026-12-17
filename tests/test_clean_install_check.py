@@ -414,6 +414,8 @@ def test_block_twelve_passes_on_the_good_run(blocks, tmp_path):
     ("text instead of the photo", receipts(method="sendMessage"), {}, "expected 'sendPhoto'"),
     ("message_id that is not a number", {"provider_posts": 1, "receipts": [
         {"chat_id": -100, "method": "sendPhoto", "message_id": "None"}]}, {"release": None}, "exactly one receipt"),
+    ("message_id of a non-ASCII digit", {"provider_posts": 1, "receipts": [
+        {"chat_id": -100, "method": "sendPhoto", "message_id": "\u00b2"}]}, {"release": "\u00b2"}, "exactly one receipt"),
 ])
 def test_block_twelve_fails_when_a_claim_does_not_hold(blocks, tmp_path, name, got, db, message):
     result = receipt_block(blocks, tmp_path, got, **db)
@@ -706,7 +708,9 @@ def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True
              approval_version=2, method="sendPhoto"):
     path.mkdir()
     (path / "receipts.json").write_text(json.dumps({"provider_posts": receipts, "receipts": [
-        {"chat_id": -100, "method": method, **({"message_id": n + 1} if message_id else {})} for n in range(receipts)]}))
+        {"chat_id": -100, "method": method,
+         **({"message_id": n + 1 if message_id is True else message_id} if message_id else {})}
+        for n in range(receipts)]}))
     (path / "slot.txt").write_text("slot1\n")
     ids = {"post_id": "p1", **({"release_id": release} if release is not None else {})}
     (path / "status.txt").write_text(status if status is not None else (
@@ -723,7 +727,7 @@ def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True
 def test_checks_of_the_receipt_status_audit_and_demo(tmp_path):
     good = call("check_result", str(evidence(tmp_path / "good")))
     assert good.returncode == 0 and good.stdout.strip() == "receipt message 1, published, via=admin, demo untouched"
-    for name, kwargs, step in (("two", {"receipts": 2}, "check-receipts"), ("text", {"method": "sendMessage"}, "check-receipts"), ("release", {"release": "7"}, "check-status"),
+    for name, kwargs, step in (("two", {"receipts": 2}, "check-receipts"), ("text", {"method": "sendMessage"}, "check-receipts"), ("digit", {"release": "\u00b2", "message_id": "\u00b2"}, "check-receipts"), ("release", {"release": "7"}, "check-status"),
                                ("via", {"via": "cli"}, "check-audit"), ("demo", {"demo": 1}, "check-demo")):
         failed = call("check_result", str(evidence(tmp_path / name, **kwargs)))
         assert failed.returncode == 1 and failed.stdout.split()[0] == step, (name, failed.stdout)

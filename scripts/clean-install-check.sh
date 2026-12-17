@@ -387,6 +387,7 @@ PY
 check_result() {
   python3 -I - "$1" <<'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -411,7 +412,7 @@ def missing(value):
 
 
 # An ID that is absent on either side is no match: "None" must never equal "None".
-if missing(sent[0].get("message_id")) or not str(sent[0].get("message_id")).strip().isdigit():
+if missing(sent[0].get("message_id")) or not re.fullmatch(r"[0-9]+", str(sent[0].get("message_id"))):
     fail("check-receipts", "the receipt in the stub has no message_id")
 message = str(sent[0]["message_id"])
 # The post of kolos carries a photo: the stub must have taken it through sendPhoto, not a text-only sendMessage.

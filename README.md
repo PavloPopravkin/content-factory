@@ -461,12 +461,13 @@ cf status --tenant kolos
 RECEIPTS=$receipts "$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" <<'PY'
 import json
 import os
+import re
 import sqlite3
 import sys
 
 db, slot = sys.argv[1:3]
 sent = json.loads(os.environ["RECEIPTS"]).get("receipts") or []
-if len(sent) != 1 or not str(sent[0].get("message_id", "")).isdigit():  # a Telegram message ID is a number
+if len(sent) != 1 or not re.fullmatch(r"[0-9]+", str(sent[0].get("message_id", ""))):  # a Telegram message ID
     sys.exit(f"expected exactly one receipt with a message_id in the stub, found {len(sent)}: {sent}")
 if sent[0].get("method") != "sendPhoto":  # the post of kolos carries a photo
     sys.exit(f"the receipt was made by {sent[0].get('method')!r}, expected 'sendPhoto'")
