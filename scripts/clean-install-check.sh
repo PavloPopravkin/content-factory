@@ -15,17 +15,23 @@
 #
 # Preflight, before anything is created or started: the README blocks; the Shabbat window through the factory's
 # content_factory.shabbat (the places of examples/tenants/{kolos,demo} plus the platform envelope) for the whole
-# horizon of the run (exit 10, HOLD); the port (not 4007, 4017, 4027, 4047, and free on 127.0.0.1); 25 GB free next
-# to the root and in the Docker root.
-# Gates: the factory clone's README has the same blocks; no author path in either clone except
-# scripts/clean-install-allow.txt; before the overlay block every bind of `docker compose config` lies under the root;
-# at the end no credential file in $root/home. Checks: one receipt in the stub, the slot's delivery published with
-# that release ID in `cf status`, the approval audit via=admin, no Postiz row of tenant demo.
+# horizon of the run (exit 10, HOLD); the port (not 4007, 4017, 4027, 4047, and free on 127.0.0.1); the host, each
+# requirement named when it is missing (Linux amd64, git, curl, ss, openssl, rootful Docker on /var/run/docker.sock
+# with compose v2 and buildx, python3 3.12+ with venv, /usr/bin/python3 with system tzdata, bubblewrap that starts a
+# jail); 25 GB free next to the root and in the Docker root.
+# Gates: the factory clone's README has the same blocks; no author path (any user's /home/<user>/ or /Users/<user>/
+# included) in either clone except scripts/clean-install-allow.txt; before the overlay block every bind of
+# `docker compose config` lies under the root (only the bind list is kept, the config holds secrets); at the end no
+# credential file in $root/home. Checks: one receipt with a message_id in the stub, the slot's delivery published
+# with that release ID, shown by `cf status` under the slot's own line, the approval audit via=admin of the slot's
+# current version, no Postiz row of tenant demo.
+# A relative --postiz-src, --factory-src or --dist-cache is resolved against the caller's cwd, not the root.
 # Without --keep the teardown block runs and a passing run removes its root; with --keep the install stays up.
 # Only the project of the README (postiz-cf-clean) is used; a block naming another project fails the preflight.
 #
 # Output: one line on stdout, `PASS curator=offline voice=<ok|skipped> dist=<build|cache> t=<seconds>s` or
-# `FAIL <step> <reason>`, or `HOLD shabbat ...`. Progress goes to stderr, block logs to $root/check/logs.
+# `FAIL <step> <reason>`, or `HOLD shabbat ...`; dist=cache only when build.sh printed dist=cache (it reused the
+# cache). Progress goes to stderr, block logs to $root/check/logs.
 # Exit: 0 PASS, 1 FAIL, 2 usage, 10 HOLD (Shabbat window open or within the horizon; nothing started).
 # Test hook: CF_CLEAN_NOW=<ISO time with offset> replaces the clock of the Shabbat preflight.
 
@@ -40,6 +46,8 @@ FOREIGN_PROJECTS=(postiz-cf-test postiz-cf-shadow postiz-cf-pilot postiz-prod)
 TAKEN_PORTS=(4007 4017 4027 4047)
 MIN_FREE_GB=25
 CLEAN_PATH=/usr/local/bin:/usr/bin:/bin
+DOCKER_SOCK=/var/run/docker.sock   # reset.sh pins this socket; rootless Docker has another one
+SYSTEM_PYTHON=/usr/bin/python3     # the command of examples/tenants/kolos/curator.yaml
 BLOCK_TIMEOUT=${CF_CLEAN_BLOCK_TIMEOUT:-3600}
 
 say() { printf '[clean-install %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
@@ -191,18 +199,96 @@ PY
 
 free_gb() { LC_ALL=C df -Pk "$1" | awk 'END { printf "%d", $4 * 1024 / 1000000000 }'; }
 
+# abs_source VALUE: a path that exists is made absolute against the caller's cwd (the blocks run from the root, a
+# relative bundle name would be looked up there); a URL, an absolute path and anything else stay as given.
+abs_source() {
+  local value=$1
+  if [[ $value != /* && $value != *://* && -e $value ]]; then
+    printf '%s/%s' "$(cd "$(dirname -- "$value")" && pwd -P)" "$(basename -- "$value")"
+  else
+    printf '%s' "$value"
+  fi
+}
+
+# abs_dir VALUE: a directory that may not exist yet (the dist cache) becomes absolute against the caller's cwd.
+abs_dir() { if [[ -z $1 || $1 == /* ]]; then printf '%s' "$1"; else printf '%s/%s' "$PWD" "$1"; fi; }
+
+# tail_of TEXT: the last 200 bytes of a tool's message (${var: -200} gives nothing on a shorter text).
+tail_of() { printf '%s' "$1" | tail -c 200; }
+
+# on_clean_path TOOL: the tool is found where the blocks look for it.
+on_clean_path() { (PATH=$CLEAN_PATH; hash -r; command -v "$1" >/dev/null 2>&1); }
+
+# clean_docker ARGS: the Docker CLI as reset.sh uses it: no context, the system socket, no HOME of the caller.
+clean_docker() {
+  env -i PATH="$CLEAN_PATH" HOME=/nonexistent DOCKER_HOST="unix://$DOCKER_SOCK" docker "$@"
+}
+
+# jail_problem ZONE: runs the system python3 in a bubblewrap jail built like the curator's (src/content_factory/
+# curator/sandbox.py); prints why it cannot, or nothing.
+jail_problem() {
+  local zone=$1 name out
+  local -a args=(--die-with-parent --new-session --unshare-all --share-net --ro-bind /usr /usr)
+  for name in bin lib lib64 sbin; do
+    if [[ -L /$name ]]; then args+=(--symlink "$(readlink "/$name")" "/$name")
+    elif [[ -d /$name ]]; then args+=(--ro-bind "/$name" "/$name"); fi
+  done
+  args+=(--proc /proc --dev /dev --tmpfs /tmp)
+  if ! out=$(env -i PATH="$CLEAN_PATH" bwrap "${args[@]}" -- "$SYSTEM_PYTHON" -I -c 'pass' 2>&1 </dev/null); then
+    echo "bubblewrap cannot start a jail (unprivileged user namespaces must be allowed for this user): $(tail_of "$out")"
+    return
+  fi
+  if ! env -i PATH="$CLEAN_PATH" bwrap "${args[@]}" -- "$SYSTEM_PYTHON" -I -c \
+       'import sys, zoneinfo; zoneinfo.ZoneInfo(sys.argv[1])' "$zone" >/dev/null 2>&1 </dev/null; then
+    echo "$SYSTEM_PYTHON in the jail has no system tzdata for $zone (install the OS package tzdata; the pip tzdata in a venv does not count)"
+  fi
+}
+
+# host_problem: the first thing the host lacks, named in one line, or nothing. Nothing is created or started.
+host_problem() {
+  local tool info zone
+  [[ $(uname -s) == Linux ]] || { echo "Linux is required, this host is $(uname -s)"; return; }
+  case $(uname -m) in
+    x86_64|amd64) ;;
+    *) echo "amd64 is required (the wheel lock of the fork has amd64 hashes only), this host is $(uname -m)"; return ;;
+  esac
+  for tool in git curl ss openssl docker python3 bwrap; do
+    on_clean_path "$tool" || { echo "$tool is missing from PATH=$CLEAN_PATH, where the blocks look for it"; return; }
+  done
+  [[ -S $DOCKER_SOCK ]] ||
+    { echo "no Docker socket at $DOCKER_SOCK (the install needs rootful Docker on the system socket)"; return; }
+  if ! info=$(clean_docker info --format '{{.DockerRootDir}}|{{join .SecurityOptions ","}}' 2>&1 </dev/null); then
+    echo "the Docker daemon at $DOCKER_SOCK does not answer: $(tail_of "$info")"; return
+  fi
+  # Rootless is a security option of the daemon (name=rootless), not a word in its data path.
+  [[ ,${info##*|}, != *,name=rootless,* ]] ||   # the options follow the LAST "|": the data path may hold one
+    { echo "the Docker daemon at $DOCKER_SOCK is rootless, the install needs rootful Docker"; return; }
+  clean_docker compose version >/dev/null 2>&1 </dev/null || { echo "docker compose v2 is missing"; return; }
+  clean_docker buildx version >/dev/null 2>&1 </dev/null || { echo "docker buildx is missing"; return; }
+  env -i PATH="$CLEAN_PATH" python3 -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 12))' \
+    >/dev/null 2>&1 </dev/null || { echo "python3 3.12 or newer with venv is missing from PATH=$CLEAN_PATH"; return; }
+  [[ -x $SYSTEM_PYTHON ]] || { echo "$SYSTEM_PYTHON is missing (the offline curator of kolos runs it)"; return; }
+  zone=$(sed -n 's/^timezone:[[:space:]]*//p' "$REPO/examples/tenants/kolos/tenant.yaml" | tr -d "'\"")
+  jail_problem "${zone:-Europe/Kyiv}"
+}
+
+# docker_root_dir: where Docker keeps its data, asked the way the blocks ask.
+docker_root_dir() { clean_docker info --format '{{.DockerRootDir}}' 2>&1 </dev/null; }
+
 # gate_paths factory=DIR postiz=DIR: author paths in the tracked files of each clone, minus the allow file.
+# Any user's home counts (/Users/<user>/ and /home/<user>/), not only the one who runs the check.
 gate_paths() {
-  python3 -I - "$REPO/scripts/clean-install-allow.txt" "$(id -un)" "$@" <<'PY'
+  python3 -I - "$REPO/scripts/clean-install-allow.txt" "$@" <<'PY'
 import fnmatch
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-allow_file, user, pairs = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
-fixed = ["/Users/", f"/home/{user}/", "~/www", "$HOME/www", "${HOME}/www", "/mnt/", "/secure", "server-root",
+allow_file, pairs = Path(sys.argv[1]), sys.argv[2:]
+fixed = ["/Users/", "~/www", "$HOME/www", "${HOME}/www", "/mnt/", "/secure", "server-root",
          "vault", "inv-", "mint ", "~/.claude", "heavy ", "/root/compute"]
+home_path = re.compile(r"/home/[A-Za-z0-9._-]+/")
 allow = []
 for number, line in enumerate(allow_file.read_text(encoding="utf-8").splitlines(), 1):
     if not line.strip() or line.lstrip().startswith("#"):
@@ -233,7 +319,7 @@ for pair in pairs:
             continue
         files += 1
         for number, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-            found = [p for p in fixed if p in line]
+            found = [p for p in fixed if p in line] + home_path.findall(line)
             if found and not allowed(repo, name, line):
                 hits.append(f"{repo}:{name}:{number}: {found[0]}")
 for hit in hits[:30]:
@@ -245,23 +331,21 @@ print(f"no author path in {files} files")
 PY
 }
 
-# gate_binds ROOT CONFIG_JSON: every bind source of the rendered compose lies under ROOT.
+# gate_binds ROOT BINDS_JSON: every bind source of the rendered compose lies under ROOT. BINDS_JSON is the bind list
+# alone, [{"service": ..., "source": ...}, ...] (write_config); the rendered config holds the install's secrets.
 gate_binds() {
   python3 -I - "$1" "$2" <<'PY'
 import json
 import os
 import sys
 
-root, config = os.path.realpath(sys.argv[1]), json.load(open(sys.argv[2], encoding="utf-8"))
+root, binds = os.path.realpath(sys.argv[1]), json.load(open(sys.argv[2], encoding="utf-8"))
 bad, count = [], 0
-for name, service in sorted((config.get("services") or {}).items()):
-    for volume in service.get("volumes") or []:
-        if volume.get("type") != "bind":
-            continue
-        count += 1
-        source = os.path.realpath(volume.get("source", ""))
-        if os.path.commonpath([root, source]) != root:
-            bad.append(f"{name}:{volume.get('source')}")
+for bind in binds:
+    count += 1
+    source = os.path.realpath(bind.get("source", ""))
+    if os.path.commonpath([root, source]) != root:
+        bad.append(f"{bind.get('service')}:{bind.get('source')}")
 if bad:
     print(f"{len(bad)} binds outside the root, first {bad[0]}")
     sys.exit(1)
@@ -303,6 +387,7 @@ PY
 check_result() {
   python3 -I - "$1" <<'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -321,23 +406,50 @@ slot = (check / "slot.txt").read_text(encoding="utf-8").strip()
 sent = receipts.get("receipts") or []
 if len(sent) != 1:
     fail("check-receipts", f"{len(sent)} receipts in the stub, expected exactly 1")
-message = str(sent[0].get("message_id"))
+
+def missing(value):
+    return value is None or str(value).strip() == ""
+
+
+# An ID that is absent on either side is no match: "None" must never equal "None".
+if missing(sent[0].get("message_id")) or not re.fullmatch(r"[0-9]+", str(sent[0].get("message_id"))):
+    fail("check-receipts", "the receipt in the stub has no message_id")
+message = str(sent[0]["message_id"])
+# The post of kolos carries a photo: the stub must have taken it through sendPhoto, not a text-only sendMessage.
+if sent[0].get("method") != "sendPhoto":
+    fail("check-receipts", f"the receipt was made by {sent[0].get('method')!r}, expected 'sendPhoto' (the post has a photo)")
 if len(db["deliveries"]) != 1:
     fail("check-status", f"{len(db['deliveries'])} deliveries of slot {slot}, expected 1")
 state, ids = db["deliveries"][0][0], json.loads(db["deliveries"][0][1] or "{}")
-if state != "published" or str(ids.get("release_id")) != message:
+if state != "published" or missing(ids.get("release_id")) or str(ids["release_id"]) != message:
     fail("check-status", f"delivery {state} release {ids.get('release_id')}, receipt message {message}")
-heads = [line for line in status if line.startswith(slot + " ")]
-prefix = "  cft-telegram: external_ids="
-# `cf status` may end the line with " (+N not shown)" after the JSON: read the JSON value alone.
-shown = [json.JSONDecoder().raw_decode(line[len(prefix):])[0] for line in status if line.startswith(prefix)]
-if not heads or "cft-telegram=published" not in heads[0]:
+# `cf status` prints the slot's head line, then its indented lines up to the next head line: only those are the
+# slot's own.
+head = next((i for i, line in enumerate(status) if line.startswith(slot + " ")), None)
+if head is None or "cft-telegram=published" not in status[head]:
     fail("check-status", f"cf status does not show slot {slot} published")
-if not shown or str(shown[0].get("release_id")) != message:
-    fail("check-status", f"cf status does not show release_id {message}")
+under = []
+for line in status[head + 1:]:
+    if not line[:1].isspace():
+        break
+    under.append(line)
+prefix = "  cft-telegram: external_ids="
+shown = None
+for line in under:
+    if line.startswith(prefix):
+        try:
+            # The line may end with " (+N not shown)" after the JSON: read the JSON value alone.
+            shown = json.JSONDecoder().raw_decode(line[len(prefix):])[0]
+        except ValueError:
+            shown = None
+        break
+if not isinstance(shown, dict) or missing(shown.get("release_id")) or str(shown["release_id"]) != message:
+    fail("check-status", f"cf status does not show release_id {message} under slot {slot}")
 version, approved = db["slot"][0] if db["slot"] else (None, None)
-if approved is None or not any(via == "admin" and str(v) == str(approved) for via, v in db["approvals"]):
-    fail("check-audit", f"no slot_approved via=admin for version {approved} (audit {db['approvals']})")
+if version is None or str(approved) != str(version) or \
+        not any(via == "admin" and str(v) == str(version) for via, v in db["approvals"]):
+    fail("check-audit", f"no slot_approved via=admin for the current version {version} "
+                        f"(approved_version {approved}, audit {db['approvals']})")
 if not db["kolos_drafts"] or not db["kolos_drafts"][0][0]:
     fail("check-audit", "no Postiz DRAFT recorded for the slot")
 if db["demo_postiz"][0][0] != 0:
@@ -387,12 +499,31 @@ PY
 SH
 }
 
-# write_config FILE: the render of the install's Compose project, for the bind gate.
+# write_config FILE: the bind list of the install's Compose project, for the bind gate. The rendered config holds the
+# install's secrets (JWT, webhook and org keys): only the services' bind sources leave the pipe, nothing else is saved.
 write_config() {
   cat >"$1" <<'SH'
 . ./cf-clean.rc
-clean config --format json > check/compose-config.json
+clean config --format json | python3 -I -c '
+import json
+import sys
+
+config = json.load(sys.stdin)
+binds = [{"service": name, "source": volume.get("source", "")}
+         for name, service in sorted((config.get("services") or {}).items())
+         for volume in service.get("volumes") or [] if volume.get("type") == "bind"]
+with open(sys.argv[1], "w", encoding="utf-8") as out:
+    json.dump(binds, out)
+' check/binds.json
 SH
+}
+
+# dist_used LOG: what build.sh reports in the log of block 3 ("dist=cache" or "dist=build" as its last line);
+# a run counts as cached only when it says so.
+dist_used() {
+  local last
+  last=$(sed -n 's/^dist=//p' "$1" 2>/dev/null | tail -n 1) || last=
+  if [[ $last == cache ]]; then echo cache; else echo build; fi
 }
 
 # run_clean ROOT LOG FILE [VAR=VALUE...]: one block or snippet from the root, with nothing of this environment.
@@ -436,6 +567,10 @@ main() {
   esac
   [[ -n $postiz_src ]] || { echo "--postiz-src is required (a git URL or a bundle of the fork)" >&2; usage; }
   [[ $horizon =~ ^[1-9][0-9]{0,3}$ ]] || { echo "--horizon takes minutes (1-9999)" >&2; usage; }
+  # The blocks run from the root: a path the caller gave relative to its own cwd is made absolute here.
+  postiz_src=$(abs_source "$postiz_src")
+  [[ -z $factory_src ]] || factory_src=$(abs_source "$factory_src")
+  dist_cache=$(abs_dir "$dist_cache")
   local started=$SECONDS reason verdict rc=0 problem code resume start
 
   # --- preflight: nothing is created or started before it passes ---
@@ -450,12 +585,14 @@ main() {
   fi
   problem=$(port_problem "$port")
   if [[ -n $problem ]]; then result_fail preflight "$problem"; return 1; fi
+  problem=$(host_problem)
+  if [[ -n $problem ]]; then result_fail preflight "$problem"; return 1; fi
   mkdir -p -- "$root_parent"
   if (($(free_gb "$root_parent") < MIN_FREE_GB)); then
     result_fail preflight "$root_parent has $(free_gb "$root_parent") GB free, need $MIN_FREE_GB"; return 1
   fi
   local docker_root
-  if ! docker_root=$(docker info --format '{{.DockerRootDir}}' 2>&1); then
+  if ! docker_root=$(docker_root_dir); then
     result_fail preflight "docker is not reachable: $docker_root"; return 1
   fi
   if (($(free_gb "$docker_root") < MIN_FREE_GB)); then
@@ -537,7 +674,7 @@ main() {
   for ((number = 1; number < ${#STEPS[@]}; number++)); do
     if ((number == GATE_BINDS_BEFORE)); then
       snippet gate-binds write_config || { finish_fail; return 1; }
-      if ! reason=$(gate_binds "$root" "$root/check/compose-config.json" 2>&1); then
+      if ! reason=$(gate_binds "$root" "$root/check/binds.json" 2>&1); then
         fail_at gate-binds "$reason"; finish_fail; return 1
       fi
       say "gate-binds: $reason"
@@ -571,7 +708,8 @@ main() {
   say "checks: $reason"
   local seconds=$((SECONDS - started)) curator=custom voice=skipped dist=build
   grep -F 'offline_curator.py' "$root/state/tenants/kolos/curator.yaml" >/dev/null 2>&1 && curator=offline
-  [[ -z $dist_cache ]] || dist=cache
+  # dist=cache only when build.sh said it reused the cache; an empty or stale cache means a full build.
+  dist=$(dist_used "$root/check/logs/3-${STEPS[2]}.log")
 
   if ((keep)); then
     if ! reason=$(gate_home "$root/home"); then result_fail gate-home "$reason"; return 1; fi

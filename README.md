@@ -54,27 +54,58 @@ commerce, claim catalogue, manual approval). The charity tenant `demo` (dry chan
 untouched. Everything runs in one Compose project, `postiz-cf-clean`, on `127.0.0.1:4057`. Every provider request goes
 to a stub: no social account, no token, no login of anybody.
 
-The host needs Linux, Docker Engine with Compose v2 and buildx, git, curl, python3 3.12 or newer with `venv`,
-bubblewrap (`bwrap`), 25 GB free disk, and network access to Docker Hub, `ghcr.io`, npm, PyPI, GitHub and Hugging Face
-(the speech model). The Postiz build takes 10-15 minutes; the whole run takes about an hour on a busy host.
+The host needs:
+
+- Linux on amd64: the fork's wheel lock (`deploy/stand/factory/requirements.lock`) holds amd64 hashes only, so an ARM
+  host stops in block 5.
+- Docker Engine, rootful, on the system socket `/var/run/docker.sock`, with Compose v2 and buildx. `reset.sh` pins that
+  socket: rootless Docker and a remote `DOCKER_HOST` do not reach the stand.
+- git, curl, `ss` (iproute2) and `openssl`, in `/usr/local/bin`, `/usr/bin` or `/bin`.
+- python3 3.12 or newer with `venv` for the factory CLI, and `/usr/bin/python3` with the system tzdata: the offline
+  curator of `kolos` runs that interpreter in the jail, and a venv's python or the pip `tzdata` do not count.
+- bubblewrap (`bwrap`) with unprivileged user namespaces allowed for the user who runs the blocks.
+- 25 GB free disk, and network access to Docker Hub, `ghcr.io`, npm, PyPI, GitHub and Hugging Face (the speech model).
+
+The Postiz build takes 10-15 minutes; the whole run takes about an hour on a busy host. The check script's preflight
+tests each of these before it creates anything and names the one that is missing.
 
 Run the blocks in order from one empty directory on a local disk: the factory database is SQLite in WAL mode, which
 network file systems break. Block 1 writes `./cf-clean.rc`; every later block reads it first, so each block also runs in
-a fresh shell. Keep other `CFT_*` and `CF_*` variables out of the environment: Compose prefers them to the install's
-env files. Do not start within three hours of Shabbat. `cft-tick` holds the tick and the DRAFT mirror while the window
-is open (the tenants' places plus the platform envelope, `content_factory.shabbat`), so a run would wait for it.
-[`scripts/clean-install-check.sh`](#clean-install-check-script) runs the same blocks and checks the result.
+a fresh shell. **Run each block in a shell started with `bash -euo pipefail`** (save it to a file and run
+`bash -euo pipefail block.sh`, or paste it into such a shell): plain `bash` goes on after a failed `test` and a block
+could end green on its last command. Keep other `CFT_*` and `CF_*` variables out of the environment: Compose prefers
+them to the install's env files. Do not start within three hours of Shabbat. `cft-tick` holds the tick and the DRAFT
+mirror while the window is open (the tenants' places plus the platform envelope, `content_factory.shabbat`), so a run
+would wait for it. [`scripts/clean-install-check.sh`](#clean-install-check-script) runs the same blocks and checks the
+result.
 
 **1. Inputs.** `CF_FACTORY_SRC` and `CF_POSTIZ_SRC` are git URLs or local bundle files
 (`git bundle create postiz-cf.bundle HEAD <branch>`). A bundle without `HEAD` needs `CF_FACTORY_REF` or
 `CF_POSTIZ_REF` (a branch or a tag); empty means the source's default branch. `CF_DIST_CACHE` (optional, for debugging)
 is a directory of prebuilt Postiz `dist` and `.next` that the build reuses. The port must be free and must not be
-4007, 4017, 4027 or 4047.
+4007, 4017, 4027 or 4047. A source URL with a user name, password or token in it (`https://user:pass@host/...`) is
+refused: it would stay in `cf-clean.rc` and in the log of this block. Clone a private repository with a git credential
+helper of your own git config, or hand over a bundle file.
 
 <!-- clean-install:1 -->
 ```bash
 : "${CF_FACTORY_SRC:?set CF_FACTORY_SRC to a git URL or bundle of content-factory}"
 : "${CF_POSTIZ_SRC:?set CF_POSTIZ_SRC to a git URL or bundle of the postiz-cf fork}"
+# Credentials in a URL would be written to cf-clean.rc and printed below: refuse before anything is written.
+# Refused: a password (user:pass@) in any URL; a user name in any URL but ssh, git+ssh, ssh+git and file (git@host
+# carries no secret there; in http(s), ftp and others a token often sits in it); a query or fragment in any URL but file.
+for var in CF_FACTORY_SRC CF_POSTIZ_SRC; do
+  src=${!var}
+  if [[ $src =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*@)? ]]; then
+    scheme=${BASH_REMATCH[1],,} userinfo=${BASH_REMATCH[2]}
+    case $scheme in ssh|git+ssh|ssh+git|file) user_ok=1 ;; *) user_ok=0 ;; esac
+    if [[ $userinfo == *:* ]] || { [[ -n $userinfo ]] && ((!user_ok)); } ||
+       { [[ $scheme != file ]] && [[ $src == *[?#]* ]]; }; then
+      echo "$var holds credentials in the URL. Use a git credential helper or a bundle file instead." >&2
+      exit 1
+    fi
+  fi
+done
 root=$PWD
 {
   printf '# Clean install of content-factory (README, "Clean install"). Every block reads this file first.\n'
@@ -150,15 +181,19 @@ fi
 ```
 <!-- /clean-install:4 -->
 
-**5. Fresh stand of the project.** `deploy/stand/reset.sh` builds the factory image from the clone's `HEAD` (wheels
-from PyPI by the hash lock) and the fake provider image, writes a new CA and `compose.env` into the state directory,
-starts the plain stand of `postiz-cf-clean`, smokes it, and records the Docker IDs of everything it started in
-`state/objects.json`. It refuses a project that already exists and the ports of other projects. Where nothing answers
-on `127.0.0.1:4007`, the production snapshot is skipped.
+**5. Images, then a fresh stand of the project.** The fork's `deploy/stand/pull-images.sh --apply` first pulls the
+base and service images that the stand needs (`reset.sh` and block 7 start with `--pull never` and stop on an image
+that is not local). It is the only step of blocks 5 to 13 that reaches an image registry (Docker Hub, `ghcr.io`). Then `deploy/stand/reset.sh` builds
+the factory image from the clone's `HEAD` (wheels from PyPI by the hash lock) and the fake provider image, writes a new
+CA and `compose.env` into the state directory, starts the plain stand of `postiz-cf-clean`, smokes it, and records the
+Docker IDs of everything it started in `state/objects.json`. It refuses a project that already exists and the ports of
+other projects. Where nothing answers on `127.0.0.1:4007`, the production snapshot is skipped.
 
 <!-- clean-install:5 -->
 ```bash
 . ./cf-clean.rc
+# The only step from here on that reaches an image registry: everything after it runs with --pull never.
+(cd "$postiz" && deploy/stand/pull-images.sh --apply)
 (cd "$postiz" && CFT_STAND_SUBNET="$CFT_STAND_SUBNET" CFT_GATEWAY_SUBNET="$CFT_GATEWAY_SUBNET" \
   deploy/stand/reset.sh "$state" --project "$project" --port "$CFT_PORT" \
   --postiz-image "$postiz_image" --factory-src "$factory" --apply)
@@ -215,9 +250,15 @@ the Postiz web user is an organization admin linked to that member.
 ```bash
 . ./cf-clean.rc
 clean config -q
-clean up -d --no-build --pull never --wait --wait-timeout 300
-# The up recreated stand containers and added the overlay's: record the project's IDs again for the teardown.
+# The up recreates stand containers and adds the overlay's, and it may do so before it fails: record the project's
+# IDs again whatever the up said, so that block 13 can remove what is there, then let the block fail on the up.
+up=0
+clean up -d --no-build --pull never --wait --wait-timeout 300 || up=$?
 (cd "$postiz" && deploy/stand/reset.sh --record "$state" --apply)
+if [ "$up" != 0 ]; then
+  echo "clean up failed with exit $up; the project is recorded, block 13 removes it" >&2
+  exit "$up"
+fi
 test "$(curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CFT_PORT/api/")" = 200
 test "$(curl -fsS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CFT_PORT/sim")" = 200
 curl -sS -o /dev/null -D - "http://127.0.0.1:$CFT_PORT/cf/plan" | grep -i "frame-ancestors 'self'" >/dev/null
@@ -239,7 +280,8 @@ clean logs --tail 5 cft-tick
 
 **8. Materials into the bot.** A synthetic photo (drawn here, no camera, no stock), a caption, then "готово", which
 closes the batch. The simulator turns each request into a real Telegram update for the bot. The block waits for the
-bot's answer to "готово".
+bot's success reply to "готово" (`batch_finished` in `src/content_factory/bot/texts.py`, in any of its languages) and
+fails after 120 s with the bot's answers when any other reply, an error text included, came instead.
 
 <!-- clean-install:8 -->
 ```bash
@@ -268,18 +310,23 @@ import sys
 import time
 import urllib.request
 
+from content_factory.bot.texts import TEXTS
+
+# The reply that closes a batch ("Сбор материалов завершён. Готовлю пост."): the same phrase of every language.
+success = {phrases["batch_finished"] for phrases in TEXTS.values()}
 deadline = time.monotonic() + 120
 while True:
     with urllib.request.urlopen(sys.argv[1], timeout=30) as reply:
         messages = json.load(reply)["messages"]
     done = [i for i, m in enumerate(messages) if m.get("side") != "bot" and m.get("text") == "готово"]
-    answers = [m for m in messages[done[-1] + 1:] if m.get("side") == "bot"] if done else []
-    if answers:
+    answers = [m.get("text", "") for m in messages[done[-1] + 1:] if m.get("side") == "bot"] if done else []
+    finished = any(answer in success for answer in answers)
+    if finished or time.monotonic() > deadline:
         for message in messages:
             print(f"{message.get('side')}: {message.get('text', '')[:120]}")
+        if not finished:
+            sys.exit(f"the bot did not answer 'готово' with the batch-finished reply within 120 s (answers: {answers})")
         break
-    if time.monotonic() > deadline:
-        sys.exit("the bot did not answer 'готово' within 120 s")
     time.sleep(2)
 PY
 ```
@@ -336,7 +383,8 @@ email=$(cd "$postiz" && python3 -c 'import json, sys; print(json.load(open(sys.a
 **11. The DRAFT and the publication.** `cft-tick` mirrors the slot into Postiz as a DRAFT (the factory keeps its Postiz
 ID in `postiz_draft`). At the slot's time it promotes the DRAFT; the Postiz worker asks the factory policy API, sends
 the post to the provider stub and reports the release; the next tick reads it back. The block waits up to ten minutes
-past the slot's time.
+past the slot's time and ends green only when the delivery is `published` and the slot also has its `postiz_draft` row
+with a Postiz post ID: a publication that did not pass through the DRAFT fails the block.
 
 <!-- clean-install:11 -->
 ```bash
@@ -358,18 +406,25 @@ def row(sql):
         con.close()
 
 
+DRAFT = "SELECT post_id FROM postiz_draft WHERE tenant_slug='kolos' AND slot_id=? AND post_id IS NOT NULL AND post_id != ''"
 at = datetime.fromisoformat(row("SELECT at FROM slot WHERE tenant_slug='kolos' AND id=?")[0])
 deadline = time.monotonic() + max(0, (at - datetime.now(timezone.utc)).total_seconds()) + 600
 draft = None
 while True:
     if draft is None:
-        found = row("SELECT post_id FROM postiz_draft WHERE tenant_slug='kolos' AND slot_id=? AND post_id IS NOT NULL")
+        found = row(DRAFT)
         if found:
             draft = found[0]
             print(f"DRAFT in Postiz: {draft}", flush=True)
     delivery = row("SELECT state, error FROM delivery WHERE tenant_slug='kolos' AND slot_id=? ORDER BY created_at DESC")
     if delivery and delivery[0] == "published":
-        print(f"published at {datetime.now(timezone.utc).isoformat(timespec='seconds')}")
+        if draft is None:  # the row may have appeared between the two reads above
+            found = row(DRAFT)
+            draft = found[0] if found else None
+        if draft is None:
+            sys.exit("delivery published, but the slot has no postiz_draft row with a Postiz post ID: "
+                     "the post did not go through the Postiz DRAFT")
+        print(f"published at {datetime.now(timezone.utc).isoformat(timespec='seconds')} (DRAFT {draft})")
         break
     if delivery and delivery[0] in ("failed", "unknown", "missed"):
         sys.exit(f"delivery {delivery[0]}: {delivery[1]}")
@@ -382,14 +437,16 @@ PY
 
 **12. The receipt.** The stub's `/receipts` lists every message it accepted; `cf status` shows the delivery with its
 external IDs (`release_id` is the stub's message ID); the audit row of the approval says `via=admin`. `demo` has no
-Postiz channel and must have no DRAFT and no Postiz post.
+Postiz channel and must have no DRAFT and no Postiz post. The block prints all of it and fails unless the stub holds
+exactly one receipt with a message ID, the slot's current version was approved `via=admin`, and `demo` has 0 Postiz
+rows.
 
 <!-- clean-install:12 -->
 ```bash
 . ./cf-clean.rc
 # The fake keeps receipts in memory: the overlay recreated cft-fake after the smoke of reset.sh, so the list holds
 # this run's publication alone.
-clean exec -T cft-bot python - <<'PY'
+receipts=$(clean exec -T cft-bot python - <<'PY'
 import json
 import ssl
 import urllib.request
@@ -398,18 +455,44 @@ context = ssl.create_default_context(cafile="/run/cft-tls/ca.pem")
 with urllib.request.urlopen("https://cft-fake/receipts", context=context, timeout=10) as reply:
     print(json.dumps(json.load(reply), ensure_ascii=False))
 PY
+)
+printf '%s\n' "$receipts"
 cf status --tenant kolos
-"$venv/bin/python" - "$state/factory-data/factory.sqlite3" <<'PY'
+RECEIPTS=$receipts "$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" <<'PY'
+import json
+import os
+import re
 import sqlite3
 import sys
 
-con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
-for row in con.execute("""SELECT at, slot_id, json_extract(details, '$.via'), json_extract(details, '$.actor')
-                          FROM event_log WHERE tenant_slug='kolos' AND event='slot_approved' ORDER BY at"""):
-    print("approved", *row)
+db, slot = sys.argv[1:3]
+sent = json.loads(os.environ["RECEIPTS"]).get("receipts") or []
+if len(sent) != 1 or not re.fullmatch(r"[0-9]+", str(sent[0].get("message_id", ""))):  # a Telegram message ID
+    sys.exit(f"expected exactly one receipt with a message_id in the stub, found {len(sent)}: {sent}")
+if sent[0].get("method") != "sendPhoto":  # the post of kolos carries a photo
+    sys.exit(f"the receipt was made by {sent[0].get('method')!r}, expected 'sendPhoto'")
+con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+# The receipt is the one of this slot: its delivery's release_id is the stub's message ID.
+releases = [json.loads(ids or "{}").get("release_id") for (ids,) in con.execute(
+    "SELECT external_ids FROM delivery WHERE tenant_slug='kolos' AND slot_id=?", (slot,))]
+if [str(r) for r in releases] != [str(sent[0]["message_id"])]:
+    sys.exit(f"the slot's delivery release_id {releases} is not the receipt's message_id {sent[0]['message_id']}")
+current = con.execute("SELECT version, approved_version FROM slot WHERE tenant_slug='kolos' AND id=?", (slot,)).fetchone()
+approvals = con.execute("""SELECT at, json_extract(details, '$.via'), json_extract(details, '$.version'),
+                                  json_extract(details, '$.actor')
+                           FROM event_log WHERE tenant_slug='kolos' AND slot_id=? AND event='slot_approved'
+                           ORDER BY at""", (slot,)).fetchall()
+for at, via, version, actor in approvals:
+    print("approved", at, slot, f"version={version}", f"via={via}", actor)
+if current is None or current[0] != current[1] or not any(via == "admin" and str(version) == str(current[0])
+                                                         for _, via, version, _ in approvals):
+    sys.exit(f"no approval via=admin of the current version of slot {slot} (version, approved_version: {current})")
 demo = con.execute("""SELECT (SELECT count(*) FROM postiz_draft WHERE tenant_slug='demo')
                            + (SELECT count(*) FROM postiz_post WHERE tenant_slug='demo')""").fetchone()[0]
 print(f"demo Postiz rows: {demo}")
+if demo != 0:
+    sys.exit(f"tenant demo has {demo} Postiz rows, expected 0")
+print(f"receipt message {sent[0]['message_id']}, approved via=admin at version {current[0]}, demo untouched")
 PY
 ```
 <!-- /clean-install:12 -->
@@ -434,20 +517,29 @@ result. Nothing of the caller's environment reaches the install:
 
 - Preflight, before anything starts: the Shabbat window through `content_factory.shabbat` for the whole run horizon
   (default 180 minutes, `--horizon`): window open or near prints `HOLD` and exits 10; then the port (not 4007, 4017,
-  4027 or 4047, and free) and 25 GB free next to the root and in the Docker root.
+  4027 or 4047, and free); then the host, one line naming the first requirement it lacks (Linux amd64; git, curl,
+  `ss`, `openssl`; rootful Docker on `/var/run/docker.sock` with Compose v2 and buildx; python3 3.12 or newer with
+  `venv`; `/usr/bin/python3` with the system tzdata; bubblewrap that starts a jail); then 25 GB free next to the root
+  and in the Docker root.
 - The root is `mktemp -d` under `/var/tmp` (`--root-parent`) with `home/`, `work/` and `state/`. Each block runs from the
   root under `env -i HOME=$root/home PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 bash --noprofile --norc -euo
   pipefail`; only block 1 also gets the inputs. The factory source defaults to a bundle of this checkout's `HEAD`.
-- Gates: the README of the factory clone has the same blocks; no author path in either clone (the list and its
-  exceptions are in `scripts/clean-install-allow.txt`); before block 7 every bind of `docker compose config` lies under
-  the root; at the end no credential file in `home/`.
-- Checks: exactly one receipt in the stub; the delivery of the slot is `published` and `cf status` shows its
-  `release_id`, equal to the receipt's message ID; the approval audit says `via=admin`; `demo` has no Postiz row.
+  A relative `--postiz-src`, `--factory-src` or `--dist-cache` is read against the directory you run the script from.
+  The blocks see an empty home: a private source goes in as a bundle file, not as a URL with credentials.
+- Gates: the README of the factory clone has the same blocks; no author path in either clone (the home directory of
+  any user counts, Linux or macOS style, not only the caller's; the list and its exceptions are in
+  `scripts/clean-install-allow.txt`);
+  before block 7 every bind of `docker compose config` lies under the root (only the bind list is kept, never the
+  config, which holds the install's secrets); at the end no credential file in `home/`.
+- Checks: exactly one receipt in the stub, with a message ID; the delivery of the slot is `published` and `cf status`
+  shows, under the slot's own line, a `release_id` equal to the receipt's message ID (a missing ID never matches);
+  the approval audit says `via=admin` for the slot's current version; `demo` has no Postiz row.
 - Without `--keep` it then runs block 13 and removes only its own root; with `--keep` the install stays up, for a
   recording. It never names another Compose project.
 
 It prints one line, `PASS curator=offline voice=skipped dist=build t=<seconds>s` (exit 0) or `FAIL <step> <reason>`
-(exit 1). The logs of every block are in `<root>/check/logs`; a failed run keeps the root.
+(exit 1). `dist=cache` appears only when `build.sh` reported that it reused the dist cache; an empty or stale cache
+gives `dist=build`. The logs of every block are in `<root>/check/logs`; a failed run keeps the root.
 
 ## CLI
 
