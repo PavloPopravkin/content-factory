@@ -1,7 +1,7 @@
 # Exceptions of the author-path gate of scripts/clean-install-check.sh (README, "Clean install check script").
 #
 # The gate reads every tracked file of the two clones and refuses a line that holds one of these:
-#   /Users/   /home/<the user running the check>/   ~/www   $HOME/www   ${HOME}/www   /mnt/   /secure   server-root
+#   /Users/   /home/<any user>/   ~/www   $HOME/www   ${HOME}/www   /mnt/   /secure   server-root
 #   vault   inv-   "mint "   ~/.claude   "heavy "   /root/compute
 #
 # One exception per line:   <repo> <path glob> [<text the line must contain>]

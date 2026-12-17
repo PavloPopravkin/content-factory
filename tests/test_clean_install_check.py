@@ -1,13 +1,20 @@
 """scripts/clean-install-check.sh without Docker: README blocks, preflight, gates, checks and the result line."""
+import http.server
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import subprocess
+import sys
+import threading
+
+import pytest
 
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "scripts/clean-install-check.sh"
+README = ROOT / "README.md"
 STEPS = ["inputs", "clone", "build-postiz", "build-stt", "reset", "tenants", "overlay", "bot", "curator", "approve",
          "wait", "receipt", "teardown"]
 TUESDAY = "2026-12-15T10:00:00+00:00"
@@ -20,10 +27,10 @@ def run(*args, now=TUESDAY, **env):
                           env={**os.environ, "CF_CLEAN_NOW": now, **env})
 
 
-def call(function, *args):
+def call(function, *args, cwd=None):
     """A function of the script, sourced without running main."""
     return subprocess.run(["bash", "-c", 'source "$1"; shift; "$@"', "_", str(SCRIPT), function, *args],
-                          capture_output=True, text=True, timeout=120)
+                          capture_output=True, text=True, timeout=120, cwd=cwd)
 
 
 def readme(tmp_path, blocks, extra=""):
@@ -45,6 +52,34 @@ def repo(path, files):
     return path
 
 
+@pytest.fixture(scope="module")
+def blocks(tmp_path_factory):
+    """The thirteen blocks of the real README, cut out the way the check script cuts them."""
+    out = tmp_path_factory.mktemp("blocks")
+    listed = call("extract_blocks", str(README), str(out))
+    assert listed.returncode == 0, listed.stderr
+    return out
+
+
+def heredocs(block):
+    """The bodies of the python heredocs of a block, in order."""
+    return re.findall(r"<<'PY'\n(.*?)\nPY\n", block.read_text(encoding="utf-8"), re.S)
+
+
+def run_block(path, cwd, env=None, timeout=60):
+    """A block the way the check script runs it: bash -euo pipefail, from the root."""
+    base = {"PATH": os.environ["PATH"], "HOME": str(cwd), "LANG": "C.UTF-8"}
+    return subprocess.run(["bash", "--noprofile", "--norc", "-euo", "pipefail", str(path)], cwd=cwd, env={**base, **(env or {})},
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+
+
+def executable(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 # --- README blocks ---------------------------------------------------------------------------------------------
 
 def test_readme_blocks_are_the_thirteen_steps_in_order():
@@ -52,7 +87,7 @@ def test_readme_blocks_are_the_thirteen_steps_in_order():
     assert listed.returncode == 0, listed.stderr
     rows = [line.split() for line in listed.stdout.splitlines()]
     assert [(int(n), name) for n, name, _ in rows] == list(enumerate(STEPS, 1))
-    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    text = README.read_text(encoding="utf-8")
     assert text.index("<!-- clean-install:1 -->") < text.index("## CLI")
 
 
@@ -71,9 +106,9 @@ def test_blocks_out_of_order_or_broken_are_refused(tmp_path):
         "order": [(2, "echo two"), (1, "echo one")],
         "count": [(1, "echo one")],
     }
-    for name, blocks in cases.items():
+    for name, blocks_ in cases.items():
         (tmp_path / name).mkdir()
-        result = run("--list-blocks", "--readme", str(readme(tmp_path / name, blocks)))
+        result = run("--list-blocks", "--readme", str(readme(tmp_path / name, blocks_)))
         assert result.returncode != 0, name
     (tmp_path / "open").mkdir()
     unclosed = tmp_path / "open/README.md"
@@ -85,6 +120,20 @@ def test_blocks_out_of_order_or_broken_are_refused(tmp_path):
     prose.write_text("<!-- clean-install:1 -->\nrun this:\n```bash\necho\n```\n<!-- /clean-install:1 -->\n")
     result = run("--list-blocks", "--readme", str(prose))
     assert result.returncode != 0 and "outside the fence" in result.stderr
+
+
+def test_every_block_of_the_readme_is_valid_bash(blocks):
+    for number in range(1, len(STEPS) + 1):
+        checked = subprocess.run(["bash", "-n", str(blocks / f"{number}.sh")], capture_output=True, text=True)
+        assert checked.returncode == 0, (number, checked.stderr)
+
+
+def test_readme_names_each_requirement_and_the_strict_shell():
+    text = README.read_text(encoding="utf-8")
+    section = text[text.index("## Clean install (second tenant)"):text.index("**1. Inputs.**")]
+    for needle in ("Linux on amd64", "/var/run/docker.sock", "rootful", "rootless", "`ss`", "`openssl`", "curl",
+                   "/usr/bin/python3", "tzdata", "bubblewrap", "user namespaces", "bash -euo pipefail"):
+        assert needle in section, needle
 
 
 def test_a_block_runs_from_the_root_with_nothing_of_the_callers_environment(tmp_path):
@@ -103,6 +152,261 @@ def test_a_block_runs_from_the_root_with_nothing_of_the_callers_environment(tmp_
     assert second == "/src.bundle"
 
 
+# --- block 1: no credentials in a source URL ------------------------------------------------------------------------
+
+SECRET = "s3cr3t-token-value"
+GOOD_SOURCE = "https://example.org/r.git"
+
+
+@pytest.mark.parametrize("url", [
+    f"https://user:{SECRET}@example.org/r.git",
+    f"https://{SECRET}@example.org/r.git",
+    f"http://u:{SECRET}@example.org/r.git",
+    f"ssh://git:{SECRET}@example.org/r.git",
+])
+@pytest.mark.parametrize("which", ["CF_FACTORY_SRC", "CF_POSTIZ_SRC"])
+def test_block_one_refuses_a_url_with_credentials_and_writes_nothing(blocks, tmp_path, url, which):
+    env = {"CF_FACTORY_SRC": GOOD_SOURCE, "CF_POSTIZ_SRC": GOOD_SOURCE, which: url}
+    result = run_block(blocks / "1.sh", tmp_path, env)
+    assert result.returncode != 0
+    assert which in result.stderr and "credential helper" in result.stderr
+    assert SECRET not in result.stdout + result.stderr
+    assert not (tmp_path / "cf-clean.rc").exists()
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.org/r.git",
+    "ssh://git@example.org/r.git",
+    "git@example.org:org/r.git",
+    "https://example.org/path/a@b.git",
+    "/var/tmp/postiz-cf.bundle",
+    "file:///var/tmp/postiz-cf.bundle",
+])
+def test_block_one_accepts_urls_without_a_secret(blocks, tmp_path, url):
+    result = run_block(blocks / "1.sh", tmp_path, {"CF_FACTORY_SRC": url, "CF_POSTIZ_SRC": GOOD_SOURCE})
+    assert result.returncode == 0, result.stderr
+    assert f"CF_FACTORY_SRC={url}" in (tmp_path / "cf-clean.rc").read_text().replace("\\", "")
+
+
+# --- block 7: the IDs are recorded even when `up` fails -----------------------------------------------------------
+
+def stand(tmp_path):
+    """A fake install around block 7: `clean`, the fork's reset.sh, docker and curl are stubs that log their calls."""
+    calls = tmp_path / "calls.log"
+    (tmp_path / "state").mkdir()
+    executable(tmp_path / "postiz/deploy/stand/reset.sh", f'echo "reset.sh $*" >> "{calls}"')
+    executable(tmp_path / "bin/docker", 'case "$1" in network) echo true ;; inspect) echo healthy ;; esac')
+    executable(tmp_path / "bin/curl", 'for a in "$@"; do\n'
+               '  [ "$a" = -D ] && { echo "Content-Security-Policy: frame-ancestors \'self\'"; exit 0; }\n'
+               'done\nprintf 200')
+    (tmp_path / "cf-clean.rc").write_text(f"""root={tmp_path}; state={tmp_path}/state; postiz={tmp_path}/postiz; CFT_PORT=4057
+clean() {{
+  echo "clean $*" >> "{calls}"
+  case "$1" in
+    up) return "${{CLEAN_UP_RC:-0}}" ;;
+    port) echo 127.0.0.1:4057 ;;
+    logs) [ "$2" = cft-seed ] && echo "Web fixture user (ADMIN)" || true ;;
+    ps) echo cid ;;
+  esac
+}}
+""")
+    return calls, {"PATH": f"{tmp_path}/bin:{os.environ['PATH']}"}
+
+
+def test_block_seven_records_the_ids_when_up_fails_and_then_fails(blocks, tmp_path):
+    calls, env = stand(tmp_path)
+    result = run_block(blocks / "7.sh", tmp_path, {**env, "CLEAN_UP_RC": "5"})
+    assert result.returncode == 5, result.stderr
+    assert "clean up failed with exit 5" in result.stderr
+    logged = calls.read_text().splitlines()
+    up = next(i for i, line in enumerate(logged) if line.startswith("clean up "))
+    record = next(i for i, line in enumerate(logged) if line.startswith("reset.sh --record "))
+    assert up < record and logged[record].endswith("--apply")
+    assert not any(line.startswith("clean restart") for line in logged), "the block went on after the failed up"
+
+
+def test_block_seven_still_runs_to_the_end_when_up_succeeds(blocks, tmp_path):
+    calls, env = stand(tmp_path)
+    result = run_block(blocks / "7.sh", tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    logged = calls.read_text().splitlines()
+    assert any(line.startswith("reset.sh --record ") for line in logged)
+    assert any(line.startswith("clean restart cft-bot") for line in logged)
+
+
+def test_block_five_pulls_images_before_the_stand_and_nothing_else_does():
+    text = README.read_text(encoding="utf-8")
+    block = text[text.index("<!-- clean-install:5 -->"):text.index("<!-- /clean-install:5 -->")]
+    assert block.index("deploy/stand/pull-images.sh --apply") < block.index("deploy/stand/reset.sh")
+    prose = text[text.index("**5. Images, then a fresh stand"):text.index("<!-- clean-install:5 -->")]
+    assert "only step of blocks 5 to 13 that reaches an image registry" in prose
+
+
+# --- block 8: the bot's answer must be the success reply --------------------------------------------------------
+
+class SimLog(http.server.BaseHTTPRequestHandler):
+    messages: list = []
+
+    def do_GET(self):  # noqa: N802
+        body = json.dumps({"messages": self.messages}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def sim_log(messages):
+    handler = type("Handler", (SimLog,), {"messages": messages})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+# The block waits 120 s: the clock of the run is sped up so that a refusal shows in a fraction of a second.
+FAST_CLOCK = ("import sys, time\n_real, _sleep = time.monotonic, time.sleep\n"
+              "time.monotonic = lambda: _real() * 5000\ntime.sleep = lambda s: _sleep(s / 5000)\n"
+              "sys.argv = sys.argv[1:]\nexec(compile(open(sys.argv[0]).read(), sys.argv[0], 'exec'))\n")
+
+
+def wait_for_the_bot(blocks, tmp_path, messages):
+    script = tmp_path / "wait.py"
+    script.write_text(heredocs(blocks / "8.sh")[1], encoding="utf-8")
+    server = sim_log(messages)
+    try:
+        return subprocess.run([sys.executable, "-c", FAST_CLOCK, str(script),
+                               f"http://127.0.0.1:{server.server_port}/sim/log?wait=0"],
+                              capture_output=True, text=True, timeout=60, env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+    finally:
+        server.shutdown()
+
+
+def chat(*items):
+    return [{"side": side, "text": text} for side, text in items]
+
+
+@pytest.mark.parametrize("reply", ["Сбор материалов завершён. Готовлю пост.", "Збір матеріалів завершено. Готую пост.",
+                                   "Collection has ended. I’m preparing the post."])
+def test_block_eight_accepts_the_batch_finished_reply_in_any_language(blocks, tmp_path, reply):
+    result = wait_for_the_bot(blocks, tmp_path, chat(("person", "готово"), ("bot", "Принято файлов: 1."), ("bot", reply)))
+    assert result.returncode == 0, result.stderr
+    assert f"bot: {reply}" in result.stdout
+
+
+@pytest.mark.parametrize("name, messages", [
+    ("error reply", chat(("person", "готово"), ("bot", "обработка фото не удалась"))),
+    ("only the acknowledgement", chat(("person", "готово"), ("bot", "Принято файлов: 1."))),
+    ("generic error", chat(("person", "готово"), ("bot", "Что-то пошло не так."))),
+    ("no answer", chat(("person", "готово"))),
+    ("success of an earlier batch", chat(("bot", "Сбор материалов завершён. Готовлю пост."), ("person", "готово"))),
+])
+def test_block_eight_fails_on_any_other_answer(blocks, tmp_path, name, messages):
+    result = wait_for_the_bot(blocks, tmp_path, messages)
+    assert result.returncode != 0, name
+    assert "batch-finished reply" in result.stderr
+
+
+def test_the_batch_finished_phrase_is_still_what_the_bot_says():
+    from content_factory.bot.texts import TEXTS
+    assert set(TEXTS) == {"uk", "ru", "en"} and all("batch_finished" in phrases for phrases in TEXTS.values())
+
+
+# --- block 11: the DRAFT row is required next to `published` -------------------------------------------------------
+
+def slot_db(path, *, version=2, approved=2, approvals=(("admin", 2),), demo=0, drafts=(), deliveries=()):
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE slot(tenant_slug, id, version, approved_version, at);
+        CREATE TABLE event_log(tenant_slug, slot_id, event, details, at);
+        CREATE TABLE postiz_draft(tenant_slug, slot_id, post_id);
+        CREATE TABLE postiz_post(tenant_slug, slot_id, post_id);
+        CREATE TABLE delivery(tenant_slug, slot_id, state, error, created_at);
+    """)
+    con.execute("INSERT INTO slot VALUES('kolos','slot1',?,?,'2026-12-15T10:05:00+00:00')", (version, approved))
+    for number, (via, at_version) in enumerate(approvals):
+        con.execute("INSERT INTO event_log VALUES('kolos','slot1','slot_approved',?,?)",
+                    (json.dumps({"via": via, "version": at_version, "actor": "tg:111"}), f"2026-12-15T10:0{number}:00+00:00"))
+    for post_id in drafts:
+        con.execute("INSERT INTO postiz_draft VALUES('kolos','slot1',?)", (post_id,))
+    for state in deliveries:
+        con.execute("INSERT INTO delivery VALUES('kolos','slot1',?,NULL,'2026-12-15T10:05:10+00:00')", (state,))
+    for _ in range(demo):
+        con.execute("INSERT INTO postiz_draft VALUES('demo','slot9','d1')")
+    con.commit()
+    con.close()
+    return path
+
+
+def run_wait_block(blocks, tmp_path, db):
+    script = tmp_path / "wait11.py"
+    script.write_text(heredocs(blocks / "11.sh")[0], encoding="utf-8")
+    return subprocess.run([sys.executable, "-c", FAST_CLOCK, str(script), str(db), "slot1"],
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_block_eleven_needs_the_draft_row_besides_published(blocks, tmp_path):
+    with_draft = run_wait_block(blocks, tmp_path, slot_db(tmp_path / "a.db", drafts=["p1"], deliveries=["published"]))
+    assert with_draft.returncode == 0, with_draft.stderr
+    assert "published at" in with_draft.stdout and "DRAFT p1" in with_draft.stdout
+    without = run_wait_block(blocks, tmp_path, slot_db(tmp_path / "b.db", deliveries=["published"]))
+    assert without.returncode != 0 and "no postiz_draft row" in without.stderr
+    empty_id = run_wait_block(blocks, tmp_path, slot_db(tmp_path / "c.db", drafts=[None], deliveries=["published"]))
+    assert empty_id.returncode != 0 and "no postiz_draft row" in empty_id.stderr
+
+
+def test_block_eleven_still_fails_on_a_failed_delivery(blocks, tmp_path):
+    result = run_wait_block(blocks, tmp_path, slot_db(tmp_path / "d.db", drafts=["p1"], deliveries=["failed"]))
+    assert result.returncode != 0 and "delivery failed" in result.stderr
+
+
+# --- block 12: it asserts one receipt, the admin approval of the current version, no demo rows ----------------------
+
+def receipt_block(blocks, tmp_path, receipts, **db):
+    """Block 12 whole, with `clean exec` answering `receipts` and the install's database built by slot_db."""
+    state = tmp_path / "state"
+    (state / "factory-data").mkdir(parents=True)
+    slot_db(state / "factory-data/factory.sqlite3", **db)
+    (tmp_path / "venv/bin").mkdir(parents=True)
+    (tmp_path / "venv/bin/python").symlink_to(sys.executable)
+    (tmp_path / "receipts.json").write_text(json.dumps(receipts), encoding="utf-8")
+    (tmp_path / "cf-clean.rc").write_text(f"""state={state}; venv={tmp_path}/venv; slot=slot1
+clean() {{ cat > /dev/null; cat "{tmp_path}/receipts.json"; }}
+cf() {{ echo "cf $*"; }}
+""")
+    return run_block(blocks / "12.sh", tmp_path)
+
+
+def receipts(count=1, message_id=True):
+    return {"provider_posts": count, "receipts": [{"chat_id": -100, **({"message_id": n + 1} if message_id else {})}
+                                                   for n in range(count)]}
+
+
+def test_block_twelve_passes_on_the_good_run(blocks, tmp_path):
+    result = receipt_block(blocks, tmp_path, receipts(), drafts=["p1"], deliveries=["published"])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "receipt message 1, approved via=admin at version 2, demo untouched"
+    assert "approved 2026-12-15T10:00:00+00:00 slot1 version=2 via=admin tg:111" in result.stdout
+
+
+@pytest.mark.parametrize("name, got, db, message", [
+    ("two receipts", receipts(2), {}, "exactly one receipt"),
+    ("no receipt", receipts(0), {}, "exactly one receipt"),
+    ("receipt without an ID", receipts(message_id=False), {}, "message_id"),
+    ("approved by cli", receipts(), {"approvals": [("cli", 2)]}, "via=admin"),
+    ("admin approval of an older version", receipts(), {"approvals": [("admin", 1)]}, "current version"),
+    ("slot moved after the approval", receipts(), {"version": 3, "approved": 2}, "current version"),
+    ("no approval at all", receipts(), {"approvals": []}, "via=admin"),
+    ("demo rows", receipts(), {"demo": 1}, "tenant demo has 1 Postiz rows"),
+])
+def test_block_twelve_fails_when_a_claim_does_not_hold(blocks, tmp_path, name, got, db, message):
+    result = receipt_block(blocks, tmp_path, got, **db)
+    assert result.returncode != 0, name
+    assert message in result.stderr, result.stderr
+
+
 # --- the author-path gate ----------------------------------------------------------------------------------------
 
 def test_author_path_gate_finds_a_planted_path(tmp_path):
@@ -111,6 +415,21 @@ def test_author_path_gate_finds_a_planted_path(tmp_path):
     result = run("--gate-paths", f"factory={factory}", f"postiz={postiz}")
     assert result.returncode == 1
     assert result.stdout.strip() == "1 author paths, first factory:src/app.py:1: /Users/"
+
+
+def test_author_path_gate_finds_the_home_of_any_user_not_only_the_caller(tmp_path):
+    me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+    other = "somebody-else" if me != "somebody-else" else "someone-else"
+    factory = repo(tmp_path / "factory", {"src/a.py": f"P = '/home/{other}/media'\n",
+                                          "src/b.py": f"P = '/home/{me}/media'\n",
+                                          "src/c.py": "P = '/home/'\nQ = '/homeless/x/y'\n"})
+    postiz = repo(tmp_path / "postiz", {"deploy/x.sh": "echo /Users/pavel/www\n"})
+    result = run("--gate-paths", f"factory={factory}", f"postiz={postiz}")
+    assert result.returncode == 1
+    assert result.stdout.startswith("3 author paths, first ")
+    assert f"factory:src/a.py:1: /home/{other}/" in result.stderr
+    assert f"factory:src/b.py:1: /home/{me}/" in result.stderr
+    assert "postiz:deploy/x.sh:1: /Users/" in result.stderr and "src/c.py" not in result.stderr
 
 
 def test_author_path_gate_keeps_line_exceptions_to_their_line(tmp_path):
@@ -125,6 +444,8 @@ def test_author_path_gate_keeps_line_exceptions_to_their_line(tmp_path):
 
 
 def test_author_path_gate_passes_on_this_factory_and_a_clean_fork(tmp_path):
+    if not (ROOT / ".git").exists():
+        pytest.skip("the gate reads `git ls-files`: this copy of the factory is not a git work tree (S3 mirror)")
     postiz = repo(tmp_path / "postiz", {"README.md": "Postiz\n"})
     result = run("--gate-paths", f"factory={ROOT}", f"postiz={postiz}")
     assert result.returncode == 0, result.stderr
@@ -173,19 +494,159 @@ def test_usage_needs_the_fork_source():
     assert result.returncode == 2 and "--postiz-src is required" in result.stderr and result.stdout == ""
 
 
+class Host:
+    """A fake host for host_problem: stubs of the tools in one directory that is also the blocks' PATH."""
+
+    def __init__(self, tmp_path):
+        self.dir = tmp_path / "host"
+        self.bin = self.dir / "bin"
+        self.sock_path = self.dir / "d.sock"
+        self.system_python = self.dir / "system-python"
+        self.uname = ("Linux", "x86_64")
+        self.bin.mkdir(parents=True)
+        for name in ("git", "curl", "ss", "openssl"):
+            executable(self.bin / name, "exit 0")
+        self.docker()
+        executable(self.bin / "python3", f'exec {sys.executable} "$@"')
+        self.bwrap()
+        self.system_python_tool()
+        self._sock = socket.socket(socket.AF_UNIX)
+        self._sock.bind(str(self.sock_path))
+
+    def docker(self, info="/var/lib/docker|name=seccomp,profile=builtin", info_rc=0, compose=True, buildx=True):
+        executable(self.bin / "docker", f"""case "$1" in
+  info) echo '{info}'; exit {info_rc} ;;
+  compose) {'echo v2' if compose else 'exit 1'} ;;
+  buildx) {'echo v0.17' if buildx else 'exit 1'} ;;
+esac""")
+
+    def bwrap(self, fails=False):
+        body = ('echo "bwrap: No permissions to create new namespace" >&2; exit 1' if fails
+                else 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')
+        executable(self.bin / "bwrap", body)
+
+    def system_python_tool(self, tzdata=True):
+        # The jail's python: it only has to say whether the zone loads.
+        executable(self.system_python, "" if tzdata else 'case "$*" in *zoneinfo*) exit 1 ;; esac')
+
+    def problem(self, sock=None):
+        script = ('source "$1"; CLEAN_PATH=$2; DOCKER_SOCK=$3; SYSTEM_PYTHON=$4\n'
+                  f'uname() {{ case "$1" in -s) echo "{self.uname[0]}" ;; -m) echo "{self.uname[1]}" ;; esac; }}\n'
+                  "host_problem")
+        done = subprocess.run(["bash", "-c", script, "_", str(SCRIPT), str(self.bin), str(sock or self.sock_path),
+                               str(self.system_python)], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    def close(self):
+        self._sock.close()
+
+
+@pytest.fixture
+def host(tmp_path):
+    fake = Host(tmp_path)
+    yield fake
+    fake.close()
+
+
+def test_a_host_with_everything_has_no_problem(host):
+    assert host.problem() == ""
+
+
+def test_the_preflight_names_the_missing_tool(host):
+    for tool in ("git", "curl", "ss", "openssl", "docker", "python3", "bwrap"):
+        saved = (host.bin / tool).read_text()
+        (host.bin / tool).unlink()
+        assert host.problem().startswith(f"{tool} is missing from PATH="), tool
+        executable(host.bin / tool, saved.split("\n", 1)[1])
+    assert host.problem() == ""
+
+
+def test_the_preflight_names_the_platform(host):
+    host.uname = ("Darwin", "arm64")
+    assert host.problem() == "Linux is required, this host is Darwin"
+    host.uname = ("Linux", "aarch64")
+    assert host.problem().startswith("amd64 is required") and "aarch64" in host.problem()
+    host.uname = ("Linux", "amd64")
+    assert host.problem() == ""
+
+
+def test_the_preflight_names_the_docker_problem(host):
+    absent = host.problem(sock=host.dir / "none.sock")
+    assert absent.startswith("no Docker socket at ") and "rootful" in absent
+    host.docker(info="Cannot connect to the Docker daemon", info_rc=1)
+    assert "does not answer: Cannot connect" in host.problem()
+    host.docker(info="/home/u/.local/share/docker|name=seccomp,name=rootless")
+    assert "is rootless, the install needs rootful Docker" in host.problem()
+    host.docker(compose=False)
+    assert host.problem() == "docker compose v2 is missing"
+    host.docker(buildx=False)
+    assert host.problem() == "docker buildx is missing"
+
+
+def test_the_preflight_names_python_bubblewrap_and_tzdata(host):
+    executable(host.bin / "python3", "exit 1")
+    assert host.problem().startswith("python3 3.12 or newer with venv is missing")
+    executable(host.bin / "python3", f'exec {sys.executable} "$@"')
+    host.system_python.unlink()
+    assert "is missing (the offline curator of kolos runs it)" in host.problem()
+    host.system_python_tool(tzdata=False)
+    assert "has no system tzdata for Europe/Kyiv" in host.problem()
+    host.bwrap(fails=True)
+    problem = host.problem()
+    assert problem.startswith("bubblewrap cannot start a jail") and "user namespaces" in problem
+    assert "No permissions to create new namespace" in problem
+
+
+# --- relative sources, the dist cache ---------------------------------------------------------------------------
+
+def test_relative_sources_are_resolved_against_the_callers_directory(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub/postiz-cf.bundle").write_text("x")
+    (tmp_path / "factory-dir").mkdir()
+    cases = {
+        "sub/postiz-cf.bundle": f"{os.path.realpath(tmp_path)}/sub/postiz-cf.bundle",
+        "./factory-dir": f"{os.path.realpath(tmp_path)}/factory-dir",
+        "https://example.org/r.git": "https://example.org/r.git",
+        "git@example.org:org/r.git": "git@example.org:org/r.git",
+        "/abs/none.bundle": "/abs/none.bundle",
+        "missing.bundle": "missing.bundle",
+    }
+    for given, expected in cases.items():
+        assert call("abs_source", given, cwd=tmp_path).stdout == expected, given
+    assert call("abs_dir", "cache/dist", cwd=tmp_path).stdout == f"{tmp_path}/cache/dist"
+    assert call("abs_dir", "/var/tmp/cache", cwd=tmp_path).stdout == "/var/tmp/cache"
+    assert call("abs_dir", "", cwd=tmp_path).stdout == ""
+
+
+def test_dist_is_cache_only_when_build_sh_says_so(tmp_path):
+    def used(text):
+        log = tmp_path / "build.log"
+        log.write_text(text, encoding="utf-8")
+        return call("dist_used", str(log)).stdout.strip()
+
+    assert used("node t=3s\nimage sha256:abc t=2s\ntotal t=5s\ndist=cache\n") == "cache"
+    assert used("node t=900s\nimage sha256:abc t=2s\ntotal t=905s\ndist=build\n") == "build"
+    assert used("a new cache: nothing printed\n") == "build"
+    assert used("dist=cache\nbroken later\ndist=build\n") == "build"
+    assert call("dist_used", str(tmp_path / "missing.log")).stdout.strip() == "build"
+
+
 # --- gates after the run and the result line --------------------------------------------------------------------
 
 def test_bind_gate_and_home_gate(tmp_path):
     root = tmp_path / "root"
     (root / "home/.docker").mkdir(parents=True)
-    config = tmp_path / "config.json"
-    inside = {"type": "bind", "source": str(root / "state/tls/ca.pem"), "target": "/run/ca.pem"}
-    config.write_text(json.dumps({"services": {"cft-bot": {"volumes": [inside, {"type": "volume", "source": "x"}]}}}))
-    assert call("gate_binds", str(root), str(config)).returncode == 0
-    outside = {"type": "bind", "source": "/srv/data", "target": "/data"}
-    config.write_text(json.dumps({"services": {"cft-bot": {"volumes": [inside, outside]}}}))
-    refused = call("gate_binds", str(root), str(config))
+    binds = tmp_path / "binds.json"
+    inside = {"service": "cft-bot", "source": str(root / "state/tls/ca.pem")}
+    binds.write_text(json.dumps([inside]))
+    ok = call("gate_binds", str(root), str(binds))
+    assert ok.returncode == 0 and ok.stdout.strip() == "1 binds, all under the root"
+    binds.write_text(json.dumps([inside, {"service": "cft-bot", "source": "/srv/data"}]))
+    refused = call("gate_binds", str(root), str(binds))
     assert refused.returncode == 1 and refused.stdout.strip() == "1 binds outside the root, first cft-bot:/srv/data"
+    binds.write_text("[]")
+    assert call("gate_binds", str(root), str(binds)).returncode == 1
     (root / "home/.docker/config.json").write_text('{"currentContext": "default"}')
     assert call("gate_home", str(root / "home")).returncode == 0
     (root / "home/.git-credentials").write_text("https://user:token@example.org\n")
@@ -193,17 +654,49 @@ def test_bind_gate_and_home_gate(tmp_path):
     assert found.returncode == 1 and found.stdout.strip() == "credential files in home: .git-credentials"
 
 
-def evidence(path, receipts=1, release="1", via="admin", demo=0):
+def test_the_bind_snippet_keeps_the_bind_list_and_none_of_the_secrets(tmp_path):
+    root = tmp_path / "root"
+    (root / "check").mkdir(parents=True)
+    (root / "home").mkdir()
+    config = {"services": {
+        "cft-factory": {"environment": {"FACTORY_JWT_SECRET": "JWT-SECRET-VALUE"},
+                        "volumes": [{"type": "bind", "source": str(root / "state/factory-data"), "target": "/data"},
+                                    {"type": "volume", "source": "pgdata", "target": "/var/lib/postgresql"}]},
+        "cft-bot": {"environment": {"CFT_DEMO_BOT_TOKEN": "7001:BOT-TOKEN-VALUE"},
+                    "volumes": [{"type": "bind", "source": str(root / "state/tls/ca.pem"), "target": "/run/ca.pem"}]},
+        "cft-fake": {"environment": ["CFT_SIM_WEBHOOK_SECRET=WEBHOOK-SECRET-VALUE"]},
+    }}
+    (root / "config.json").write_text(json.dumps(config))
+    (root / "cf-clean.rc").write_text('clean() { cat "$root/config.json"; }\nroot=%s\n' % root)
+    snippet = root / "check/gate-binds.sh"
+    log = root / "check/logs.log"
+    done = subprocess.run(["bash", "-c", 'source "$1"; write_config "$2"; run_clean "$3" "$4" "$2"', "_", str(SCRIPT),
+                           str(snippet), str(root), str(log)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr + (log.read_text() if log.exists() else "")
+    binds = json.loads((root / "check/binds.json").read_text())
+    assert binds == [{"service": "cft-bot", "source": str(root / "state/tls/ca.pem")},
+                     {"service": "cft-factory", "source": str(root / "state/factory-data")}]
+    assert not (root / "check/compose-config.json").exists()
+    for path in (root / "check").rglob("*"):
+        if path.is_file():
+            text = path.read_text(errors="replace")
+            assert not any(secret in text for secret in ("JWT-SECRET-VALUE", "BOT-TOKEN-VALUE", "WEBHOOK-SECRET-VALUE")), path
+    assert call("gate_binds", str(root), str(root / "check/binds.json")).returncode == 0
+
+
+def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True, status=None, version=2, approved=2,
+             approval_version=2):
     path.mkdir()
-    (path / "receipts.json").write_text(json.dumps(
-        {"provider_posts": receipts, "receipts": [{"message_id": n + 1, "chat_id": -100} for n in range(receipts)]}))
+    (path / "receipts.json").write_text(json.dumps({"provider_posts": receipts, "receipts": [
+        {"chat_id": -100, **({"message_id": n + 1} if message_id else {})} for n in range(receipts)]}))
     (path / "slot.txt").write_text("slot1\n")
-    (path / "status.txt").write_text(
-        "slot1 2026-12-15T10:05:00+00:00 post v2 approved=2 cancelled=False missed=False cft-telegram=published\n"
-        f'  cft-telegram: external_ids={{"post_id":"p1","release_id":"{release}"}} (+1 not shown)\n')
+    ids = {"post_id": "p1", **({"release_id": release} if release is not None else {})}
+    (path / "status.txt").write_text(status if status is not None else (
+        f"slot1 2026-12-15T10:05:00+00:00 post v{version} approved={approved} cancelled=False missed=False "
+        f"cft-telegram=published\n  cft-telegram: external_ids={json.dumps(ids, separators=(',', ':'))} (+1 not shown)\n"))
     (path / "db.json").write_text(json.dumps({
-        "slot": [[2, 2]], "approvals": [[via, 2]],
-        "deliveries": [["published", json.dumps({"post_id": "p1", "release_id": release})]],
+        "slot": [[version, approved]], "approvals": [[via, approval_version]],
+        "deliveries": [["published", json.dumps(ids)]],
         "kolos_drafts": [["p1"]], "demo_postiz": [[demo]],
     }))
     return path
@@ -216,6 +709,54 @@ def test_checks_of_the_receipt_status_audit_and_demo(tmp_path):
                                ("via", {"via": "cli"}, "check-audit"), ("demo", {"demo": 1}, "check-demo")):
         failed = call("check_result", str(evidence(tmp_path / name, **kwargs)))
         assert failed.returncode == 1 and failed.stdout.split()[0] == step, (name, failed.stdout)
+
+
+def test_an_id_that_is_missing_never_matches(tmp_path):
+    # Before: str(None) == str(None), a receipt and a delivery without IDs passed as equal.
+    both = evidence(tmp_path / "both", message_id=False, release=None)
+    failed = call("check_result", str(both))
+    assert failed.returncode == 1 and failed.stdout.split()[0] == "check-receipts" and "no message_id" in failed.stdout
+    no_release = evidence(tmp_path / "no-release", release=None)
+    failed = call("check_result", str(no_release))
+    assert failed.returncode == 1 and failed.stdout.split()[0] == "check-status", failed.stdout
+    (tmp_path / "blank").mkdir()
+    blank = evidence(tmp_path / "blank/x", release="")
+    failed = call("check_result", str(blank))
+    assert failed.returncode == 1 and failed.stdout.split()[0] == "check-status", failed.stdout
+    # The status of an unrelated line must not rescue a delivery without a release ID either.
+    no_status_id = evidence(tmp_path / "no-status-id", status=(
+        "slot1 2026-12-15T10:05:00+00:00 post v2 approved=2 cancelled=False missed=False cft-telegram=published\n"
+        '  cft-telegram: external_ids={"post_id":"p1"}\n'))
+    failed = call("check_result", str(no_status_id))
+    assert failed.returncode == 1 and failed.stdout.split()[0] == "check-status", failed.stdout
+
+
+def test_the_status_line_is_the_one_under_the_slots_own_head_line(tmp_path):
+    head = "{} 2026-12-15T10:05:00+00:00 post v2 approved=2 cancelled=False missed=False cft-telegram=published\n"
+    ids = '  cft-telegram: external_ids={{"post_id":"{}","release_id":"{}"}}\n'
+    neighbour_after = head.format("slot1") + head.format("slot2") + ids.format("p2", "1")
+    failed = call("check_result", str(evidence(tmp_path / "after", status=neighbour_after)))
+    assert failed.returncode == 1 and failed.stdout.split()[0] == "check-status", failed.stdout
+    neighbour_before = head.format("slot0") + ids.format("p0", "9") + head.format("slot1") + ids.format("p1", "1")
+    good = call("check_result", str(evidence(tmp_path / "before", status=neighbour_before)))
+    assert good.returncode == 0, good.stdout
+    other_slot_only = head.format("slot9") + ids.format("p9", "1")
+    failed = call("check_result", str(evidence(tmp_path / "other", status=other_slot_only)))
+    assert failed.returncode == 1 and failed.stdout.split()[0] == "check-status", failed.stdout
+    similar = head.format("slot10") + ids.format("p10", "1")  # "slot1" is a prefix of "slot10" only without the space
+    failed = call("check_result", str(evidence(tmp_path / "similar", status=similar)))
+    assert failed.returncode == 1 and failed.stdout.split()[0] == "check-status", failed.stdout
+
+
+def test_the_admin_approval_must_be_of_the_slots_current_version(tmp_path):
+    old = call("check_result", str(evidence(tmp_path / "old", version=2, approved=2, approval_version=1)))
+    assert old.returncode == 1 and old.stdout.split()[0] == "check-audit" and "current version 2" in old.stdout
+    moved = call("check_result", str(evidence(tmp_path / "moved", version=3, approved=2, approval_version=2)))
+    assert moved.returncode == 1 and moved.stdout.split()[0] == "check-audit", moved.stdout
+    unapproved = call("check_result", str(evidence(tmp_path / "none", version=2, approved=None, approval_version=2)))
+    assert unapproved.returncode == 1 and unapproved.stdout.split()[0] == "check-audit", unapproved.stdout
+    current = call("check_result", str(evidence(tmp_path / "current", version=3, approved=3, approval_version=3)))
+    assert current.returncode == 0, current.stdout
 
 
 def test_result_lines_are_one_line_each():
