@@ -502,3 +502,31 @@ def test_window_opening_during_the_mirror_reads_creates_no_draft(
         return
     assert fake.calls == [] and fake.posts == {}  # not one request of the mirror: no DRAFT created or updated
     assert report.mirror.synced == 0
+
+
+@pytest.mark.parametrize("nth", range(2, 9))
+def test_window_opening_during_a_read_inside_the_mirror_gate_creates_no_draft(
+        respx_mock, store, tenant, slot, client, monkeypatch, nth):
+    # Review round 2 (Fable): the read that crosses the window is one INSIDE the gate (its owner check), not one before.
+    channel = tenant.channels[0]
+    channel.publisher, channel.type, channel.external_id = "postiz", "ig", "int-1"
+    monkeypatch.setenv(channel.secret_ref, "fake-key")
+    monkeypatch.setenv("CF_POSTIZ_URL", "https://postiz.test")
+    start = window_start(tenant)
+    moment = [start - timedelta(hours=3)]
+    slot.at = moment[0] + timedelta(hours=1)
+    store.add_slot(slot)
+    fake = FakePostiz(respx_mock, {"int-1": "instagram"}, moment[0])
+    calls, opened_at = [], []
+
+    def nth_read(_store):
+        calls.append(1)
+        if len(calls) == nth:
+            opened_at.append(len(fake.calls))  # the requests made so far went out before the window opened
+            return True
+        return False
+    crossing_read(monkeypatch, moment, start + timedelta(minutes=1), "active_publisher", when=nth_read)
+    tick(store, tenant, clock=lambda: moment[0], client=client, mirror=True)
+    # Whatever owner read the window opens on, no DRAFT is written after it.
+    after = fake.calls[opened_at[0]:] if opened_at else []
+    assert not [c for c in after if c.method in ("POST", "PUT")], (nth, opened_at, [c.method for c in fake.calls])
