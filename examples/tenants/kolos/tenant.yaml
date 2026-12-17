@@ -1,0 +1,47 @@
+schema_version: 1
+slug: kolos
+name: Пекарня Колос
+kind: commerce
+timezone: Europe/Kyiv
+shabbat_locations:
+  - name: Kyiv
+    lat: 50.4501
+    lon: 30.5234
+    tz: Europe/Kyiv
+languages:
+  content: [uk]
+  ops: uk
+  contributors: [uk]
+brand:
+  logo: logo.svg
+  font: Inter
+  subtitle_style: білий текст на темному тлі
+policy_file: policy.md
+facts_ref: facts.json
+facts_version: sha256:eba2c7dde6ccbe1581872ef3ed75d84f9d954e9bc90b07a18ad903afd17fc30f
+postiz_org_id: cft-org
+postiz_api_key_ref: CFT_ORG_API_KEY
+schedule:
+  daily_caps: {post: 2, reel: 0, story: 0}
+  min_gap_minutes: 30
+  hours: ["00:00", "24:00"]
+  blackout:
+    - type: weekly
+      from: "fri 15:00"
+      to: "sat 21:00"
+    - type: sunset_shabbat
+      lat: 50.4501
+      lon: 30.5234
+      margin_before_min: 30
+      margin_after_min: 70
+approval:
+  mode: manual
+channels:
+  - id: cft-telegram
+    type: tg_channel
+    publisher: postiz
+    external_id: cft-telegram
+    secret_ref: CFT_ORG_API_KEY
+    voice: Пишіть українською, просто й доброзичливо. Використовуйте факти з каталогу тверджень.
+    capabilities: [post]
+    active_publisher: factory
