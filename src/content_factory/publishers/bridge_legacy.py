@@ -529,11 +529,7 @@ def export(store: Store, tenant: Tenant, target: str | Path, *, apply: bool = Fa
     with (plan.target / ".plan.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            # The window may have opened while media was copied or the lock awaited: decide again, right before writing.
             allowed, restriction = plan.additions_allowed, plan.restriction
-            if allowed:
-                allowed, restriction = _shabbat(now if now is not None else datetime.now(timezone.utc), tenant, None)
-                restriction = "" if allowed else f"window changed during apply: {restriction}"
             # Copying and waiting for the lock take time: a cancel, revision, lost approval or cutover of a channel
             # that happened meanwhile must not be written back as if it were still approved.
             for sid, (entry, _) in list(desired.items()):
@@ -552,6 +548,15 @@ def export(store: Store, tenant: Tenant, target: str | Path, *, apply: bool = Fa
                     rejected[sid] = "media not copied: the id was blocked when the export was planned"
                 applied = _assemble(plan.target, desired, plan.media, current, tenant.slug,
                                     allowed, restriction, rejected)
+            # The window may have opened while media was copied, the lock awaited or the rows above read: it is asked
+            # LAST, after every read of this apply and right before the journal and the writes, on a clock taken here.
+            # Opened: nothing is added, the plan is only withdrawn from.
+            if allowed:
+                allowed, why = _shabbat(now if now is not None else datetime.now(timezone.utc), tenant, None)
+                if not allowed:
+                    restriction = f"window changed during apply: {why}"
+                    applied = _assemble(plan.target, desired, plan.media, current, tenant.slug,
+                                        allowed, restriction, rejected)
             journal(applied)
             if applied.current_approvals != applied.approvals:
                 _save(plan.target / "approvals.json", applied.approvals)

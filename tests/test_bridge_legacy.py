@@ -690,6 +690,39 @@ def test_window_opening_during_apply_turns_it_into_withdrawals_only(store, tenan
     assert (target / "media/cf").is_dir()
 
 
+@pytest.mark.parametrize("crosses", [False, True])
+def test_window_opening_while_the_rows_are_reread_under_the_lock_writes_no_addition(
+        store, tenant, target, make, now, monkeypatch, crosses):
+    """The window is asked after the last read under the lock. `now` is not pinned: the clock is the module's own,
+    replaced by one that a slow `_stale` read moves into the window."""
+    make("old")
+    run(store, tenant, target, now, apply=True)
+    make("new")
+    store.cancel(tenant.slug, "old")
+    clock = [now]
+
+    class Moving(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    real = bridge._stale
+
+    def slow(*args, **kwargs):
+        reason = real(*args, **kwargs)
+        if crosses:
+            clock[0] = bridge.shabbat.check(now, tenant.shabbat_locations).window.start + timedelta(minutes=1)
+        return reason
+    monkeypatch.setattr(bridge, "datetime", Moving)
+    monkeypatch.setattr(bridge, "_stale", slow)
+    plan = bridge.export(store, tenant, target, apply=True, channel_map={"wwg-gbp": "gbp"})
+    if not crosses:
+        assert plan.additions_allowed and len(read(target)) == 1  # "new" replaced "old"
+        return
+    assert not plan.additions_allowed and "window changed during apply" in plan.restriction
+    assert read(target) == []  # "old" withdrawn, "new" not written: the plan file takes no addition in the window
+
+
 # --- cross-family review of T2.5 (REVIEW-T2.5, findings 1-3 and the clash found while verifying them) ---
 
 def at_lock(monkeypatch, target, action):

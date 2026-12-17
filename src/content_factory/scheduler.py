@@ -11,7 +11,7 @@ import httpx
 from . import admission, guard_journal, shabbat
 from .config import Channel, Tenant
 from .models import ActivePublisher, Asset, Delivery, Result, Slot, State, is_imported_delivery_key
-from .planner import admit, blackout_violations
+from .planner import admit, blackout_violations, shabbat_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError, PublishRejected
 from .publishers.postiz import DraftRef, PROMOTION_REJECTED, PROMOTION_STAGES, STAGE_VERIFIED, guard_doubt_error, minute
@@ -293,16 +293,19 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
         slot_hash = None
 
         def gate() -> None:
+            # Every read and hash comes first and the clock is taken after them: a read that outlasts the opening of
+            # the window must not let a DRAFT write through on a time taken before it. A closed window is named
+            # before a changed slot, as it always was.
+            fresh = store.get_slot(tenant.slug, slot.id)
+            changed = (fresh.version != slot.version or (fresh.cancelled or fresh.missed) != remove
+                       or (slot_hash is not None and store.content_hash(fresh, media=store.media(fresh)) != slot_hash)
+                       or (not remove and store.active_publisher(tenant.slug, channel_id) != ActivePublisher.FACTORY))
             now = clock()
             verdict = shabbat.check(now, tenant.shabbat_locations)
             violations = blackout_violations(now, tenant)
             if not verdict.allowed or violations:
                 raise PolicyBlocked(verdict.reason if not verdict.allowed else ", ".join(violations))
-            fresh = store.get_slot(tenant.slug, slot.id)
-            if (fresh.version != slot.version or (fresh.cancelled or fresh.missed) != remove
-                    or (slot_hash is not None and store.content_hash(fresh, media=store.media(fresh)) != slot_hash)
-                    or (not remove and
-                        store.active_publisher(tenant.slug, channel_id) != ActivePublisher.FACTORY)):
+            if changed:
                 raise PolicyBlocked("slot changed during draft sync")
 
         adapter = None
@@ -470,7 +473,10 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
         if delivery.state not in (State.ACCEPTED, State.UNKNOWN) or is_imported_delivery_key(delivery.delivery_key):
             continue
         def read_gate() -> None:
-            violations = blackout_violations(clock(), tenant)
+            # A provider GET is a request too: the platform window holds with `schedule.blackout: []` and an unreadable
+            # window denies, as for a send. No lead: a read uploads nothing.
+            now = clock()
+            violations = shabbat_violations(now, tenant, "reconcile", []) + blackout_violations(now, tenant)
             if violations:
                 raise PolicyBlocked(", ".join(violations))
 
@@ -518,11 +524,24 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         or fresh.media_ids != slot.media_ids or set(fresh.channel_ids) != set(slot.channel_ids)
                         or (fingerprint is not None and store.content_hash(fresh) != fingerprint)):
                     raise PolicyBlocked("slot content changed during submission")
-                if clock() - fresh.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
+                # The platform window is not a tenant blackout: it holds with `schedule.blackout: []`, and a window
+                # that cannot be computed denies. Every request of every adapter passes here (MANIFEST: Shabbat,
+                # approval and limits before every publishing HTTP request), and so does the selection before the
+                # delivery fence. The media of the fresh slot set the send lead (a transfer may end after the
+                # window opens).
+                media = store.media(fresh)
+                history = store.history(tenant.slug)
+                attempts = store.channel_attempts(tenant.slug)
+                late = clock() - fresh.at > timedelta(minutes=tenant.schedule.max_lateness_minutes)
+                violations = admit(fresh.model_copy(update={"at": clock(), "channel_ids": [channel_id]}), tenant,
+                                   history, channel_attempts=attempts)
+                # LAST step, after every read, hash and history load above: a read that outlasts the opening of the
+                # window must not let a request through on a time taken before it. A closed window is named first.
+                closed = shabbat_violations(clock(), tenant, "send", media)
+                if closed:
+                    raise PolicyBlocked(", ".join(closed))
+                if late:
                     raise PolicyBlocked("maximum lateness exceeded")
-                candidate = fresh.model_copy(update={"at": clock(), "channel_ids": [channel_id]})
-                violations = admit(candidate, tenant, store.history(tenant.slug),
-                                   channel_attempts=store.channel_attempts(tenant.slug))
                 if violations:
                     raise PolicyBlocked(", ".join(violations))
 
@@ -534,7 +553,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             try:
                 channel = tenant.channel(channel_id)
                 media = store.media(slot)
-                send_gate()
+                send_gate()  # selection: a deny hashes nothing, builds no adapter and writes no delivery
                 fingerprint = store.content_hash(slot)
                 adapter = factory(channel, client, send_gate, checkpoint)
                 wire(adapter)
@@ -562,6 +581,9 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         ref = _draft_ref(row)
                         adapter.lookup_draft = lambda slot, channel: ref
                         _wire_draft_update(store, adapter, key)
+                # LAST step before the fence: the hash, the adapter and the draft lookup above took time, and a
+                # delivery written after the window opened would end `failed` at its first request and be skipped.
+                send_gate()
                 if previous:
                     ids = previous.external_ids
                     # Once linked, retries must keep using the same draft. Keep ambiguous

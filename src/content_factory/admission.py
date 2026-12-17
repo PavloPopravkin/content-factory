@@ -34,9 +34,9 @@ from . import guard_journal
 from .config import Tenant
 from .guard_journal import LEASE, STEP_OF_METHOD
 from .models import ActivePublisher, Asset, Kind, Model, Slot, new_id
-from .planner import admit as plan_admit
+from .planner import admit as plan_admit, shabbat_violations
 from .publishers.postiz import PROMOTION_REJECTED, PROMOTION_STAGES, PROVIDERS
-from .shabbat import Code, Verdict, check as shabbat_check
+from .shabbat import check as shabbat_check
 from .storage import Store, media_digest, payload_hash, utc_text
 
 PLATFORM_KEY_ID = "platform"
@@ -266,33 +266,19 @@ def entry_path(post: PostFacts | None) -> str:
     return method if method in ENTRY_PATHS else "unknown"
 
 
-def _shabbat_reasons(verdict: Verdict) -> list[str]:
-    """Stable codes from docs/automation-inventory.md CF-5. A computation error is told apart from a real Shabbat."""
-    if verdict.is_error:
-        return ["shabbat_unknown", f"shabbat_error:{verdict.code.value}"]
-    return ["shabbat_deadline" if verdict.code == Code.SEND_DEADLINE else "shabbat_window"]
-
-
-def _shabbat(now: datetime, tenant: Tenant, step: str, media: Sequence[Asset]) -> list[str]:
-    # The send lead covers a transfer that may end after the window opens, so it applies to the reservation of
-    # `send` AND to every step of it (a later album item uploads again). `finalize` publishes what an earlier send
-    # uploaded: only the window holds it.
-    lead = None if step != "send" or not media else "video" if any(a.kind == "video" for a in media) else "photo"
-    verdict = shabbat_check(now, tenant.shabbat_locations, lead)
-    return [] if verdict.allowed else _shabbat_reasons(verdict)
-
-
 def _owner_reasons(store: Store, tenant: str, channel_id: str) -> list[str]:
     owner = store.active_publisher(tenant, channel_id)
     return [] if owner == ActivePublisher.FACTORY else [f"channel_owner:{owner.value}"]
 
 
 def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, post_id: str, step: str,
-                media: Sequence[Asset], now: datetime) -> list[str]:
+                media: Sequence[Asset], now: datetime, clock: Callable[[], datetime]) -> list[str]:
     """What can change between two HTTP requests of one attempt, checked before EACH of them (MANIFEST: Shabbat,
     approval and limits before every publishing request): the Shabbat window and lead, the owner of the channel,
     the promotion evidence, and the planner (approval, caps, gap, working hours, blackout, cancel, missed).
-    Runs inside the caller's BEGIN IMMEDIATE, on the decision clock."""
+    Runs inside the caller's BEGIN IMMEDIATE, on the decision clock `now`, except the window: it asks `clock` as the
+    last thing this function does, after every read, so a slow read cannot carry an allow across the opening of the
+    window. The reasons keep their order (promotion, window, owner, planner)."""
     row = store.db.execute("SELECT external_ids FROM delivery WHERE tenant_slug=? AND slot_id=? AND channel_id=?",
                            (tenant.slug, slot.id, channel_id)).fetchone()
     reasons = []
@@ -303,12 +289,11 @@ def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, post_
         if (not isinstance(ids, dict) or ids.get("post_id") != post_id or ids.get("stage") not in PROMOTION_STAGES
                 or ids.get(PROMOTION_REJECTED, False) is not False):
             reasons.append("promotion_unproven")
-    reasons += _shabbat(now, tenant, step, media)
-    reasons += _owner_reasons(store, tenant.slug, channel_id)
+    owner = _owner_reasons(store, tenant.slug, channel_id)
     candidate = slot.model_copy(update={"at": now, "channel_ids": [channel_id]})
-    reasons += [f"policy:{v}" for v in plan_admit(candidate, tenant, store.history(tenant.slug),
-                                                  channel_attempts=store.channel_attempts(tenant.slug))]
-    return reasons
+    policy = [f"policy:{v}" for v in plan_admit(candidate, tenant, store.history(tenant.slug),
+                                                channel_attempts=store.channel_attempts(tenant.slug))]
+    return reasons + shabbat_violations(clock(), tenant, step, media) + owner + policy
 
 
 def _needs_approval(tenant: Tenant, slot: Slot) -> bool:
@@ -422,12 +407,15 @@ def _settle(store: Store, tenant: Tenant, request: ReserveRequest, clock: Callab
         if (store.get_slot(tenant.slug, slot.id) != slot or store.media(slot) != media
                 or store.payload(slot, media=media) != expected or _links(store, post_id) != links):
             reasons.append("slot_changed")
-        reasons += _live_rules(store, tenant, slot, channel_id, post_id, step, media, now)
+        # The journal reads come first and `_live_rules` last: it asks the Shabbat window after every read of this
+        # decision. The reasons are put together in the contract order (live rules, lateness, fence, finalize).
+        fence = guard_journal.fence_reasons(store, tenant.slug, post_id, step, now)
+        finalize = _finalize_reasons(store, tenant, request, slot, post_id) if step == "finalize" else []
+        reasons += _live_rules(store, tenant, slot, channel_id, post_id, step, media, now, clock)
         if step == "send" and now - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
             reasons.append("max_lateness")  # a late START is refused; a finalize continues what started in time
-        reasons += guard_journal.fence_reasons(store, tenant.slug, post_id, step, now)
-        if step == "finalize":
-            reasons += [r for r in _finalize_reasons(store, tenant, request, slot, post_id) if r not in reasons]
+        reasons += fence
+        reasons += [r for r in finalize if r not in reasons]
         attempt_id, lease_until = "", None
         if not reasons:
             attempt_id, lease_until = guard_journal.open_attempt(
@@ -499,7 +487,7 @@ def decide_step(store: Store, tenants: Mapping[str, Tenant], request: StepReques
                 or current_hash != fresh.approved_hash or not store._journaled(fresh)):
             reasons.append("approval_withdrawn")  # withdrawn, reset (other bytes), or no longer covering the payload
         reasons += [r for r in _live_rules(store, tenant, fresh, row["channel_id"], row["postiz_post_id"],
-                                          row["step"], media, now)
+                                          row["step"], media, now, clock)
                     if r not in reasons]
         allowed = not reasons
         guard_journal.journal_step(store, row, seq=request.seq, method=request.request.method,
@@ -538,7 +526,7 @@ def decide_context(store: Store, tenants: Sequence[Tenant], request: ContextRequ
             reasons = [] if is_connect_call(request) else ["connect_method_disabled"]
             if key_id != PLATFORM_KEY_ID:
                 reasons.append("connect_needs_platform_key")  # an organisation key speaks only inside its attempts
-            reasons += [] if verdict.allowed else _shabbat_reasons(verdict)
+            reasons += verdict.reasons
         else:
             reasons = [f"unclassified_method:{request.method or 'unknown'}"[:128]]
         _record(store, tenant_slug=None, org=key_id, post_id="", slot_id=None, path="unknown", step=request.context,
@@ -574,9 +562,7 @@ def decide_automation(store: Store, tenants: Mapping[str, Tenant], everyone: Seq
     if not reasons:
         locations = (tenant.shabbat_locations if tenant is not None
                      else [place for owner in everyone for place in owner.shabbat_locations])
-        verdict = shabbat_check(now, locations)
-        if not verdict.allowed:
-            reasons = _shabbat_reasons(verdict)
+        reasons = shabbat_check(now, locations).reasons
     if reasons:
         with store.db:
             _record(store, tenant_slug=tenant.slug if tenant is not None else None, org=key_id, post_id="",
