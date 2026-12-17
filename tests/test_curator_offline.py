@@ -233,6 +233,7 @@ BAD = {
     "reserved policy.md": (["policy.md"], "stages itself"),
     "reserved prompt.md": (["prompt.md"], "stages itself"),
     "reserved assets dir": (["assets/x.py"], "stages itself"),
+    "under reserved input.json": (["input.json/menu.txt"], "stages itself"),
     "twice": (["offline_curator.py", "offline_curator.py"], "twice"),
     "too big": (["big.bin"], "at most"),
     "too many": ([f"f{n}.txt" for n in range(21)], "at most 20"),

@@ -352,7 +352,7 @@ class CuratorRunner:
                     or any(part in ("", ".", "..") for part in parts)):
                 raise CuratorConfigError(f"input_files entry {name!r} must be a relative path inside the tenant "
                                          "directory (no absolute path, no `..`, no empty parts)")
-            if name in INPUT_RESERVED or parts[0] in INPUT_RESERVED_DIRS:
+            if name in INPUT_RESERVED or parts[0] in INPUT_RESERVED_DIRS or parts[0] in INPUT_RESERVED:
                 raise CuratorConfigError(f"input_files entry {name!r} would replace a file the runner stages itself")
             if name in dict(found):
                 raise CuratorConfigError(f"input_files names {name!r} twice")
