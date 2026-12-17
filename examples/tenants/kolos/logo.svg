@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img">
+  <title>Колос</title>
+  <rect width="64" height="64" rx="12" fill="#63381d"/>
+  <path d="M32 51V24m0 7c-8 0-13-5-13-11 8 0 13 5 13 11Zm0 10c8 0 13-5 13-11-8 0-13 5-13 11Zm0-17c-5-5-5-11 0-16 5 5 5 11 0 16Z"
+        fill="none" stroke="#ffd387" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

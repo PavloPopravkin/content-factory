@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "approvedBy": {"name": "Тестова роль стенда"},
+  "approvedAtUtc": "2026-12-17T00:00:00Z",
+  "bakery": {
+    "hours": "неділя-п’ятниця, 08:00-14:00",
+    "address": "місто Тістоград, провулок Паперових Булок, 12",
+    "ryeBreadPriceUah": 85
+  },
+  "prohibitedPublicClaims": []
+}
