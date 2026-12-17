@@ -1,0 +1,12 @@
+# Offline curator of the example tenant `kolos` (curator/runner.py CuratorConfig, PLAN-p10-clean-install section 2).
+# No login, no key, no network: a deterministic stdlib script that the runner stages into input/ and runs in the
+# same bwrap jail and under the same contract v2 as a real curator. Needs Linux with bubblewrap.
+# To use a real curator instead, replace `command` and `env_allow` (see tenants/wwg/curator.yaml) and drop
+# `input_files`.
+command: [/usr/bin/python3, -I, "{input_dir}/offline_curator.py"]
+sandbox: bwrap
+input_files: [offline_curator.py]
+prompt_file: curator.md
+timeout_s: 60
+max_attempts: 2
+max_runs_per_day: 20

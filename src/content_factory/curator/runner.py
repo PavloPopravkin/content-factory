@@ -20,7 +20,8 @@ material and prints proposed slots as JSON. This module owns everything around i
   is a stop (fail closed), never a "go".
 * Sandbox. The subprocess gets a scrubbed environment (no inherited variables; only `env_allow`, which may never
   name a channel, Postiz or bot secret), its own temp directory as cwd and HOME, read-only COPIES of the inputs of
-  this one tenant and batch, its own session (the whole process group dies on stop) and a cap on file size.
+  this one tenant and batch (plus the tenant files its config names in `input_files`), its own session (the
+  whole process group dies on stop) and a cap on file size.
   It has no database handle and no network credential of ours. See docs/curator-runner.md for what this does not
   isolate (no kernel-level jail: wrap `command` in bwrap/sandbox-exec/docker for that).
   With `sandbox: bwrap` (sandbox.py) the command runs in a bubblewrap jail that shows it nothing of the host but the
@@ -101,6 +102,11 @@ CAPTION_LIMITS = {"ig": 2200, "gmb": 1500}
 PLAN_HORIZON = timedelta(days=21)  # how far ahead input.json shows planned slots and Shabbat windows
 MAX_NOTES = 8000
 ERROR_TEXT = 1000
+# What `input_files` may name. The runner writes these into input/ itself, so a tenant file must not replace them.
+INPUT_RESERVED = frozenset({"input.json", "contract.json", "policy.md", "prompt.md"})
+INPUT_RESERVED_DIRS = frozenset({"assets", "previews"})
+MAX_INPUT_FILES = 20
+INPUT_FILE_MAX_BYTES = 1024 * 1024
 
 
 class CuratorConfigError(ValueError):
@@ -121,7 +127,8 @@ class ContractError(ValueError):
 
 class CuratorConfig(Model):
     """`tenants/<slug>/curator.yaml`. Placeholders in `command`: {box} {input_dir} {contract} {contract_json}
-    {prompt}."""
+    {prompt}. `input_files` are checked when the runner is built (CuratorRunner), not here: they need the tenant
+    directory."""
     command: list[str] = Field(min_length=1)
     # `bwrap` jails the command (sandbox.py); `none` is for tests and trusted local scripts only.
     sandbox: Literal["none", "bwrap"] = "none"
@@ -129,6 +136,9 @@ class CuratorConfig(Model):
     sandbox_ro_paths: list[str] = Field(default_factory=list)
     # Markdown prompt inside the tenant directory. Staged as input/prompt.md and fed to the command's stdin.
     prompt_file: str | None = None
+    # Files of the tenant directory (relative paths) staged read-only into input/ next to prompt.md. This is how a
+    # tenant ships its own curator script: the jail shows the command nothing of the tenant directory itself.
+    input_files: list[str] = Field(default_factory=list)
     timeout_s: float = Field(default=900, gt=0, le=6 * 3600)
     max_attempts: int = Field(default=3, ge=1, le=10)
     retry_delay_s: float = Field(default=60, ge=0)
@@ -308,6 +318,7 @@ class CuratorRunner:
             self._inside_tenant_dir(tenant.policy_file)  # fail now, not on the first run
         if config.prompt_file is not None:
             self._prompt_path()
+        self._input_file_paths()  # fail now, not on the first run
         self._check_env_allow()
         self._jail, self._executable = self._build_jail() if config.sandbox == "bwrap" else (None, None)
 
@@ -324,6 +335,33 @@ class CuratorRunner:
     def _prompt_path(self) -> Path:
         assert self.config.prompt_file is not None
         return self._inside_tenant_dir(self.config.prompt_file)
+
+    def _input_file_paths(self) -> list[tuple[str, Path]]:
+        """`config.input_files` as (name inside input/, real file). Anything that could reach outside the tenant
+        directory or replace a file the runner stages itself is a CuratorConfigError. The same check runs again
+        when the files are copied, so a file swapped for a link after construction is caught there."""
+        names = self.config.input_files
+        if not names:
+            return []
+        if len(names) > MAX_INPUT_FILES:
+            raise CuratorConfigError(f"input_files names {len(names)} files, at most {MAX_INPUT_FILES} are allowed")
+        found: list[tuple[str, Path]] = []
+        for name in names:
+            parts = name.split("/")
+            if (not name or name.startswith("/") or "\\" in name or "\0" in name
+                    or any(part in ("", ".", "..") for part in parts)):
+                raise CuratorConfigError(f"input_files entry {name!r} must be a relative path inside the tenant "
+                                         "directory (no absolute path, no `..`, no empty parts)")
+            if name in INPUT_RESERVED or parts[0] in INPUT_RESERVED_DIRS or parts[0] in INPUT_RESERVED:
+                raise CuratorConfigError(f"input_files entry {name!r} would replace a file the runner stages itself")
+            if name in dict(found):
+                raise CuratorConfigError(f"input_files names {name!r} twice")
+            path = self._inside_tenant_dir(name)  # resolves links: one pointing out of the directory fails here
+            size = path.stat().st_size
+            if size > INPUT_FILE_MAX_BYTES:
+                raise CuratorConfigError(f"input_files entry {name!r} is {size} bytes, at most {INPUT_FILE_MAX_BYTES}")
+            found.append((name, path))
+        return found
 
     def _secret_names(self) -> set[str]:
         """Every secret name the platform knows, of every tenant: the curator of one tenant must not hold any."""
@@ -921,12 +959,16 @@ class CuratorRunner:
             if job.batch_key.startswith(BOT_BATCH_PREFIX):
                 with (inputs / "prompt.md").open("a", encoding="utf-8") as prompt:
                     prompt.write(BOT_BATCH_PROMPT)
+            for name, source in self._input_file_paths():  # copies, like the assets: no link back to the tenant files
+                (inputs / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, inputs / name)
         except (CuratorConfigError, OSError) as exc:
             raise CuratorInputError(str(exc)) from exc
+        directories = [p for p in inputs.rglob("*") if p.is_dir()]
         for path in inputs.rglob("*"):
             if path.is_file():
                 path.chmod(0o400)
-        for directory in (inputs / "assets", inputs / "previews", inputs):
+        for directory in (*directories, inputs):
             directory.chmod(0o500)
         return box
 
