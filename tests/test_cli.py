@@ -3,15 +3,17 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 
+import pytest
 from typer.testing import CliRunner
 
 from content_factory.admin.auth import link_postiz_user, member_for
 from content_factory.cli import app
 from content_factory.config import load_tenant
-from content_factory.models import Role
+from content_factory.models import Result, Role, State
 from content_factory.storage import Store
 
 runner = CliRunner()
@@ -156,6 +158,68 @@ def test_slot_move_refuses_a_slot_with_a_delivery(tmp_path, monkeypatch):
     with Store(tmp_path / "db.sqlite3") as store:
         slot = store.get_slot("demo", slot_id)
     assert slot.version == 1 and slot.approved_version == 1
+
+
+def test_slot_move_cannot_overtake_a_delivery_that_begins_during_it(tmp_path, monkeypatch):
+    """Review probe: a worker began a delivery right after `cf slot move` saw none, and the slot ended at v2 with a
+    v1 delivery in `submitting`. The move now holds the write lock from its delivery check to the version bump."""
+    slot_id = add_slot(tmp_path)
+    outcome = []
+    original = Store.deliveries
+    with Store(tmp_path / "db.sqlite3") as worker:
+        worker.db.execute("PRAGMA busy_timeout=50")
+        stale = worker.get_slot("demo", slot_id)
+
+        def interleave(self, tenant, slot_id=None):
+            rows = original(self, tenant, slot_id)
+            if self is not worker and not rows and not outcome:
+                try:
+                    worker.begin_delivery(stale, "demo-feed")
+                    outcome.append("began")
+                except sqlite3.OperationalError:
+                    outcome.append("locked")
+            return rows
+
+        monkeypatch.setattr(Store, "deliveries", interleave)
+        target = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=2)
+        moved = invoke(tmp_path, "slot", "move", slot_id, "--tenant", "demo", "--at", target.isoformat())
+        monkeypatch.setattr(Store, "deliveries", original)
+        assert moved.exit_code == 0 and "v2" in moved.output, moved.output
+        assert outcome == ["locked"]
+        assert worker.deliveries("demo", slot_id) == []
+        with pytest.raises(ValueError, match="stale slot"):
+            worker.begin_delivery(stale, "demo-feed")
+
+
+def test_status_prints_only_safe_receipt_fields(tmp_path):
+    """An imported legacy receipt keeps the old system's whole dictionary, credentials included."""
+    slot_id = add_slot(tmp_path)
+    receipt = {"message_id": 4417, "message_ids": [4417, 4418], "url": "https://t.me/demo/4417?token=SYNTH-URL-TOKEN#top",
+               "permalink": "https://user:SYNTH-PASSWORD@example.test/p/9?sig=SYNTH-SIG",
+               "access_token": "SYNTH-ACCESS", "Api-Key": "SYNTH-APIKEY", "clientSecret": "SYNTH-SECRET",
+               "refresh_token": "SYNTH-REFRESH", "cookie": "SYNTH-COOKIE", "signature": "SYNTH-SIGNATURE",
+               "containers": [{"id": "c1", "auth": "SYNTH-AUTH"}], "raw_response": {"note": "SYNTH-RAW"}, "note": "SYNTH-NOTE"}
+    with Store(tmp_path / "db.sqlite3") as store:
+        delivery = store.begin_delivery(store.get_slot("demo", slot_id), "demo-feed")
+        store.checkpoint(delivery, Result(state=State.PUBLISHED, external_ids=receipt))
+    status = invoke(tmp_path, "status", "--tenant", "demo")
+    assert status.exit_code == 0, status.output
+    line = next(row for row in status.output.splitlines() if "external_ids=" in row)
+    assert '"message_id":4417' in line and '"message_ids":[4417,4418]' in line
+    assert '"url":"https://t.me/demo/4417"' in line and '"permalink":"https://example.test/p/9"' in line
+    assert '"containers":[{"auth":"***","id":"c1"}]' in line
+    for key in ("access_token", "Api-Key", "clientSecret", "refresh_token", "cookie", "signature"):
+        assert f'"{key}":"***"' in line
+    assert "(+2 not shown)" in line  # raw_response and note
+    assert "SYNTH" not in status.output and "raw_response" not in line
+
+
+def test_status_receipt_view_keeps_publisher_ids(tmp_path):
+    from content_factory.receipt_view import safe_receipt
+    kept = {"dry_id": "d1", "post_id": "p1", "ig_id": "i1", "release_id": "r1", "story_ids": ["s1"], "stage": "promoted",
+            "publish_date": "2026-10-25T10:00:00.000Z", "sequence_complete": True, "network": "instagram",
+            "video_sessions": ["v1"], "video_post_ids": {"v1": "p2"}, "photo_uploads": ["u1"], "name": "accounts/1/posts/2"}
+    assert safe_receipt(kept) == (kept, 0)
 
 
 def add_member(tmp_path, tg_user_id, role="admin"):

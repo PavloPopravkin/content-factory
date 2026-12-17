@@ -23,6 +23,7 @@ from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
 from .models import Asset, BotBinding, BotMode, Kind, Member, Role, Slot
+from .receipt_view import safe_receipt
 from .scheduler import mirror_drafts as run_mirror_drafts, tick as run_tick
 from .storage import LockedError, Store, Via
 
@@ -344,8 +345,7 @@ def slot_move(ctx: typer.Context, slot_id: str, tenant: Annotated[str, typer.Opt
         raise ValueError(f"--at must be in the future: {at}")
     with Store(ctx.obj.db) as store:
         store.migrate()
-        slot = store.get_slot(tenant, slot_id)
-        revised = store.revise(tenant, slot_id, caption=slot.caption, at=moved_at)
+        revised = store.revise(tenant, slot_id, caption=None, at=moved_at)  # None: keep the caption as stored now
     typer.echo(f"moved {slot_id} to {revised.at.isoformat()} v{revised.version}; approval cleared")
 
 
@@ -462,8 +462,9 @@ def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
                        f"approved={slot.approved_version} cancelled={slot.cancelled} missed={slot.missed} {states}")
             for delivery in deliveries:
                 if delivery.external_ids:
-                    ids = json.dumps(delivery.external_ids, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                    typer.echo(f"  {delivery.channel_id}: external_ids={ids}")
+                    receipt, hidden = safe_receipt(delivery.external_ids)  # a credential never reaches the terminal
+                    ids = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    typer.echo(f"  {delivery.channel_id}: external_ids={ids}" + (f" (+{hidden} not shown)" if hidden else ""))
                 if delivery.error:
                     typer.echo(f"  {delivery.channel_id}: {delivery.error}")
                 if delivery.next_attempt_at:

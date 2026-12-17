@@ -88,6 +88,96 @@ def test_roundtrip_approval_revision_cancel(store, slot, photo, approver):
     assert events == ["approver_added", "slot_added", "slot_approved", "slot_revised", "slot_cancelled"]
 
 
+def second_writer(store):
+    """Another connection to the same file that fails fast on a locked database instead of waiting 10 s."""
+    writer = Store(store.path)
+    writer.db.execute("PRAGMA busy_timeout=50")
+    return writer
+
+
+def test_revise_keeps_the_write_lock_from_the_delivery_check_to_the_bump(store, slot, monkeypatch):
+    """The review probe: a worker began a delivery right after revise saw none, and the slot became v2 with a v1
+    delivery. The check and the bump now share one write transaction, so the worker is locked out until the commit."""
+    store.add_slot(slot)
+    outcome = []
+    original = Store.deliveries
+    with second_writer(store) as worker:
+        def interleave(self, tenant, slot_id=None):
+            rows = original(self, tenant, slot_id)
+            if self is store and not rows and not outcome:
+                try:
+                    worker.begin_delivery(slot, slot.channel_ids[0])
+                    outcome.append("began")
+                except sqlite3.OperationalError:
+                    outcome.append("locked")
+            return rows
+        with monkeypatch.context() as patched:
+            patched.setattr(Store, "deliveries", interleave)
+            revised = store.revise(slot.tenant_slug, slot.id, caption="Moved", at=slot.at + timedelta(hours=1))
+        assert outcome == ["locked"]
+        assert revised.version == 2 and store.deliveries(slot.tenant_slug, slot.id) == []
+        with pytest.raises(ValueError, match="stale slot"):
+            worker.begin_delivery(slot, slot.channel_ids[0])  # the worker still holds v1
+
+
+def test_begin_delivery_keeps_the_write_lock_from_the_version_check_to_the_insert(store, slot, monkeypatch):
+    """The other side of the same race: a revise must not commit between the version check and the insert."""
+    store.add_slot(slot)
+    outcome = []
+    original = Store.get_slot
+    with second_writer(store) as editor:
+        def interleave(self, tenant, slot_id):
+            found = original(self, tenant, slot_id)
+            if self is store and not outcome:
+                try:
+                    editor.revise(tenant, slot_id, caption="Edited", at=slot.at)
+                    outcome.append("revised")
+                except sqlite3.OperationalError:
+                    outcome.append("locked")
+            return found
+        with monkeypatch.context() as patched:
+            patched.setattr(Store, "get_slot", interleave)
+            delivery = store.begin_delivery(slot, slot.channel_ids[0])
+        assert outcome == ["locked"]
+        assert delivery.delivery_key.endswith(":v1:" + slot.channel_ids[0])
+        assert store.get_slot(slot.tenant_slug, slot.id).version == 1
+
+
+def test_concurrent_revisions_get_two_versions_and_the_older_card_stays_invalid(store, slot, approver, monkeypatch):
+    store.add_slot(slot)
+    outcome = []
+    original = Store.deliveries
+    with second_writer(store) as worker:
+        def interleave(self, tenant, slot_id=None):
+            rows = original(self, tenant, slot_id)
+            if self is store and not outcome:
+                try:
+                    worker.revise(tenant, slot_id, caption="Second", at=slot.at)
+                    outcome.append("committed")
+                except sqlite3.OperationalError:
+                    outcome.append("locked")
+            return rows
+        with monkeypatch.context() as patched:
+            patched.setattr(Store, "deliveries", interleave)
+            first = store.revise(slot.tenant_slug, slot.id, caption="First", at=slot.at)
+        assert outcome == ["locked"]  # not two writers on the same version
+        card = store.issue_approval_nonce(slot.tenant_slug, slot.id,
+                                          expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+        second = worker.revise(slot.tenant_slug, slot.id, caption="Second", at=slot.at)
+    assert (first.version, second.version, card.slot_version) == (2, 3, 2)
+    with pytest.raises(ApprovalError, match="slot changed since the approval card was issued"):
+        store.approve(slot.tenant_slug, slot.id, actor=approver, via="bot", nonce=card.nonce)
+    assert store.get_slot(slot.tenant_slug, slot.id).approved_version is None
+
+
+def test_revise_without_a_caption_keeps_the_stored_one(store, slot):
+    store.add_slot(slot)
+    store.revise(slot.tenant_slug, slot.id, caption="Edited by an admin", at=slot.at)
+    moved = store.revise(slot.tenant_slug, slot.id, caption=None, at=slot.at + timedelta(days=1))
+    assert (moved.version, moved.caption) == (3, "Edited by an admin")
+    assert store.get_slot(slot.tenant_slug, slot.id) == moved
+
+
 @pytest.mark.parametrize("action", ["cancel", "revise", "miss"])
 def test_slot_changes_reset_mirror_backoff_for_all_its_channels(store, tenant, slot, now, action):
     second_channel = tenant.channels[0].model_copy(update={"id": "second"})
