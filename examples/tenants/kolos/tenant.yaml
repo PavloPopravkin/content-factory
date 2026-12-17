@@ -17,6 +17,8 @@ brand:
   font: Inter
   subtitle_style: білий текст на темному тлі
 policy_file: policy.md
+# facts_version is the digest of facts.json as src/content_factory/facts.py computes it; after editing facts.json
+# run tests/test_example_tenants.py, its failure message prints the new value.
 facts_ref: facts.json
 facts_version: sha256:eba2c7dde6ccbe1581872ef3ed75d84f9d954e9bc90b07a18ad903afd17fc30f
 postiz_org_id: cft-org

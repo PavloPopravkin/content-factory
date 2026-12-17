@@ -39,4 +39,16 @@ def test_kolos_claims_compile_against_pinned_facts():
     policy = load_facts_policy(KOLOS / "claims.yaml", KOLOS / tenant.facts_ref, tenant_slug=tenant.slug)
 
     assert tenant.facts_version == policy.version
-    assert "hours" in policy.catalog()
+    assert set(policy.catalog()) >= {"hours", "address", "rye_bread_price"}  # every claim is active, none held
+    # Every placeholder the tenant's own policy.md shows is a claim of the catalogue.
+    import re
+    refs = set(re.findall(r"\{\{claim:([a-z][a-z0-9_]*)", (KOLOS / "policy.md").read_text()))
+    assert refs and refs <= set(policy.catalog()), refs
+
+
+def test_kolos_keeps_the_platform_rules_of_the_demo_tenant():
+    tenant, demo = load_tenant(KOLOS), load_tenant(EXAMPLES / "demo")
+    channel, = tenant.channels
+    assert channel.active_publisher == "factory" and channel.secret_ref == tenant.postiz_api_key_ref
+    assert tenant.schedule.blackout == demo.schedule.blackout  # weekly and sunset Shabbat, the same margins
+    assert tenant.shabbat_locations
