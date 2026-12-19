@@ -191,8 +191,8 @@ Fixed in round 2: findings 1-4, 10, 12, 13, 14. Still open, P2:
   `HASH_VERSION` и `admission.observed_payload`.
 - Тенанты читаются при старте процесса; правка YAML требует рестарта API. Таблица `policy_nonce` чистится при вызовах, а
   не по таймеру.
-- OPS-3 (forward_auth `/cf/auth`) помечен в инвентаре как `plan:T1.5` и здесь не сделан: список разрешённых путей зависит
-  от T0.3 по реальному Caddy.
+- OPS-3 (Caddy `forward_auth` на внутренний `/policy/gate`) помечен в инвентаре как `plan:T1.5`. T0.3 сверяет список
+  разрешённых путей по реальному Caddy и контроллерам форка. План и источники в [policy-api.md](docs/policy-api.md#шлюз-postiz-ops-3).
 
 ## Открыто после T1.9, адаптер Postiz (2026-11-05)
 Протокол и таблица исходов: `docs/postiz.md`. Закрыто: DRAFT, затем promote через `PUT status` (дата не меняется), связь журналится до promote, `ERROR` без доказанного отказа guard это `unknown`, `gmb` в `PROVIDERS` и в `Channel.type`, принадлежность интеграции организации (сервер отдаёт 400 на чужой id, адаптер сверяет провайдера по `providerIdentifier`).

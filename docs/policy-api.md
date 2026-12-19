@@ -59,8 +59,21 @@ CF_POLICY_HMAC_SECRET=<не короче 32 байт>  CF_DB=.cf/content_factory
 Watchdog (`health.py`, [health.md](health.md)) раз в минуту шлёт `{"phase":"probe"}` под ключом `platform` и ждёт
 подписанный `403 health_probe` (guard-contract.md, раздел 6). Решения и `GuardEvent` нет.
 
+## Шлюз Postiz OPS-3
+
+Схема T0.3 в [DECISIONS.md](../DECISIONS.md). Внутренний `GET /policy/gate` ещё предстоит реализовать. Он решает, разрешён ли исходный запрос к Postiz в окне шабата. Вход человека остаётся на `POST /cf/sso`.
+
+Прод Caddy на S2 отправляет `/_next/*`, `/api/*`, `/uploads/*` и `/favicon*` прямо на `4007`. Остальные запросы идут через `fanout_server.py` на `8912`. Эталон `/home/claude/caddy-sites/croscor-infra.caddy:34-43`. На стенде надо сохранить обе ветки и проверить, что решение шлюза применяется к обеим.
+
+| Поведение в окне | Источник |
+|---|---|
+| Сохранить чтение публичного превью `/p/{id}`, его API и разрешённых производных медиа. Методы и пути перечислить явно. | Форк `de0f8f45`, `apps/frontend/src/app/(app)/(preview)/p/[id]/page.tsx:42`, `apps/backend/src/api/routes/public.controller.ts:54`, `var/docker/nginx.conf:20,36` |
+| Закрыть запись комментариев на том же ресурсе. | Форк `de0f8f45`, `apps/backend/src/api/routes/public.controller.ts:81` |
+| Закрыть аналитику Public API и управление webhook Postiz. GET аналитики может обновлять токен и обращаться к провайдеру. | Форк `de0f8f45`, `apps/backend/src/public-api/routes/v1/public.integrations.controller.ts:708`, `libraries/nestjs-libraries/src/database/prisma/integrations/integration.service.ts:596`, `apps/backend/src/api/routes/webhooks.controller.ts:22` |
+| Сохранить пассивный вход Telegram `POST /cf/tg/{bot_id}` по действующему контракту. Остальные входящие webhook проверять по отдельности. | `src/content_factory/bot/gateway.py:398`, [инвентарь, раздел 3](automation-inventory.md#3-что-разрешено-в-окне-и-четыре-структурных-инварианта) |
+
+Приёмка на стенде `postiz-cf-test` по M2 из инвентаря. Проверка `/launches` без сессии должна вернуть отказ во входе или перенаправление на экран входа. На прод 19.12 этот запрос вернул 307. Открыть превью выдуманного поста. В окне шлюз должен блокировать действия с внешним эффектом. При недоступной фабрике запрос к Postiz должен завершиться отказом. На этих проверках провайдеры остаются заглушками.
+
 ## Не в этой задаче
 
-- Шаттер OPS-3 (Caddy `forward_auth` на `/cf/auth`): в инвентаре строка OPS-3 по-прежнему `plan:T1.5`. Список
-  разрешённых путей фиксирует T0.3 по реальному Caddy.
 - Клиент guard в форке: перевод на этот транспорт (NEXT п.3б), список правок в guard-contract.md, раздел 10.
