@@ -38,11 +38,11 @@ if want tests; then
     .venv/bin/pip install -q -e ".[dev]" >/dev/null 2>&1 || exit 97
     .venv/bin/python -m pytest -q -p no:cacheprovider'
   rc=$?
-  # the final pytest -q line: "1837 passed, 8 skipped, 1 warning in 94.39s (0:01:34)", optionally framed by "="
-  summary=$(grep -E '^(=+ )?[0-9]+ [a-z]+(, [0-9]+ [a-z]+)* in [0-9.]+s' "$out/pytest.log" | tail -1)
+  # The final pytest line can include two-word counters such as "36 subtests passed".
+  summary=$(grep -E '^(=+ )?[0-9]+ (subtests? )?[a-z]+(, [0-9]+ (subtests? )?[a-z]+)* in [0-9.]+s' "$out/pytest.log" | tail -1)
   case $rc in
-    0) if [[ $summary =~ (^|[=,]\ |^=+\ )[0-9]+\ passed ]] && ! [[ $summary =~ [0-9]+\ (failed|errors?)([ ,]|$) ]]; then ok "tests: pytest on S3 green ($summary)"
-       else inc "tests: exit 0 but no pytest summary, see $out/pytest.log"; fi;;
+    0) if [[ $summary =~ (^|[=,]\ |^=+\ )[1-9][0-9]*\ passed(,|\ in\ ) ]] && ! [[ $summary =~ [0-9]+\ (subtests?\ )?(failed|errors?)([ ,]|$) ]]; then ok "tests: pytest on S3 green ($summary)"
+       else inc "tests: exit 0 but no passing pytest summary, see $out/pytest.log"; fi;;
     74|75) inc "tests: S3 not available (exit $rc), see $out/pytest.log";;
     97) inc "tests: venv or pip install failed on S3, see $out/pytest.log";;
     *) bad "tests: pytest on S3 exit $rc ($summary), see $out/pytest.log"; grep -E "^(FAILED|ERROR) " "$out/pytest.log" | head -20;;
