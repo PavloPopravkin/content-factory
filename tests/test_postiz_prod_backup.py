@@ -296,7 +296,7 @@ def pg_lease_fixture(shell, scenario, root):
         raise OSError(error, os.strerror(error))
     scripts = runpy.run_path(str(SCRIPT.with_name("postiz_backup_checks.py")))
     env = {
-        "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+        "PATH": f"{root / 'bin'}:{Path(sys.executable).parent}:{os.environ['PATH']}",
         "STUB_ROOT": str(root),
         "STUB_BUSYBOX": shutil.which("busybox") or "",
         "POSTGRES_DB": "postiz",
@@ -390,7 +390,7 @@ class PostizBackupTest(unittest.TestCase):
             (alpine / "bash").symlink_to(Path(__file__).resolve())
             (alpine / "setsid").symlink_to(busybox)
         self.env = {
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PATH": f"{bin_dir}:{Path(sys.executable).parent}:{os.environ['PATH']}",
             "STUB_NOW": START,
             "STUB_BIND": str(self.bind),
             "STUB_ROOT": str(self.root),
