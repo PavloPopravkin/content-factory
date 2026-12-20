@@ -7,6 +7,11 @@ if [[ $# != 2 && $# != 4 ]]; then
     exit 2
 fi
 
+# Only diagnostics authored here leave stderr. In particular, subprocess failures can contain snapshot data.
+exec 3>&2 2>/dev/null
+fail() { printf '%s\n' "$1" >&3; exit "${2:-1}"; }
+trap 'fail "refresh operation failed"' ERR
+
 # Fail closed: only an explicit "not in the window" result (exit 1 with empty stderr) lets the refresh run.
 # Exit 0 means Shabbat, exit 2 means the window is unknown, and a crash prints a traceback to stderr.
 guard_status=0
@@ -16,11 +21,9 @@ guard_stderr=$(python3 ~/www/server-root/scripts/lib/shabbat.py --check --for co
 guard_status=${guard_stderr##*rc=}
 guard_stderr=${guard_stderr%rc=*}
 if [[ "$guard_status" == 0 ]]; then
-    echo 'YourHelp shadow refresh paused during Shabbat' >&2
-    exit 1
+    fail "Shabbat window"
 elif [[ "$guard_status" != 1 || -n "$guard_stderr" ]]; then
-    echo 'YourHelp shadow refresh could not verify the Shabbat window' >&2
-    exit 1
+    fail "Shabbat window unknown"
 fi
 
 repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -30,35 +33,55 @@ out_db="$out_dir/$(basename -- "$2")"
 for name in slots.json slots-state.json posted.jsonl; do
     source_file="$snapshot_dir/$name"
     if [[ ! -f "$source_file" || ! -r "$source_file" ]]; then
-        echo "Missing or unreadable snapshot file: $source_file" >&2
-        exit 1
+        fail "missing or unreadable snapshot"
     fi
     # A failed copy leaves an empty file, and an empty state or journal reads as "nothing was ever published".
     if [[ ! -s "$source_file" ]]; then
-        echo "Empty snapshot file: $source_file; keeping the old database" >&2
-        exit 1
+        fail "empty snapshot"
     fi
     if [[ "$out_db" -ef "$source_file" ]]; then
-        echo "Output database overlaps a snapshot file: $source_file" >&2
-        exit 1
+        fail "database overlaps snapshot"
     fi
 done
 
 # One refresh per output database: a slower parallel run must not swap an older plan over a newer one.
 exec 9>>"$out_db.refresh.lock"
 if ! flock -n 9; then
-    echo "Another refresh of $out_db is running; nothing changed" >&2
-    exit 1
+    fail "another refresh holds the lock"
 fi
 
 db_identity() {
     if [[ -e "$out_db" || -L "$out_db" ]]; then
-        stat -Lc '%d:%i:%s:%y:%z' -- "$out_db"
+        stat -Lc '%d:%i|%s|%y|%z' -- "$out_db"
     else
         echo missing
     fi
 }
 previous_identity=$(db_identity)
+if [[ -n "${CFS_YH_EXPECTED_DB_IDENTITY:-}" && "$previous_identity" != "$CFS_YH_EXPECTED_DB_IDENTITY" ]]; then
+    fail "current database changed"
+fi
+
+# Only sidecars already present on entry to a prepared refresh are eligible for the daily recovery (exit 75).
+# A sidecar first seen later can indicate a new writer. Neither case opens or removes the old sidecars.
+has_sidecar() {
+    local path suffix target
+    local paths=("$1")
+    if [[ -L "$1" ]]; then
+        target=$(realpath -e -- "$1") || return 0
+        paths+=("$target")
+    fi
+    for path in "${paths[@]}"; do
+        for suffix in -wal -shm -journal; do
+            [[ ! -e "$path$suffix" && ! -L "$path$suffix" ]] || return 0
+        done
+    done
+    return 1
+}
+if has_sidecar "$out_db"; then
+    if [[ $# == 4 ]]; then fail "current SQLite sidecar" 75; fi
+    fail "current SQLite sidecar"
+fi
 
 scratch=$(mktemp -d -- "$out_dir/.shadow-yh-refresh.XXXXXXXX")
 temp_db="$scratch/shadow.sqlite3"
@@ -81,46 +104,37 @@ sends_clean() {
     local checks rc=0
     checks=$(PYTHONPATH=src .venv/bin/python scripts/shadow_yh_verify.py --db "$1" --sends-only 2>&1) || rc=$?
     if [[ "$rc" != 0 || "$checks" == *'FAIL '* || $(grep -c '^PASS ' <<< "$checks") != 3 ]]; then
-        printf '%s\n' "$checks" >&2
         return 1
     fi
 }
 if [[ -s "$out_db" ]] && ! sends_clean "$out_db"; then
-    echo "The current shadow DB shows traces of sends or cannot be verified; keeping it as evidence: $out_db" >&2
-    exit 1
+    fail "current database failed send checks"
 fi
 
 if [[ $# == 4 ]]; then
     prepared_db="$3"
-    [[ -f "$prepared_db" && -s "$prepared_db" && ! "$prepared_db" -ef "$out_db" ]]
-    for suffix in -wal -shm -journal; do
-        if [[ -e "$prepared_db$suffix" ]]; then
-            echo "SQLite sidecar prevents replacement: $prepared_db" >&2
-            exit 1
-        fi
-    done
-    cp -- "$prepared_db" "$temp_db"
+    [[ -f "$prepared_db" && -s "$prepared_db" && ! "$prepared_db" -ef "$out_db" ]] || fail "invalid staged database"
+    if has_sidecar "$prepared_db"; then fail "staged SQLite sidecar"; fi
+    cp -- "$prepared_db" "$temp_db" || fail "staged database copy failed"
     summary=$(<"$4")
 else
     summary=$(PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants \
         import yourhelp --tenant yourhelp --source "$snapshot_dir/slots.json" \
-        --state "$snapshot_dir/slots-state.json" --journal "$snapshot_dir/posted.jsonl" --db "$temp_db" --apply)
+        --state "$snapshot_dir/slots-state.json" --journal "$snapshot_dir/posted.jsonl" --db "$temp_db" --apply) \
+        || fail "snapshot import failed"
 fi
-printf '%s\n' "$summary"
 
 # An empty or damaged snapshot must never replace a working shadow DB; zero totals cannot be told from damage.
-summary_re='total=([0-9]+) published=([0-9]+) planned=([0-9]+)'
+summary_re='^applied importer=yourhelp tenant=yourhelp (total=([0-9]+) published=([0-9]+) planned=[0-9]+) '
 if [[ ! "$summary" =~ $summary_re ]]; then
-    echo 'Import summary has no totals; keeping the old database' >&2
-    exit 1
+    fail "missing applied import summary"
 fi
-if [[ $# == 2 && ( "${BASH_REMATCH[1]}" == 0 || "${BASH_REMATCH[2]}" == 0 ) ]]; then
-    echo "Snapshot has no entries or no published history (total=${BASH_REMATCH[1]} published=${BASH_REMATCH[2]}); keeping the old database" >&2
-    exit 1
+totals=${BASH_REMATCH[1]}
+if [[ $# == 2 && ( "${BASH_REMATCH[2]}" == 0 || "${BASH_REMATCH[3]}" == 0 ) ]]; then
+    fail "no entries or published history"
 fi
 if [[ "$summary" == *$'\n'"  warning: "* ]]; then
-    echo 'Import reported warnings; keeping the old database' >&2
-    exit 1
+    fail "import reported warnings"
 fi
 
 while IFS= read -r line; do
@@ -128,23 +142,16 @@ while IFS= read -r line; do
     case "${line#*: }" in
         'legacy state without a publication receipt' | 'past plan entry without a publication receipt' | \
         'held for manual approval') ;;
-        *) echo "Unexpected skip reason: $line" >&2; exit 1 ;;
+        *) fail "unexpected import skip reason" ;;
     esac
 done <<< "$summary"
 
-if [[ ! -s "$temp_db" ]]; then
-    PYTHONPATH=src .venv/bin/python -m content_factory.cli --db "$temp_db" db migrate
-fi
+[[ -s "$temp_db" ]] || fail "invalid staged database"
 
 # SQLite sidecars belong to their original database. Never replace a live writer's database.
 check_sidecars() {
-    local db
-    for db in "$out_db" "$temp_db"; do
-        if [[ -e "$db-wal" || -e "$db-shm" || -e "$db-journal" ]]; then
-            echo "SQLite sidecar prevents replacement: $db" >&2
-            exit 1
-        fi
-    done
+    if has_sidecar "$out_db"; then fail "current SQLite sidecar"; fi
+    if has_sidecar "$temp_db"; then fail "staged SQLite sidecar"; fi
 }
 check_sidecars
 
@@ -164,27 +171,25 @@ PY
 if [[ $# == 4 ]]; then
     # Repeat the preflight under the refresh lock, against the actual copy about to be swapped in.
     PYTHONPATH=src .venv/bin/python -m content_factory.shadow_evidence --retain \
-        "$snapshot_dir/slots.json" "$out_db" "$temp_db"
+        "$snapshot_dir/slots.json" "$out_db" "$temp_db" >/dev/null || fail "retained history check failed"
 elif [[ -s "$out_db" ]]; then
-    PYTHONPATH=src .venv/bin/python -m content_factory.shadow_evidence --check-manual "$out_db"
+    PYTHONPATH=src .venv/bin/python -m content_factory.shadow_evidence --check-manual "$out_db" >/dev/null \
+        || fail "retained history check failed"
     new_published=$(published_count "$temp_db")
     if ! old_published=$(published_count "$out_db"); then
-        echo "Cannot count published posts in the current shadow DB $out_db; keeping it" >&2
-        exit 1
+        fail "cannot count current published posts"
     fi
     if (( new_published < old_published )); then
-        echo "Snapshot has fewer published posts ($new_published) than the current shadow DB ($old_published); keeping the old database" >&2
-        exit 1
+        fail "fewer published posts"
     fi
 fi
 # The new database must be as clean as the old one before it takes its place.
 if ! sends_clean "$temp_db"; then
-    echo "The freshly imported shadow DB fails the send checks; keeping the old database" >&2
-    exit 1
+    fail "staged database failed send checks"
 fi
 check_sidecars
 if [[ $(db_identity) != "$previous_identity" ]]; then
-    echo "The current shadow DB changed during refresh; keeping it: $out_db" >&2
-    exit 1
+    fail "current database changed"
 fi
-mv -fT -- "$temp_db" "$out_db"
+mv -fT -- "$temp_db" "$out_db" || fail "database replacement failed"
+printf '%s\n' "$totals"

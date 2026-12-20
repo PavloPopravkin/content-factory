@@ -24,7 +24,7 @@ order() { # order FILE FIRST SECOND: first line matching FIRST comes before the 
 IDF=$(printf 'a%.0s' $(seq 64)); IDP=$(printf 'b%.0s' $(seq 64))
 # insp FILE ID SERVICE CONFIG MOUNTS_JSON: a fake `docker inspect` answer (JSON array of one container).
 insp() {
-    printf '[{"Id":"%s","Config":{"Labels":{"com.docker.compose.project":"postiz-cf-shadow","com.docker.compose.service":"%s","com.docker.compose.project.config_files":"%s"}},"Mounts":[%s]}]\n' \
+    printf '[{"Id":"%s","Config":{"Labels":{"com.docker.compose.project":"postiz-cf-shadow","com.docker.compose.service":"%s","com.docker.compose.project.config_files":"%s"}},"Mounts":[%s],"State":{"Running":false}}]\n' \
         "$2" "$3" "$4" "$5" >"$1"
 }
 bind() { printf '{"Type":"bind","Source":"%s","Destination":"%s"}' "$1" "$2"; }
@@ -105,7 +105,7 @@ touch "$CTL/refresh_started"
 [[ -f "$CTL/refresh_sleep" ]] && sleep 30
 if [[ -f "$CTL/refresh_fail" ]]; then
     echo "Unexpected skip reason: caption CAPTION-SECRET https://user:sekret-pass@evil.example/x"
-    echo "ValueError: bad url https://user:sekret-pass@evil.example" >&2
+    printf '%s\n' 'current SQLite sidecar' 'ValueError: PRIVATE-FILENAME https://user:sekret-pass@evil.example' >&2
     exit 1
 fi
 echo "import yourhelp: total=10 published=4 planned=6 caption CAPTION-SECRET"
@@ -115,8 +115,11 @@ SH
 #!/usr/bin/env bash
 if [[ "$1" == -m && "$2" == content_factory.shadow_evidence && "$3" == --check ]]; then
     echo "retained history check" >>"$CTL/docker.log"
-    [[ ! -f "$CTL/retention_fail" ]]
-    exit $?
+    if [[ -f "$CTL/retention_fail" ]]; then
+        printf '%s\n' 'retained history: confirmed history missing' 'PRIVATE-FILENAME CAPTION-SECRET' >&2
+        exit 1
+    fi
+    exit 0
 fi
 if [[ "$1" == -m && "$2" == content_factory.cli ]]; then
     if [[ " $* " == *" capture-yourhelp "* ]]; then
@@ -181,16 +184,23 @@ daily; rc=$?
 ok "retention rejection exits 1" test "$rc" = 1
 ok "retention rejection never stops the factory" lacks "$CTL/docker.log" " stop "
 ok "retention rejection keeps the old DB" test "$(cat "$T/state/factory-db/shadow.sqlite3")" = old
+ok "unrecognized retention output gets a fixed reason" has "$T/log" "retained history check failed"
+for secret in PRIVATE-FILENAME CAPTION-SECRET; do
+    ok "retention log lacks $secret" lacks "$T/log" "$secret"
+    ok "retention digest lacks $secret" lacks "$CTL/notify.out" "$secret"
+done
 teardown
 
 echo "== 2 refresh fails with secret-like userinfo in its output"
 setup; touch "$CTL/refresh_fail"
 daily; rc=$?
 ok "exit 1" test "$rc" = 1
-for secret in sekret-pass evil.example CAPTION-SECRET; do
+for secret in sekret-pass evil.example CAPTION-SECRET PRIVATE-FILENAME; do
     ok "log lacks $secret" lacks "$T/log" "$secret"
     ok "digest lacks $secret" lacks "$CTL/notify.out" "$secret"
 done
+ok "unrecognized refresh output gets a fixed reason" has "$T/log" "refresh: refresh operation failed (exit 1)"
+ok "output resembling a reason cannot trigger recovery" lacks "$T/log" "refresh recovery"
 ok "summary says old DB unchanged" has "$T/log" "DB unchanged (the old one is in place)"
 ok "factory started again after the failed refresh" order "$CTL/docker.log" " stop " " up "
 ok "service reported running" has "$T/log" "Service: running"

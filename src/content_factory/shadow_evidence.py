@@ -31,6 +31,10 @@ EXPECTED_SKIPS = {"legacy state without a publication receipt", "past plan entry
                   "held for manual approval"}
 
 
+class RetentionError(ValueError):
+    """Fixed diagnostic safe to report from the retention command."""
+
+
 def snapshot_paths(source: Path) -> list[Path]:
     return [source, *(source.with_name(name) for name in SNAPSHOT_NAMES[1:])]
 
@@ -198,7 +202,7 @@ def verify_retained_history(previous: sqlite3.Connection | None, staged: sqlite3
     capture.verify(source)
     report = read_yourhelp(source, media_root=Path(capture.media_root), for_match=True)
     if report.warnings or report.skipped.keys() - EXPECTED_SKIPS:
-        raise ValueError("YourHelp snapshot has unreadable or unsupported records")
+        raise RetentionError("unsupported snapshot records")
 
     orphans = set()
     for legacy, receipts in report.orphan_receipts.items():
@@ -211,17 +215,17 @@ def verify_retained_history(previous: sqlite3.Connection | None, staged: sqlite3
                 orphans.add((legacy, channel, receipt.at.astimezone(KYIV).date().isoformat()))
     available = _confirmed_deliveries(staged, tenant)
     if not available and not orphans:
-        raise ValueError("snapshot has no confirmed YourHelp history")
+        raise RetentionError("no confirmed history")
     if previous is not None:
         prior_capture = _previous_capture(previous, tenant.slug)
         if prior_capture and capture.time() < prior_capture.time():
-            raise ValueError("YourHelp snapshot predates the current capture")
+            raise RetentionError("stale capture")
         covered = {day.isoformat() for day in covered_days(capture.time())} if prior_capture else set()
         current = available | orphans
         current_channels = {(legacy, channel) for legacy, channel, _ in current}
         for legacy, channel, day in _confirmed_deliveries(previous, tenant):
             if (legacy, channel) not in current_channels or (day in covered and (legacy, channel, day) not in current):
-                raise ValueError("snapshot lost previously confirmed YourHelp history")
+                raise RetentionError("confirmed history missing")
         if prior_capture:
             # The report can fail after the swap. Retain the orphan independently of report success.
             orphans.update(prior_capture.orphans)
@@ -242,28 +246,28 @@ def _read_previous(path: Path) -> Iterator[sqlite3.Connection | None]:
     except FileNotFoundError:
         yield None
         if path.exists():
-            raise ValueError("YourHelp database appeared during retained history check")
+            raise RetentionError("current database changed")
         return
     target = path.resolve(strict=True)
     wal = target.with_name(target.name + "-wal")
     shm = target.with_name(target.name + "-shm")
     if target.with_name(target.name + "-journal").exists() or (wal.exists() and not shm.exists()):
-        raise ValueError("cannot read YourHelp database without creating SQLite sidecars")
+        raise RetentionError("current SQLite sidecar")
     with Store(target, read_only=True) as old:
         old.db.execute("BEGIN")
         yield old.db
     latest = path.stat()
     if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
             latest.st_dev, latest.st_ino, latest.st_size, latest.st_mtime_ns, latest.st_ctime_ns):
-        raise ValueError("YourHelp database changed during retained history check")
+        raise RetentionError("current database changed")
 
 
 def check_refresh(source: Path, old_path: Path, staged_path: Path, *, preflight: bool) -> None:
     tenant = load_tenant(Path("tenants/yourhelp/tenant.yaml"))
     if not staged_path.is_file() or (old_path.exists() and staged_path.samefile(old_path)):
-        raise ValueError("invalid staged YourHelp database")
+        raise RetentionError("invalid staged database")
     if any(staged_path.with_name(staged_path.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
-        raise ValueError("SQLite sidecar prevents validating staged YourHelp database")
+        raise RetentionError("staged SQLite sidecar")
     mode = "mode=ro&immutable=1" if preflight else "mode=rw"
     with closing(sqlite3.connect(staged_path.resolve().as_uri() + f"?{mode}", uri=True)) as staged:
         capture = Capture.from_db(staged)
@@ -282,8 +286,14 @@ if __name__ == "__main__":
         elif len(sys.argv) == 3 and sys.argv[1] == "--check-manual":
             with _read_previous(Path(sys.argv[2])) as old:
                 if old is not None and _previous_capture(old, "yourhelp"):
-                    raise ValueError("manual refresh requires a separate diagnostic database")
+                    raise RetentionError("manual refresh requires a separate diagnostic database")
         else:
             sys.exit("usage: shadow_evidence (--check|--retain) SOURCE OLD_DB STAGED_DB | --check-manual OLD_DB")
-    except (OSError, ValueError, sqlite3.Error) as exc:
-        sys.exit(f"YourHelp retained history check failed: {exc}")
+    except RetentionError as exc:
+        sys.exit(f"retained history: {exc}")
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 255
+        reason = "SQLite busy" if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "SQLite check failed"
+        sys.exit(f"retained history: {reason}")
+    except (OSError, ValueError):
+        sys.exit("retained history: invalid capture or unreadable input")

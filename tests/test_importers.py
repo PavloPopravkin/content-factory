@@ -506,12 +506,12 @@ def test_shadow_refresh_never_replaces_a_working_db_with_an_empty_or_shorter_sna
         empty = write_snapshot(tmp_path / f"empty-{name}", 3)
         (empty / name).write_bytes(b"")
         refused = run_refresh(tmp_path, empty, out_db)
-        assert refused.returncode == 1 and f"Empty snapshot file: {empty / name}" in refused.stderr, refused.stderr
+        assert refused.returncode == 1 and refused.stderr == "empty snapshot\n", refused.stderr
         assert out_db.read_bytes() == working
 
     truncated = run_refresh(tmp_path, write_snapshot(tmp_path / "truncated", 2), out_db)
     assert truncated.returncode == 1, truncated.stderr
-    assert "fewer published posts (2) than the current shadow DB (3)" in truncated.stderr
+    assert truncated.stderr == "fewer published posts\n"
     assert out_db.read_bytes() == working
 
     same = run_refresh(tmp_path, write_snapshot(tmp_path / "same", 3), out_db)
@@ -531,7 +531,7 @@ def test_shadow_refresh_refuses_while_another_refresh_holds_the_lock(tmp_path):
     with open(f"{out_db}.refresh.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         busy = run_refresh(tmp_path, write_snapshot(tmp_path / "newer", 3), out_db)
-    assert busy.returncode == 1 and "Another refresh" in busy.stderr, busy.stderr
+        assert busy.returncode == 1 and busy.stderr == "another refresh holds the lock\n", busy.stderr
     assert out_db.read_bytes() == working
 
 
