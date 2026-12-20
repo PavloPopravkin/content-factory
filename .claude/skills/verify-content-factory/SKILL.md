@@ -5,7 +5,7 @@ description: Проверить content-factory после каждого при
 
 # Проверка content-factory
 
-Сверь цель и правила с [MANIFEST.md](../../../MANIFEST.md), [DECISIONS.md](../../../DECISIONS.md) и [NEXT.md](../../../NEXT.md). Выбери сценарии по затронутому месту из карты. Smoke идёт всегда: [smoke](features/smoke.md), [админка](features/admin.md), [политика и публикация](features/policy.md), [бот](features/bot.md), [библиотека и куратор](features/library-curator.md), [стенд и сквозной прогон](features/stand-e2e.md).
+Сверь цель и правила с [MANIFEST.md](../../../MANIFEST.md), [DECISIONS.md](../../../DECISIONS.md) и [NEXT.md](../../../NEXT.md). Выбери сценарии по затронутому месту из карты. Smoke идёт всегда: [smoke](features/smoke.md), [админка](features/admin.md), [политика и публикация](features/policy.md), [бот](features/bot.md), [библиотека и куратор](features/library-curator.md), [стенд и сквозной прогон](features/stand-e2e.md), [бэкап Postiz](features/backup-postiz.md).
 
 Фабрика работает на изолированном тестовом стенде S2. Прод Postiz `127.0.0.1:4007` на S2 принадлежит соседям (legacy autopost): его только читаем.
 
