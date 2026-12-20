@@ -153,13 +153,21 @@ def migration_files(directory: Path | None = None) -> list[tuple[int, str, str, 
 
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_only: bool = False):
         self.path = Path(path).resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path, timeout=10)
+        if read_only:
+            uri = self.path.as_uri() + "?mode=ro"
+            # A checkpointed shadow DB needs no WAL or SHM files created by the reader.
+            if not any(self.path.with_name(self.path.name + suffix).exists() for suffix in ("-wal", "-journal")):
+                uri += "&immutable=1"
+            self.db = sqlite3.connect(uri, uri=True, timeout=10)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(self.path, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA journal_mode=WAL")
+        if not read_only:
+            self.db.execute("PRAGMA journal_mode=WAL")
 
     def __enter__(self) -> "Store":
         return self

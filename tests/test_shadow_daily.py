@@ -3,8 +3,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
+
+import pytest
 
 from test_shadow_verify import write_snapshot
 
@@ -20,7 +23,24 @@ def setup(tmp_path: Path, *, shabbat_rc: int = 1, counts: str = "1|0|0", fail: s
     (repo / "tenants").symlink_to(ROOT / "tenants")
     python = repo / ".venv/bin/python"
     python.parent.mkdir(parents=True)
-    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    clock = tmp_path / "capture-time"
+    driver = python.with_name("capture-test.py")
+    driver.write_text(
+        "from datetime import datetime\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "from content_factory import cli\n"
+        "capture = cli.capture_yourhelp\n"
+        "def capture_with_test_clock(directory):\n"
+        f"    return capture(directory, now=lambda: datetime.fromisoformat(Path({str(clock)!r}).read_text().strip()))\n"
+        "cli.capture_yourhelp = capture_with_test_clock\n"
+        "cli.app(args=sys.argv[3:])\n"
+    )
+    python.write_text(f'#!/bin/sh\ncase " $* " in *" capture-yourhelp "*)\n'
+                      f'  exec "{sys.executable}" "{driver}" "$@" ;;\nesac\n'
+                      f'case "$*" in "-m content_factory.shadow_evidence "*)\n'
+                      f'  echo "retained history $3" >>"{tmp_path / "calls.log"}" ;;\nesac\n'
+                      f'exec "{sys.executable}" "$@"\n')
     python.chmod(0o755)
     home = tmp_path / "home"
     guard = home / "www/server-root/scripts/lib/shabbat.py"
@@ -32,7 +52,16 @@ def setup(tmp_path: Path, *, shabbat_rc: int = 1, counts: str = "1|0|0", fail: s
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "calls.log"
-    (bin_dir / "sudo").write_text(f'#!/bin/sh\necho "sudo $*" >>{log}\n[ "$1" = -n ] && shift\nexec "$@"\n')
+    clock.write_text("2026-12-11T04:00:00Z\n")
+    (bin_dir / "date").write_text(
+        f'#!/bin/sh\nif [ "$*" = "-u +%Y-%m-%dT%H:%M:%SZ" ]; then\n'
+        f'  cat "{clock}"\nelse\n  exec /bin/date "$@"\nfi\n')
+    (bin_dir / "sudo").write_text(
+        f'#!/bin/sh\necho "sudo $*" >>"{log}"\n[ "$1" = -n ] && shift\n'
+        f'case "$3" in /root/compute/yourhelp-autopost/*)\n'
+        f'  cat "{tmp_path}/source/${{3##*/}}" || exit $?\n'
+        f'  if [ "${{3##*/}}" = posted.jsonl ] && [ -f "{clock}.after" ]; then\n'
+        f'     cp "{clock}.after" "{clock}"\n  fi\n  exit 0;;\nesac\nexec "$@"\n')
     state = tmp_path / "state"
     (state / "factory-db").mkdir(parents=True)
     (state / "compose.env").write_text("CFS_FACTORY_REV=test\n")
@@ -59,17 +88,18 @@ def setup(tmp_path: Path, *, shabbat_rc: int = 1, counts: str = "1|0|0", fail: s
         f' "exec "*psql*) echo "{counts}"; exit 0;; esac\n'
         f'case "$*" in *" {fail} "*|*" {fail}") [ -n "{fail}" ] && exit 1;; esac\n'
         'exit 0\n')
-    for stub in ("sudo", "docker"):
+    for stub in ("sudo", "docker", "date"):
         (bin_dir / stub).chmod(0o755)
     source = write_snapshot(tmp_path / "source")
     return {"repo": repo, "home": home, "bin": bin_dir, "log": log, "state": state, "fork": fork, "source": source,
-            "db": state / "factory-db/shadow.sqlite3", "notify": tmp_path / "notify.log"}
+            "db": state / "factory-db/shadow.sqlite3", "match": state / "factory-db/shadow.match.json",
+            "notify": tmp_path / "notify.log", "clock": clock, "guard": guard}
 
 
-def run(env: dict) -> subprocess.CompletedProcess:
+def run(env: dict, *, source_override: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", str(env["repo"] / "scripts/shadow_yh_daily.sh"), str(env["state"]), str(env["fork"])],
                           env={**os.environ, "HOME": str(env["home"]), "PATH": f"{env['bin']}:{os.environ['PATH']}",
-                               "CFS_YH_SOURCE": str(env["source"])},
+                               "CFS_YH_SOURCE": str(env["source"]) if source_override else ""},
                           capture_output=True, text=True, timeout=180)
 
 
@@ -82,11 +112,22 @@ def test_a_clean_run_stops_refreshes_starts_and_verifies_in_order_and_leaves_no_
     done = run(env)
     assert done.returncode == 0, done.stdout + done.stderr
     actions = [line for line in calls(env) if line.startswith(("sudo ", "docker compose ", "docker exec "))]
-    assert [line.split(" -- ")[0] for line in actions[:3]] == ["sudo -n cat"] * 3
-    assert len(actions) == 6 and actions[3].endswith(" stop cfs-factory")
-    assert " up -d " in actions[4] and actions[4].endswith(" cfs-factory")
-    assert "psql -X -h /var/run/postgresql -p 5432" in actions[5]
+    assert [line.split(" -- ")[0] for line in actions[:6]] == ["sudo -n cat"] * 6
+    assert [line.rsplit("/", 1)[-1] for line in actions[:6]] == ["slots.json", "slots-state.json", "posted.jsonl"] * 2
+    assert len(actions) == 9 and actions[6].endswith(" stop cfs-factory")
+    assert " up -d " in actions[7] and actions[7].endswith(" cfs-factory")
+    assert "psql -X -h /var/run/postgresql -p 5432" in actions[8]
+    ordered = calls(env)
+    assert ordered.index("retained history --check") < ordered.index(actions[6])
+    assert ordered.index(actions[6]) < ordered.index("retained history --retain") < ordered.index(actions[7])
     assert "total=3 published=2 planned=1" in done.stdout and done.stdout.count(" PASS\n") == 5
+    lines = done.stdout.splitlines()
+    match_line = "match day=2026-12-10 matched=true streak=3 mismatches=0"
+    assert lines.count(match_line) == 1
+    assert lines.index("verify check 5 PASS") < lines.index(match_line)
+    assert json.loads(env["match"].read_text()) == [
+        {"day": f"2026-12-{day:02d}", "matched": True, "streak": day - 7, "mismatches": [],
+         "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 2} for day in (8, 9, 10)]
     assert env["db"].is_file()
     assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
     assert "SECRET" not in done.stdout + done.stderr and "secret-host" not in done.stdout + done.stderr
@@ -98,7 +139,7 @@ def test_the_shabbat_window_or_an_unknown_one_touches_nothing(tmp_path):
         env = setup(tmp_path / str(rc), shabbat_rc=rc)
         done = run(env)
         assert done.returncode == code and word in done.stdout + done.stderr
-        assert calls(env) == [] and not env["db"].exists()
+        assert calls(env) == [] and not env["db"].exists() and not env["match"].exists()
 
 
 def test_a_failed_stop_skips_the_refresh_but_starts_the_factory_and_reports(tmp_path):
@@ -114,16 +155,314 @@ def test_postiz_with_a_post_fails_the_run(tmp_path):
     env = setup(tmp_path, counts="1|0|1")
     done = run(env)
     assert done.returncode == 1 and "verify check 4 FAIL" in done.stdout and "verify" in done.stderr
+    assert "match day=" not in done.stdout and not env["match"].exists()
+
+
+def test_a_policy_mismatch_is_recorded_and_logged_without_ids(tmp_path):
+    env = setup(tmp_path)
+    path = env["source"] / "slots-state.json"
+    state = json.loads(path.read_text())
+    state["p1"]["ts"] = "2026-12-10T03:00:00+02:00"
+    path.write_text(json.dumps(state))
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "match day=2026-12-10 matched=false streak=0 mismatches=1\n" in done.stdout
+    assert "p1" not in done.stdout and "outside working hours" not in done.stdout
+    row = json.loads(env["match"].read_text())[-1]
+    assert row["mismatches"] == [{"channel_id": "yourhelp-fb", "legacy_id": "p1",
+                                  "reason": "policy:outside working hours"}]
 
 
 def test_an_unreadable_source_keeps_the_old_db_without_restarting_the_factory(tmp_path):
     env = setup(tmp_path)
     assert run(env).returncode == 0
     working = env["db"].read_bytes()
+    evidence = env["match"].read_bytes()
     (env["source"] / "posted.jsonl").unlink()
     done = run(env)
     assert done.returncode == 1 and "snapshot posted.jsonl" in done.stderr
     assert env["db"].read_bytes() == working
+    assert env["match"].read_bytes() == evidence and "match day=" not in done.stdout
     assert sum(" up -d " in line for line in calls(env)) == 1
     assert sum(" stop " in line for line in calls(env)) == 1
     assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
+
+
+def test_sunday_fills_friday_after_saturday_skip_and_uses_the_pre_read_clock(tmp_path):
+    env = setup(tmp_path)
+    for day in ("09", "10", "11"):
+        env["clock"].write_text(f"2026-12-{day}T04:00:00Z\n")
+        done = run(env)
+        assert done.returncode == 0, done.stdout + done.stderr
+    before = env["match"].read_bytes()
+    env["clock"].write_text("2026-12-12T04:00:00Z\n")
+    env["guard"].write_text("raise SystemExit(0)\n")
+    assert "skip: Shabbat window" in run(env).stdout
+    assert env["match"].read_bytes() == before
+
+    env["guard"].write_text("raise SystemExit(1)\n")
+    env["clock"].write_text("2026-12-13T04:00:00Z\n")
+    env["clock"].with_suffix(".after").write_text("2026-12-14T04:00:00Z\n")
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "match day=2026-12-11 matched=true streak=6 mismatches=0\n" in done.stdout
+    assert "match day=2026-12-12 matched=true streak=7 mismatches=0\n" in done.stdout
+    assert "match day=2026-12-13" not in done.stdout
+    assert json.loads(env["match"].read_text())[-1]["captured_at"] == "2026-12-13T04:00:00Z"
+    env["clock"].with_suffix(".after").unlink()
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "match day=2026-12-13 matched=true streak=8 mismatches=0\n" in done.stdout
+
+
+def test_sunday_backfill_records_an_orphan_and_keeps_the_gap_in_the_streak(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    env["clock"].write_text("2026-12-13T04:00:00Z\n")
+    journal = env["source"] / "posted.jsonl"
+    before = journal.read_text()
+    journal.write_text(before + json.dumps({"id": "ORPHAN-PRIVATE", "ts": "2026-12-11T12:00+02:00",
+                                           "result": {"fb": {"post_id": "receipt"}}}) + "\n")
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "match day=2026-12-11 matched=false streak=0 mismatches=1\n" in done.stdout
+    assert "match day=2026-12-12 matched=true streak=1 mismatches=0\n" in done.stdout
+    assert "ORPHAN-PRIVATE" not in done.stdout + done.stderr
+    recorded = env["match"].read_bytes()
+    journal.write_text(before)
+    assert run(env).returncode == 0
+    assert env["match"].read_bytes() == recorded
+
+
+def test_refresh_of_override_files_cannot_record_a_day(tmp_path):
+    env = setup(tmp_path)
+    done = run(env, source_override=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert env["db"].is_file() and not env["match"].exists()
+    assert "skip: match requires the authoritative YourHelp source" in done.stdout
+
+
+def test_override_cannot_replace_an_authoritative_database(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    before = env["db"].read_bytes(), env["match"].read_bytes()
+    done = run(env, source_override=True)
+    assert done.returncode == 1 and "retained history" in done.stderr
+    assert sum(" stop " in line for line in calls(env)) == 1
+    assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
+
+
+def test_stable_malformed_journal_is_rejected_before_stop(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    before = env["db"].read_bytes(), env["match"].read_bytes()
+    journal = env["source"] / "posted.jsonl"
+    with journal.open("a") as file:
+        file.write(json.dumps({"id": "p1", "ts": "2026-12-10T12:03", "ch": "fb", "progress": ["bad"]}) + "\n")
+    done = run(env)
+    assert done.returncode == 1 and "snapshot capture or import" in done.stderr
+    assert sum(" stop " in line for line in calls(env)) == 1
+    assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
+
+
+def test_refresh_refuses_inputs_changed_after_capture(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    before = env["db"].read_bytes(), env["match"].read_bytes()
+    refresh = env["repo"] / "scripts/shadow_yh_refresh.sh"
+    refresh.rename(refresh.with_suffix(".original"))
+    refresh.write_text('#!/bin/sh\nprintf "\\n" >>"$1/slots.json"\n'
+                       'exec bash "${0%.sh}.original" "$@"\n')
+    done = run(env)
+    assert done.returncode == 1 and "refresh (exit 1)" in done.stderr
+    assert "match day=" not in done.stdout
+    assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
+
+
+def test_refresh_will_not_swap_over_a_db_changed_after_retention(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    before = env["db"].read_bytes(), env["match"].read_bytes()
+    verify = env["repo"] / "scripts/shadow_yh_verify.py"
+    original = verify.with_name("shadow_yh_verify_original.py")
+    verify.rename(original)
+    verify.write_text(
+        "import os, runpy, sys\nfrom pathlib import Path\n"
+        "target = Path(sys.argv[sys.argv.index('--db') + 1])\n"
+        "if '--sends-only' in sys.argv and target.parent.name.startswith('.shadow-yh-refresh.'):\n"
+        f"    old = Path({str(env['db'])!r})\n"
+        "    stat = old.stat()\n    os.utime(old, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))\n"
+        f"runpy.run_path({str(original)!r}, run_name='__main__')\n"
+    )
+    done = run(env)
+    assert done.returncode == 1 and "refresh (exit 1)" in done.stderr
+    assert "match day=" not in done.stdout
+    assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
+
+
+@pytest.mark.parametrize("sunday_failure", ["missing", "unstable"])
+def test_monday_retries_friday_after_a_failed_sunday_capture(tmp_path, sunday_failure):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    env["clock"].write_text("2026-12-12T04:00:00Z\n")
+    env["guard"].write_text("raise SystemExit(0)\n")
+    assert "skip: Shabbat window" in run(env).stdout
+    env["guard"].write_text("raise SystemExit(1)\n")
+    env["clock"].write_text("2026-12-13T04:00:00Z\n")
+
+    journal = env["source"] / "posted.jsonl"
+    before = journal.read_bytes()
+    sudo = env["bin"] / "sudo"
+    original = sudo.read_text()
+    # Change one source just after the first complete read. Both generations are individually readable.
+    if sunday_failure == "unstable":
+        sudo.write_text(original.replace('  if [ "${3##*/}" = posted.jsonl ]',
+                                        f'  [ "${{3##*/}}" != posted.jsonl ] || printf "\\n" >>"{journal}"\n'
+                                        '  if [ "${3##*/}" = posted.jsonl ]'))
+    else:
+        journal.unlink()
+    recorded = env["db"].read_bytes(), env["match"].read_bytes()
+    done = run(env)
+    expected_error = "unstable YourHelp snapshot" if sunday_failure == "unstable" else "snapshot posted.jsonl"
+    assert done.returncode == 1 and expected_error in done.stderr
+    assert "match day=" not in done.stdout
+    assert (env["db"].read_bytes(), env["match"].read_bytes()) == recorded
+    assert sum(" stop " in line for line in calls(env)) == 1
+
+    sudo.write_text(original)
+    journal.write_bytes(before)
+    env["clock"].write_text("2026-12-14T04:00:00Z\n")
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [line.split()[1] for line in done.stdout.splitlines() if line.startswith("match day=")] == [
+        "day=2026-12-11", "day=2026-12-12", "day=2026-12-13"]
+    assert "match day=2026-12-13 matched=true streak=6 mismatches=0" in done.stdout
+
+
+def test_canonical_import_keeps_a_covered_plan_without_an_attempt(tmp_path):
+    env = setup(tmp_path)
+    plan = env["source"] / "slots.json"
+    rows = json.loads(plan.read_text())
+    rows.append(rows[0] | {"id": "untouched-plan", "at": "2026-12-10T16:00"})
+    plan.write_text(json.dumps(rows))
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "match day=2026-12-10 matched=true streak=3 mismatches=0" in done.stdout
+
+
+@pytest.mark.parametrize("retained_receipt", [False, True])
+def test_recompare_prior_pass_when_a_plan_disappears(tmp_path, retained_receipt):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    plan = env["source"] / "slots.json"
+    if retained_receipt:
+        # A complete ledger still supports the date when every plan row has gone.
+        plan.write_text("[]")
+    else:
+        # A new confirmed publication keeps the aggregate count equal despite the lost evidence.
+        rows = [row for row in json.loads(plan.read_text()) if row["id"] != "p2"]
+        rows.append(rows[0] | {"id": "replacement"})
+        plan.write_text(json.dumps(rows))
+        for name in ("slots-state.json", "posted.jsonl"):
+            path = env["source"] / name
+            path.write_text(path.read_text().replace("p2", "replacement"))
+    recorded = env["db"].read_bytes(), env["match"].read_bytes()
+    done = run(env)
+    if retained_receipt:
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert "match day=2026-12-10 matched=false streak=0 mismatches=2" in done.stdout
+        assert json.loads(env["match"].read_text())[-1]["mismatches"] == [
+            {"channel_id": "yourhelp-fb", "reason": "receipt_without_legacy_slot", "legacy_id": slot_id}
+            for slot_id in ("p1", "p2")]
+    else:
+        assert done.returncode == 1 and "retained history" in done.stderr
+        assert sum(" stop " in line for line in calls(env)) == 1
+        assert "match day=" not in done.stdout
+        assert (env["db"].read_bytes(), env["match"].read_bytes()) == recorded
+
+
+def test_moved_confirmed_receipt_does_not_make_its_old_day_empty(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    recorded = env["db"].read_bytes(), env["match"].read_bytes()
+    for name in ("slots-state.json", "posted.jsonl"):
+        path = env["source"] / name
+        path.write_text(path.read_text().replace("2026-12-10T12:03", "2026-12-11T12:03"))
+    env["clock"].write_text("2026-12-12T04:00:00Z\n")
+    done = run(env)
+    assert done.returncode == 1 and "retained history" in done.stderr
+    assert sum(" stop " in line for line in calls(env)) == 1
+    assert "match day=" not in done.stdout
+    assert (env["db"].read_bytes(), env["match"].read_bytes()) == recorded
+
+
+def test_preflight_sees_confirmed_history_in_the_running_databases_wal(tmp_path):
+    env = setup(tmp_path)
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    before = env["db"].read_bytes(), env["match"].read_bytes()
+    db = sqlite3.connect(env["db"])
+    try:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        db.execute("UPDATE delivery SET created_at='2026-12-09T10:03:00+00:00' WHERE state='published'")
+        db.commit()
+        assert env["db"].read_bytes() == before[0]
+        done = run(env)
+        assert done.returncode == 1 and "retained history" in done.stderr
+        assert sum(" stop " in line for line in calls(env)) == 1
+        assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
+    finally:
+        db.close()
+
+
+def test_first_authoritative_capture_with_only_orphans_records_a_mismatch(tmp_path):
+    env = setup(tmp_path)
+    (env["source"] / "slots.json").write_text("[]")
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    report = json.loads(env["match"].read_text())[-1]
+    assert not report["matched"] and report["streak"] == 0
+    assert report["mismatches"] == [
+        {"channel_id": "yourhelp-fb", "reason": "receipt_without_legacy_slot", "legacy_id": legacy_id}
+        for legacy_id in ("p1", "p2")]
+
+
+def test_orphan_evidence_survives_a_swap_without_a_report(tmp_path):
+    env = setup(tmp_path)
+    plan = env["source"] / "slots.json"
+    state = env["source"] / "slots-state.json"
+    journal = env["source"] / "posted.jsonl"
+    env["clock"].write_text("2025-02-06T04:00:00Z\n")
+    rows = json.loads(plan.read_text())
+    rows[0]["at"], rows[1]["at"] = "2025-02-04T12:00", "2025-02-05T12:00"
+    plan.write_text(json.dumps(rows))
+    saved = json.loads(state.read_text())
+    records = [json.loads(line) for line in journal.read_text().splitlines()]
+    for row, record in zip(rows, records, strict=False):
+        saved[row["id"]]["ts"] = record["ts"] = row["at"]
+    state.write_text(json.dumps(saved))
+    journal.write_text("\n".join(map(json.dumps, records)) + "\n")
+    original = run(env)
+    assert original.returncode == 0, original.stdout + original.stderr
+    original_db, original_report = env["db"].read_bytes(), env["match"].read_bytes()
+
+    # Capture A retains the receipt. Postiz fails after the DB swap and before the day's report.
+    plan.write_text(json.dumps(rows[1:]))
+    docker = env["bin"] / "docker"
+    original_docker = docker.read_text()
+    docker.write_text(original_docker.replace('echo "1|0|0"', 'echo "1|0|1"'))
+    failed = run(env)
+    assert failed.returncode == 1 and "verify check 4 FAIL" in failed.stdout
+    assert "match day=" not in failed.stdout and "total=" not in failed.stdout
+    assert env["db"].read_bytes() != original_db and env["match"].read_bytes() == original_report
+
+    # Capture B loses even the orphan receipt. Publication p2 on the 5th still supplies valid history.
+    docker.write_text(original_docker)
+    state.write_text(json.dumps({"p2": saved["p2"]}))
+    journal.write_text(json.dumps(records[1]) + "\n")
+    done = run(env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    report = {row["day"]: row for row in json.loads(env["match"].read_text())}
+    assert report["2025-02-04"]["mismatches"] == [
+        {"channel_id": "yourhelp-fb", "reason": "receipt_without_legacy_slot", "legacy_id": "p1"}]
+    assert report["2025-02-04"]["streak"] == 0 and report["2025-02-05"]["streak"] == 1

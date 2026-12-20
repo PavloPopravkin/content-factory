@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Daily refresh of the shadow YourHelp plan (NEXT 6, B4), from cron at 06:00 Kyiv. Read-only preview: the job
+# Daily refresh of the shadow YourHelp plan (NEXT 6, B4), from cron at 04:00 UTC. Read-only preview: the job
 # copies 3 files (read-only `sudo -n cat`), rebuilds only the private shadow DB and checks Postiz = 1 org, 0
 # integrations, 0 posts. It has no publish path.
 #
-#   Shabbat guard (now + whole budget) -> prove the container is the shadow one -> snapshot into a private tmpfs dir
-#   -> [guard] stop cfs-factory -> [guard] scripts/shadow_yh_refresh.sh -> delete snapshot
-#   -> [guard] start cfs-factory (one retry) -> scripts/shadow_yh_verify.py with the shadow Postiz counts.
+#   Shabbat guard (now + whole budget) -> prove the container is the shadow one -> capture, stage and check retention
+#   -> [guard] stop cfs-factory -> [guard] scripts/shadow_yh_refresh.sh -> [guard] start cfs-factory (one retry)
+#   -> scripts/shadow_yh_verify.py with the shadow Postiz counts -> [guard] match closed Kyiv days -> delete snapshot.
 #
 # Usage: scripts/shadow_yh_daily.sh <state-dir> <fork-dir>
 #   <state-dir>  compose.env and factory-db/shadow.sqlite3 of the project postiz-cf-shadow (/var/tmp/cfs-shadow)
 #   <fork-dir>   postiz-cf checkout with deploy/compose.shadow.yml
-# CFS_YH_SOURCE overrides the snapshot source (default /root/compute/yourhelp-autopost, read with `sudo -n cat`).
+# CFS_YH_SOURCE overrides the refresh source. Only direct reads of the canonical legacy source count as match evidence.
 #
-# Exit: 0 refreshed and verified, or skipped (Shabbat window, or another run is active: nothing touched);
+# Exit: 0 refreshed, verified and reported, or skipped (Shabbat window, or another run is active: nothing touched);
 #       1 a step failed; 2 usage.
 #
 # Guard: [guard] = ~/www/server-root/scripts/lib/shabbat.py --check --for content-factory, asked for "now" and for
@@ -25,10 +25,10 @@
 #   never reach stdout, stderr, the digest or disk: they go to files in the private tmpfs dir and are deleted.
 # Snapshot: only in a 0700 dir on tmpfs ($XDG_RUNTIME_DIR, /run/user/UID or /dev/shm), never on a persistent disk.
 #   TERM/INT/HUP: the running command is stopped, the snapshot is deleted, no new work starts, and the factory is
-#   restarted if this run stopped it and the guard allows it. LIMIT: SIGKILL (or power loss) cannot be trapped. Then up to 4 files stay in the 0700 tmpfs dir
+#   restarted if this run stopped it and the guard allows it. LIMIT: SIGKILL (or power loss) cannot be trapped. Files stay in the 0700 tmpfs dir
 #   until the next run of THIS state dir replaces its own dir (named by a hash of the state dir, made under its lock;
 #   nothing else in the runtime dir is touched) or the host reboots; the factory
-#   stays stopped until the next run (the next 06:00 run starts it again after its refresh).
+#   stays stopped until the next run (the next run starts it again after its refresh).
 # DB: scripts/shadow_yh_refresh.sh swaps the DB with one atomic rename as its last step, so the DB is either the old
 #   or the new valid file. The summary says which one from the file identity before/after, not from the exit code.
 #   There is no rollback: a red check after the swap keeps the new DB (its send checks passed before the swap) and
@@ -36,7 +36,7 @@
 set -uo pipefail
 umask 077
 
-BUDGET=1800          # whole run, seconds: worst case of all limits below is about 1400
+BUDGET=1800          # whole run, seconds
 MAX_BYTES=33554432   # per source file (32 MiB); a larger file fails the run
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -47,7 +47,8 @@ fi
 state=$(cd -- "$1" 2>/dev/null && pwd -P) || { echo "Usage: $0 <state-dir> <fork-dir>" >&2; exit 2; }
 fork=$(cd -- "$2" 2>/dev/null && pwd -P) || { echo "Usage: $0 <state-dir> <fork-dir>" >&2; exit 2; }
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-source_dir=${CFS_YH_SOURCE:-/root/compute/yourhelp-autopost}
+legacy_dir=/root/compute/yourhelp-autopost
+source_dir=${CFS_YH_SOURCE:-$legacy_dir}
 db="$state/factory-db/shadow.sqlite3"
 compose_file="$fork/deploy/compose.shadow.yml"
 guard_py="$HOME/www/server-root/scripts/lib/shabbat.py"
@@ -146,7 +147,9 @@ fi
 mkdir -m 700 -- "$work" || { echo "cannot create the runtime dir" >&2; exit 1; }
 snap="$work/snap"
 mkdir -m 700 -- "$snap"
-drop_snapshot() { rm -f -- "$snap"/* "$work"/*.out 2>/dev/null; }
+drop_snapshot() {
+    rm -f -- "$snap"/* "$work"/*.out "$work/staged.sqlite3"{,-wal,-shm,-journal,.lock} 2>/dev/null
+}
 cleanup() { drop_snapshot; rmdir -- "$snap" "$work" 2>/dev/null || true; }
 trap cleanup EXIT
 
@@ -290,17 +293,39 @@ start_factory() {
 }
 
 refresh_phases() {
-    local name rc re line
+    local name rc line
+    local prepared=() retention=(--check-manual "$db")
     if ! prove_owner; then
         failed+=("ownership (container is not the shadow one)")
         return
     fi
-    for name in slots.json slots-state.json posted.jsonl; do
-        (( ! terminated )) || break   # a read was interrupted by TERM: no further read starts
-        read_source "$name" || failed+=("snapshot $name")
-    done
+    if [[ "$source_dir" == "$legacy_dir" ]]; then
+        prepared=("$work/staged.sqlite3" "$work/import.out")
+        retention=(--check "$snap/slots.json" "$db" "${prepared[0]}")
+        # Both sets of reads and the staged import share the previous 120-second capture window.
+        if ! run 120 env PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants \
+                --db "${prepared[0]}" shadow capture-yourhelp "$snap" >"${prepared[1]}" 2>"$work/capture.out"; then
+            line=$(<"$work/capture.out")
+            case "$line" in
+                'Error: snapshot slots.json'|'Error: snapshot slots-state.json'|'Error: snapshot posted.jsonl')
+                    failed+=("${line#Error: }") ;;
+                'Error: unstable YourHelp snapshot'|'Error: YourHelp capture timed out')
+                    failed+=("${line#Error: }") ;;
+                *) failed+=("snapshot capture or import") ;;
+            esac
+        fi
+    else
+        for name in slots.json slots-state.json posted.jsonl; do
+            (( ! terminated )) || break
+            read_source "$name" || failed+=("snapshot $name")
+        done
+    fi
     phase snapshot "${#failed[@]}"
     (( ${#failed[@]} == 0 && ! terminated )) || return
+    run 60 env PYTHONPATH=src .venv/bin/python -m content_factory.shadow_evidence "${retention[@]}" \
+        >"$work/retention.out" 2>&1; rc=$?
+    phase retention "$rc"
+    if (( rc != 0 )); then failed+=("retained history"); return; fi
     if ! stateful_ok stop 90 $((deadline - SECONDS)); then
         if [[ "$block_kind" == window ]]; then skipped=1; else failed+=("stop blocked: $block"); fi
         return
@@ -314,23 +339,14 @@ refresh_phases() {
     if (( rc != 0 )); then failed+=("stop cfs-factory"); return; fi
     (( ! terminated )) || return
     if ! stateful_ok refresh 300; then failed+=("refresh blocked: $block"); return; fi
-    run 300 bash scripts/shadow_yh_refresh.sh "$snap" "$db" >"$work/refresh.out" 2>&1; rc=$?
+    run 300 bash scripts/shadow_yh_refresh.sh "$snap" "$db" "${prepared[@]}" >"$work/refresh.out" 2>&1; rc=$?
     db_after=$(db_sig)
     phase refresh "$rc"
-    if (( rc == 0 )); then
-        re='total=([0-9]+) published=([0-9]+) planned=([0-9]+)'
-        line=$(grep -E -m1 "$re" "$work/refresh.out" || true)
-        # Only the three counters are printed, never the surrounding text.
-        if [[ "$line" =~ $re ]]; then
-            echo "total=${BASH_REMATCH[1]} published=${BASH_REMATCH[2]} planned=${BASH_REMATCH[3]}"
-        fi
-    else
-        failed+=("refresh (exit $rc)")
-    fi
+    if (( rc != 0 )); then failed+=("refresh (exit $rc)"); fi
 }
 
 refresh_phases
-drop_snapshot
+if (( skipped || terminated || ${#failed[@]} )); then drop_snapshot; fi
 if (( stopped )); then
     recovering=1
     start_factory || failed+=("start cfs-factory")
@@ -358,6 +374,35 @@ if (( ! skipped && ! terminated )); then
     phase verify "$vrc"
     (( vrc == 0 )) || failed+=("verify")
 fi
+if (( ! skipped && ! terminated && ${#failed[@]} == 0 )); then
+    re='total=([0-9]+) published=([0-9]+) planned=([0-9]+)'
+    line=$(grep -E -m1 "$re" "$work/refresh.out" || true)
+    # Only the three counters are printed, never the surrounding text.
+    if [[ "$line" =~ $re ]]; then
+        echo "total=${BASH_REMATCH[1]} published=${BASH_REMATCH[2]} planned=${BASH_REMATCH[3]}"
+    fi
+    if [[ "$source_dir" != "$legacy_dir" ]]; then
+        echo "skip: match requires the authoritative YourHelp source"
+    elif ! stateful_ok match 120; then
+        failed+=("match blocked: $block")
+    else
+        run 120 env PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants --db "$db" \
+            shadow match --tenant yourhelp --recent --source "$snap/slots.json" >"$work/match.out" 2>&1
+        rc=$?
+        mapfile -t match_lines <"$work/match.out"
+        re='^match day=([0-9]{4}-[0-9]{2}-[0-9]{2}) matched=(true|false) streak=([0-9]+) mismatches=([0-9]+)$'
+        if (( rc != 0 )); then
+            failed+=("match (exit $rc)")
+        else
+            for line in "${match_lines[@]}"; do
+                [[ "$line" =~ $re ]] || { failed+=("match summary"); break; }
+            done
+            if (( ${#match_lines[@]} != 3 )); then failed+=("match summary"); fi
+            if (( ${#failed[@]} == 0 )); then printf '%s\n' "${match_lines[@]}"; fi
+        fi
+    fi
+fi
+drop_snapshot
 (( ! terminated )) || failed+=("terminated by signal")
 
 if (( skipped && ${#failed[@]} == 0 )); then

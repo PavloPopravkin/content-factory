@@ -72,6 +72,9 @@ PY
 echo "$*" >>"$CTL/sudo.log"
 if [[ -f "$CTL/read_sleep" && "$*" == *"$(cat "$CTL/read_sleep")"* ]]; then touch "$CTL/read_started"; sleep 3; fi
 [[ "$*" == *"$CTL_FAIL_READ"* && -n "${CTL_FAIL_READ:-}" ]] && exit 1
+if [[ "$3" == /root/compute/yourhelp-autopost/* ]]; then
+    exec "$1" "$2" "${CTL%/ctl}/src/${3##*/}"
+fi
 exec "$@"
 SH
     cat >"$T/bin/docker" <<'SH'
@@ -96,6 +99,7 @@ esac
 SH
     cat >"$T/repo/scripts/shadow_yh_refresh.sh" <<'SH'
 #!/usr/bin/env bash
+[[ -s "${3:-}" && -s "${4:-}" ]] || exit 1
 echo "$1" >"$CTL/snapdir"; stat -f -c %T "$1" >"$CTL/snapfs"; stat -c %a "$1" >"$CTL/snapmode"; ls "$1" >"$CTL/snapfiles"
 touch "$CTL/refresh_started"
 [[ -f "$CTL/refresh_sleep" ]] && sleep 30
@@ -107,14 +111,44 @@ fi
 echo "import yourhelp: total=10 published=4 planned=6 caption CAPTION-SECRET"
 echo new >"$2.tmp" && mv -fT "$2.tmp" "$2"
 SH
-    printf '#!/usr/bin/env bash\n[[ -f "$CTL/verify_rmdb" ]] && rm -f "$3"\ncat "$CTL/verify.out"\nexit "$(cat "$CTL/verify_rc")"\n' >"$T/repo/.venv/bin/python"
+    cat >"$T/repo/.venv/bin/python" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == -m && "$2" == content_factory.shadow_evidence && "$3" == --check ]]; then
+    echo "retained history check" >>"$CTL/docker.log"
+    [[ ! -f "$CTL/retention_fail" ]]
+    exit $?
+fi
+if [[ "$1" == -m && "$2" == content_factory.cli ]]; then
+    if [[ " $* " == *" capture-yourhelp "* ]]; then
+        snap=${!#}
+        while [[ "$1" != --db ]]; do shift; done
+        for pass in 1 2; do
+            for name in slots.json slots-state.json posted.jsonl; do
+                sudo -n cat -- "/root/compute/yourhelp-autopost/$name" >"$snap/$name" || {
+                    echo "Error: snapshot $name" >&2
+                    exit 1
+                }
+            done
+        done
+        echo staged >"$2"
+        echo "applied importer=yourhelp tenant=yourhelp total=10 published=4 planned=6 skipped=0"
+        exit 0
+    fi
+    [[ " $* " == *" --recent "* ]] || exit 1
+    printf 'match day=2026-12-10 matched=true streak=1 mismatches=0\nmatch day=2026-12-11 matched=true streak=2 mismatches=0\nmatch day=2026-12-12 matched=true streak=3 mismatches=0\n'
+    exit 0
+fi
+[[ -f "$CTL/verify_rmdb" ]] && rm -f "$3"
+cat "$CTL/verify.out"
+exit "$(cat "$CTL/verify_rc")"
+SH
     chmod +x "$T/bin/"* "$T/repo/.venv/bin/python"
     : >"$CTL/docker.log"
 }
 teardown() { rm -rf -- "$T" "$RT"; }
 
 envrun() {  # envrun ARGS...: the daily script with the fake environment
-    env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE="$T/src" \
+    env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE= \
         CTL_FAIL_READ="${CTL_FAIL_READ:-}" "$@"
 }
 daily() { envrun bash "$T/repo/scripts/shadow_yh_daily.sh" "$T/state" "$T/fork" >"$T/log" 2>&1; }
@@ -123,19 +157,30 @@ echo "== 1 happy path, with hostile inherited Compose env"
 setup
 COMPOSE_REMOVE_ORPHANS=true COMPOSE_PROJECT_NAME=evil daily; rc=$?
 ok "exit 0" test "$rc" = 0
+ok "retained history checked before stop" order "$CTL/docker.log" "retained history check" " stop "
 ok "stop before up" order "$CTL/docker.log" " stop " " up "
 ok "up runs with COMPOSE_REMOVE_ORPHANS=false and no inherited project" bash -c "grep ' up ' '$CTL/docker.log' | grep -q 'ORPH=false PROJ=unset'"
 ok "snapshot dir is on tmpfs" test "$(cat "$CTL/snapfs")" = tmpfs
 ok "snapshot dir is under the runtime dir" bash -c "[[ \"\$(cat '$CTL/snapdir')\" == '$RT'/cfs-yh-daily.* ]]"
 ok "snapshot dir mode 700" test "$(cat "$CTL/snapmode")" = 700
 ok "refresh saw the 3 files" test "$(wc -l <"$CTL/snapfiles")" = 3
+ok "two whole source reads" test "$(wc -l <"$CTL/sudo.log")" = 6
 ok "runtime dir empty after the run" bash -c "[[ -z \"\$(ls -A '$RT')\" ]]"
 ok "nothing named .snapshot on disk" bash -c "[[ -z \"\$(find '$T/state' -name '.snapshot*')\" ]]"
 ok "counters printed" has "$T/log" "total=10 published=4 planned=6"
 ok "text around the counters not printed" lacks "$T/log" CAPTION-SECRET
 ok "verify lines reduced to check index and status" bash -c "grep -q '^verify check 4 PASS\$' '$T/log' && grep -q '^verify check 2 FAIL\$' '$T/log'"
+ok "match runs after verify" order "$T/log" "phase verify rc=0" "match day="
 ok "verify text, source payload and traceback never printed" bash -c "! grep -qE 'Traceback|sekret|CAPTION|evil|postiz: ' '$T/log'"
 ok "DB replaced" test "$(cat "$T/state/factory-db/shadow.sqlite3")" = new
+teardown
+
+echo "== rejected retained history leaves the factory running"
+setup; touch "$CTL/retention_fail"
+daily; rc=$?
+ok "retention rejection exits 1" test "$rc" = 1
+ok "retention rejection never stops the factory" lacks "$CTL/docker.log" " stop "
+ok "retention rejection keeps the old DB" test "$(cat "$T/state/factory-db/shadow.sqlite3")" = old
 teardown
 
 echo "== 2 refresh fails with secret-like userinfo in its output"
@@ -155,7 +200,7 @@ teardown
 
 echo "== 3 TERM during the refresh"
 setup; touch "$CTL/refresh_sleep"
-env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE="$T/src" \
+env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE= \
     bash "$T/repo/scripts/shadow_yh_daily.sh" "$T/state" "$T/fork" >"$T/log" 2>&1 &
 pid=$!
 for _ in $(seq 100); do [[ -f "$CTL/refresh_started" ]] && break; sleep 0.1; done
@@ -263,7 +308,7 @@ teardown
 
 echo "== 8c TERM right after an interrupted snapshot read"
 setup; echo slots-state.json >"$CTL/read_sleep"
-env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE="$T/src" \
+env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE= \
     bash "$T/repo/scripts/shadow_yh_daily.sh" "$T/state" "$T/fork" >"$T/log" 2>&1 &
 pid=$!
 for _ in $(seq 100); do [[ -f "$CTL/read_started" ]] && break; sleep 0.05; done
@@ -283,7 +328,7 @@ setup; echo window >"$CTL/guard_after_start"; daily; rc=$?
 ok "window after restore: exit 1, no Compose exec" bash -c "[[ $rc == 1 ]] && ! grep -q ' exec ' '$CTL/docker.log' && grep -q 'postiz counts blocked' '$T/log'"
 teardown
 setup; echo 3 >"$CTL/guard_sleep_at"
-env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE="$T/src" \
+env HOME="$T/home" PATH="$T/bin:$PATH" CTL="$CTL" XDG_RUNTIME_DIR="$RT" CFS_YH_SOURCE= \
     bash "$T/repo/scripts/shadow_yh_daily.sh" "$T/state" "$T/fork" >"$T/log" 2>&1 &
 pid=$!
 for _ in $(seq 100); do [[ -f "$CTL/guard.log" && $(wc -l <"$CTL/guard.log") -ge 3 ]] && break; sleep 0.05; done

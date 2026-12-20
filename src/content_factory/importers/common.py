@@ -5,9 +5,10 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
@@ -136,7 +137,48 @@ def entry_from_plan(row: dict, parent: Path, timezone: ZoneInfo, media: list[str
                  list(dict.fromkeys(reference(value, parent) for value in media)), receipts)
 
 
-def read_receipts(result: Any, at: datetime, *, channel: str | None = None) -> dict[str, Receipt]:
+def _external_ids(value: Any):
+    return (item for item in (value if isinstance(value, list) else [value])
+            if isinstance(item, (int, str)) and not isinstance(item, bool) and str(item).strip())
+
+
+def _public_receipt_url(value: Any, provider: str) -> bool:
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if url.scheme != "https" or not host or url.netloc.lower() not in {host, f"{host}:443"}:
+            return False
+    except ValueError:
+        return False
+    if provider == "ig" and host in {"instagram.com", "www.instagram.com"}:
+        return bool(re.fullmatch(r"/(?:p|reels?)/[\w-]+/?|/stories/[\w.]+/[0-9]+/?", url.path, re.ASCII))
+    if provider == "tg_channel" and host == "t.me":
+        return bool(re.fullmatch(r"/(?:s/)?[A-Za-z][A-Za-z0-9_]*/[1-9][0-9]*/?", url.path))
+    if provider == "fb_page" and host in {"facebook.com", "www.facebook.com", "m.facebook.com"}:
+        if re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/(?:posts|videos)|reel)/[A-Za-z0-9_]+/?", url.path):
+            return True
+        key = {"/watch": "v", "/permalink.php": "story_fbid", "/story.php": "story_fbid",
+               "/photo.php": "fbid"}.get(url.path.rstrip("/"))
+        return bool(key and re.fullmatch(r"[A-Za-z0-9_]+", parse_qs(url.query).get(key, [""])[0]))
+    return False
+
+
+def has_public_receipt(fields: Any, provider: str) -> bool:
+    if not isinstance(fields, dict) or fields.get("error"):
+        return False
+    keys = {"ig": ("media_id", "id", "story_id", "story_ids"),
+            "fb_page": ("post_id", "id", "video_id", "photo_id", "story_id", "story_ids"),
+            "tg_channel": ("message_id", "message_ids")}.get(provider, PART_KINDS)
+    ids = (item for key in keys for item in _external_ids(fields.get(key)))
+    return (any((item > 0 if isinstance(item, int) else re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", item))
+                for item in ids)
+            or any(_public_receipt_url(fields.get(key), provider) for key in ("url", "permalink")))
+
+
+def read_receipts(result: Any, at: datetime, *, channel: str | None = None,
+                  for_match: bool = False) -> dict[str, Receipt]:
     if not isinstance(result, dict):
         return {}
     receipts = {}
@@ -145,29 +187,33 @@ def read_receipts(result: Any, at: datetime, *, channel: str | None = None) -> d
             continue
         if not isinstance(fields, dict) or not fields or fields.get("error"):
             continue
-        has_public_receipt = any(fields.get(key) for key in (*PART_KINDS, "url", "permalink"))
-        if not has_public_receipt and not fields.get("container"):
+        public = (has_public_receipt(fields, CHANNEL_TYPES[name]) if for_match
+                  else any(fields.get(key) for key in (*PART_KINDS, "url", "permalink")))
+        if not public and not fields.get("container"):
             continue
         state = State.PUBLISHED
-        if (not has_public_receipt or (name == "gbp" and fields.get("state") not in (None, "LIVE"))
+        if (not public or (name == "gbp" and fields.get("state") not in (None, "LIVE"))
                 or (name in {"tt", "tiktok"} and fields.get("note") and not fields.get("url"))):
             state = State.UNKNOWN
         receipts[name] = Receipt(at, fields, state)
     return receipts
 
 
-def merge_receipts(target: dict[str, Receipt], incoming: dict[str, Receipt]) -> None:
+def merge_receipts(target: dict[str, Receipt], incoming: dict[str, Receipt], *, confirmation_time: bool = False) -> None:
     for channel, receipt in incoming.items():
         previous = target.get(channel)
         if previous is not None:
             # Follow-up journal rows may add ids or a permalink to a receipt already present in state.
             fields = previous.fields | {key: value for key, value in receipt.fields.items() if value not in (None, "")}
             state = State.PUBLISHED if State.PUBLISHED in (previous.state, receipt.state) else receipt.state
-            receipt = Receipt(min(previous.at, receipt.at), fields, state)
+            at = min(previous.at, receipt.at)
+            if confirmation_time and previous.state != receipt.state:
+                at = previous.at if previous.state == State.PUBLISHED else receipt.at
+            receipt = Receipt(at, fields, state)
         target[channel] = receipt
 
 
-def _channel_id(tenant: Tenant, token: str) -> str:
+def legacy_channel_id(tenant: Tenant, token: str) -> str:
     matches = [channel.id for channel in tenant.channels if channel.type == CHANNEL_TYPES[token]]
     for preferred in (token, f"{tenant.slug}-{token}"):
         if preferred in matches:
@@ -181,17 +227,38 @@ def _parts(delivery: Delivery, fields: dict[str, Any]) -> list[Part]:
     parts = []
     url = fields.get("url") or fields.get("permalink")
     for key, kind in PART_KINDS.items():
-        ids = fields.get(key)
-        for external_id in ids if isinstance(ids, list) else [ids]:
-            if isinstance(external_id, (int, str)) and not isinstance(external_id, bool) and str(external_id).strip():
-                parts.append(Part(tenant_slug=delivery.tenant_slug, delivery_id=delivery.id, kind=kind,
-                                  external_id=str(external_id), url=url if isinstance(url, str) else None))
+        for external_id in _external_ids(fields.get(key)):
+            parts.append(Part(tenant_slug=delivery.tenant_slug, delivery_id=delivery.id, kind=kind,
+                              external_id=str(external_id), url=url if isinstance(url, str) else None))
     return parts
 
 
 def _media_kind(source: str) -> str:
     path = urlsplit(source).path if source.startswith(("http://", "https://")) else source
     return "video" if Path(path).suffix.lower() in VIDEO else "photo"
+
+
+def legacy_channels(tenant: Tenant, entry: Entry) -> dict[str, str]:
+    channel_ids = {token: legacy_channel_id(tenant, token) for token in entry.channels}
+    if len(set(channel_ids.values())) != len(channel_ids):
+        raise ValueError("legacy channels map to the same tenant channel")
+    return channel_ids
+
+
+def legacy_slot(tenant: Tenant, importer: str, entry: Entry, channel_ids: dict[str, str]) -> tuple[Slot, list[Asset]]:
+    slug = tenant.slug
+    slot_id = str(uuid5(NAMESPACE_URL, f"content-factory:{slug}:legacy:{importer}:{entry.legacy_id}"))
+    assets = [
+        Asset(id=str(uuid5(NAMESPACE_URL, f"{slot_id}:{source}")), tenant_slug=slug, source=source,
+              kind=_media_kind(source),
+              origin=AssetOrigin.HISTORY if entry.receipts else AssetOrigin.IMPORT,
+              captured_at=entry.at if entry.receipts else None,
+              meta={"legacy_id": entry.legacy_id, "legacy_importer": importer})
+        for source in entry.media
+    ]
+    slot = Slot(id=slot_id, tenant_slug=slug, at=entry.at, kind=entry.kind, caption=entry.caption,
+                channel_ids=list(channel_ids.values()), media_ids=[a.id for a in assets])
+    return slot, assets
 
 
 def read_channel_owners(path: Path, tenant: str) -> dict[str, ActivePublisher]:
@@ -226,9 +293,7 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
                               and not requires_approval)
         audit_approval = not entry.receipts and requires_approval
         try:
-            channel_ids = {token: _channel_id(tenant, token) for token in entry.channels}
-            if len(set(channel_ids.values())) != len(channel_ids):
-                raise ValueError("legacy channels map to the same tenant channel")
+            channel_ids = legacy_channels(tenant, entry)
             if not entry.receipts:
                 if not requires_approval and not no_audit_exception:
                     raise ValueError("planned import needs a tenant approval policy for this kind")
@@ -241,17 +306,7 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
             accepted.append(entry)
             continue
         slug = tenant.slug
-        slot_id = str(uuid5(NAMESPACE_URL, f"content-factory:{slug}:legacy:{importer}:{entry.legacy_id}"))
-        assets = [
-            Asset(id=str(uuid5(NAMESPACE_URL, f"{slot_id}:{source}")), tenant_slug=slug, source=source,
-                  kind=_media_kind(source),
-                  origin=AssetOrigin.HISTORY if entry.receipts else AssetOrigin.IMPORT,
-                  captured_at=entry.at if entry.receipts else None,
-                  meta={"legacy_id": entry.legacy_id, "legacy_importer": importer})
-            for source in entry.media
-        ]
-        slot = Slot(id=slot_id, tenant_slug=slug, at=entry.at, kind=entry.kind, caption=entry.caption,
-                    channel_ids=list(channel_ids.values()), media_ids=[a.id for a in assets])
+        slot, assets = legacy_slot(tenant, importer, entry, channel_ids)
         deliveries = []
         for token, receipt in entry.receipts.items():
             channel_id = channel_ids[token]

@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import wraps
 import json
 import logging
@@ -18,13 +18,15 @@ from .curator.runner import CuratorRunner, load_curator_config
 from .facts import load_facts_policy
 from .importers.autopost import read_autopost
 from .importers.common import Report, process_report, read_channel_owners
-from .importers.yourhelp import read_yourhelp
+from .importers.yourhelp import KYIV, read_yourhelp
 from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
 from .models import Asset, BotBinding, BotMode, Kind, Member, Role, Slot
 from .receipt_view import safe_receipt
 from .scheduler import mirror_drafts as run_mirror_drafts, tick as run_tick
+from .shadow_evidence import EXPECTED_SKIPS, Capture, SNAPSHOT_NAMES, capture_yourhelp, covered_days, snapshot_paths
+from .shadow_match import match_days
 from .storage import LockedError, Store, Via
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
@@ -34,6 +36,7 @@ slot_app = typer.Typer(no_args_is_help=True)
 approver_app = typer.Typer(no_args_is_help=True)
 library_app = typer.Typer(no_args_is_help=True)
 import_app = typer.Typer(no_args_is_help=True)
+shadow_app = typer.Typer(no_args_is_help=True)
 health_app = typer.Typer(no_args_is_help=True)
 bot_app = typer.Typer(no_args_is_help=True)
 member_app = typer.Typer(no_args_is_help=True)
@@ -45,6 +48,7 @@ app.add_typer(db_app, name="db")
 app.add_typer(slot_app, name="slot")
 app.add_typer(library_app, name="library")
 app.add_typer(import_app, name="import")
+app.add_typer(shadow_app, name="shadow")
 app.add_typer(health_app, name="health")
 app.add_typer(bot_app, name="bot")
 app.add_typer(member_app, name="member")
@@ -148,13 +152,13 @@ def _library_problems(problems: list[str]) -> None:
 
 
 def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Report, *,
-                   apply: bool, db: Path | None, inputs: list[Path]) -> None:
+                   apply: bool, db: Path | None, inputs: list[Path], capture: Capture | None = None) -> None:
     _validate_tenant_slug(tenant)
     target = (db if db is not None else ctx.obj.db).resolve()
     owners_source = ""
     if apply:
         config = tenant_config(ctx, tenant)
-        if report.entries:
+        if report.entries or capture is not None:
             db_files = [target, *(target.with_name(target.name + suffix) for suffix in ("-wal", "-shm", ".lock"))]
             if any(output.resolve() == source.resolve() or
                    (output.exists() and source.exists() and output.samefile(source))
@@ -164,6 +168,11 @@ def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Repor
                 store.migrate()
                 store.register(config)
                 process_report(config, importer, report, store=store)
+                if capture is not None:
+                    if report.warnings or report.skipped.keys() - EXPECTED_SKIPS:
+                        raise ValueError("YourHelp snapshot has unreadable or unsupported records")
+                    capture.verify(inputs[0])
+                    capture.bind(store.db)
     elif (ctx.obj.tenants_root / tenant / "tenant.yaml").exists():
         config = tenant_config(ctx, tenant)
         if target.exists():
@@ -195,10 +204,27 @@ def import_yourhelp(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
                     state: Annotated[Path | None, typer.Option()] = None,
                     journal: Annotated[Path | None, typer.Option()] = None) -> None:
     """Import a YourHelp plan and its available publication receipts."""
+    _, default_state, default_journal = snapshot_paths(source)
+    inputs = [source, state or default_state, journal or default_journal]
     report = read_yourhelp(source, state_path=state, journal_path=journal)
-    _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db,
-                   inputs=[source, state or source.with_name("slots-state.json"),
-                           journal or source.with_name("posted.jsonl")])
+    _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db, inputs=inputs)
+
+
+@shadow_app.command("capture-yourhelp", hidden=True)
+@user_errors
+def capture_shadow_yourhelp(ctx: typer.Context, snapshot_dir: Path) -> None:
+    """Capture canonical inputs and import them into a new staged shadow database."""
+    target = ctx.obj.db.resolve()
+    if target.exists():
+        raise ValueError("YourHelp capture requires a fresh shadow database")
+    capture = capture_yourhelp(snapshot_dir)
+    source = Path(capture.media_root) / SNAPSHOT_NAMES[0]
+    capture.verify(source)
+    first_day = covered_days(capture.time())[0]
+    before_first_day = datetime.combine(first_day, time.min, tzinfo=KYIV) - timedelta(microseconds=1)
+    report = read_yourhelp(source, now=before_first_day, for_match=True)
+    _legacy_import(ctx, "yourhelp", "yourhelp", report, apply=True, db=target,
+                   inputs=snapshot_paths(source), capture=capture)
 
 
 @import_app.command("autopost")
@@ -210,6 +236,35 @@ def import_autopost(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
     report = read_autopost(source)
     _legacy_import(ctx, "autopost", tenant, report, apply=apply, db=db,
                    inputs=[source, source.with_name("posted.jsonl"), source.with_name("slots.json")])
+
+
+@shadow_app.command("match")
+@user_errors
+def shadow_match(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
+                 day: Annotated[str | None, typer.Option()] = None,
+                 recent: Annotated[bool, typer.Option(help="Compare the three closed Kyiv days covered by the capture")] = False,
+                 state: Annotated[Path | None, typer.Option(help="Report history (default: <db stem>.match.json)")] = None,
+                 source: Annotated[Path | None, typer.Option(help="slots.json (default: beside the database)")] = None
+                 ) -> None:
+    """Compare closed Kyiv days in a captured YourHelp snapshot with the shadow plan."""
+    if tenant != "yourhelp":
+        raise ValueError("shadow matching supports only tenant yourhelp")
+    if (day is not None) == recent:
+        raise ValueError("choose either --day or --recent")
+    calendar_day = None
+    if day is not None:
+        try:
+            calendar_day = date.fromisoformat(day)
+            if calendar_day.isoformat() != day or calendar_day in (date.min, date.max):
+                raise ValueError
+        except ValueError:
+            raise ValueError("day must be a Kyiv calendar date in YYYY-MM-DD format") from None
+
+    db = ctx.obj.db.resolve()
+    source = source if source is not None else db.with_name("slots.json")
+    state = state if state is not None else db.with_suffix(".match.json")
+    for result in match_days(tenant_config(ctx, tenant), calendar_day, source, db, state):
+        typer.echo(result.summary())
 
 
 @library_app.command("import-manifest")

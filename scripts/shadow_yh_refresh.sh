@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
+# The daily job may supply an already imported DB and its private summary. This script never creates capture evidence.
+if [[ $# != 2 && $# != 4 ]]; then
     echo "Usage: $0 <snapshot-dir> <out-db>" >&2
     exit 2
 fi
@@ -50,6 +51,15 @@ if ! flock -n 9; then
     exit 1
 fi
 
+db_identity() {
+    if [[ -e "$out_db" || -L "$out_db" ]]; then
+        stat -Lc '%d:%i:%s:%y:%z' -- "$out_db"
+    else
+        echo missing
+    fi
+}
+previous_identity=$(db_identity)
+
 scratch=$(mktemp -d -- "$out_dir/.shadow-yh-refresh.XXXXXXXX")
 temp_db="$scratch/shadow.sqlite3"
 cleanup() {
@@ -80,9 +90,22 @@ if [[ -s "$out_db" ]] && ! sends_clean "$out_db"; then
     exit 1
 fi
 
-summary=$(PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants \
-    import yourhelp --tenant yourhelp --source "$snapshot_dir/slots.json" \
-    --state "$snapshot_dir/slots-state.json" --journal "$snapshot_dir/posted.jsonl" --db "$temp_db" --apply)
+if [[ $# == 4 ]]; then
+    prepared_db="$3"
+    [[ -f "$prepared_db" && -s "$prepared_db" && ! "$prepared_db" -ef "$out_db" ]]
+    for suffix in -wal -shm -journal; do
+        if [[ -e "$prepared_db$suffix" ]]; then
+            echo "SQLite sidecar prevents replacement: $prepared_db" >&2
+            exit 1
+        fi
+    done
+    cp -- "$prepared_db" "$temp_db"
+    summary=$(<"$4")
+else
+    summary=$(PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants \
+        import yourhelp --tenant yourhelp --source "$snapshot_dir/slots.json" \
+        --state "$snapshot_dir/slots-state.json" --journal "$snapshot_dir/posted.jsonl" --db "$temp_db" --apply)
+fi
 printf '%s\n' "$summary"
 
 # An empty or damaged snapshot must never replace a working shadow DB; zero totals cannot be told from damage.
@@ -91,7 +114,7 @@ if [[ ! "$summary" =~ $summary_re ]]; then
     echo 'Import summary has no totals; keeping the old database' >&2
     exit 1
 fi
-if [[ "${BASH_REMATCH[1]}" == 0 || "${BASH_REMATCH[2]}" == 0 ]]; then
+if [[ $# == 2 && ( "${BASH_REMATCH[1]}" == 0 || "${BASH_REMATCH[2]}" == 0 ) ]]; then
     echo "Snapshot has no entries or no published history (total=${BASH_REMATCH[1]} published=${BASH_REMATCH[2]}); keeping the old database" >&2
     exit 1
 fi
@@ -114,18 +137,20 @@ if [[ ! -s "$temp_db" ]]; then
 fi
 
 # SQLite sidecars belong to their original database. Never replace a live writer's database.
-for db in "$out_db" "$temp_db"; do
-    if [[ -e "$db-wal" || -e "$db-shm" || -e "$db-journal" ]]; then
-        echo "SQLite sidecar prevents replacement: $db" >&2
-        exit 1
-    fi
-done
+check_sidecars() {
+    local db
+    for db in "$out_db" "$temp_db"; do
+        if [[ -e "$db-wal" || -e "$db-shm" || -e "$db-journal" ]]; then
+            echo "SQLite sidecar prevents replacement: $db" >&2
+            exit 1
+        fi
+    done
+}
+check_sidecars
 
-# A truncated snapshot still imports cleanly, just with less history. The published history of YourHelp only
-# grows, so fewer published posts than the current shadow DB holds means the snapshot lost data.
-# immutable=1 reads without locks or sidecar files: no writer touches either database at this point.
+# Manual refresh retains its published-count check. No writer touches either database at this point.
 published_count() {
-    PYTHONPATH=src .venv/bin/python - "$1" <<'PY'
+    PYTHONPATH=src .venv/bin/python - "$@" <<'PY'
 import sqlite3
 import sys
 from pathlib import Path
@@ -136,8 +161,13 @@ print(db.execute("SELECT count(DISTINCT slot_id) FROM delivery WHERE tenant_slug
 db.close()
 PY
 }
-new_published=$(published_count "$temp_db")
-if [[ -s "$out_db" ]]; then
+if [[ $# == 4 ]]; then
+    # Repeat the preflight under the refresh lock, against the actual copy about to be swapped in.
+    PYTHONPATH=src .venv/bin/python -m content_factory.shadow_evidence --retain \
+        "$snapshot_dir/slots.json" "$out_db" "$temp_db"
+elif [[ -s "$out_db" ]]; then
+    PYTHONPATH=src .venv/bin/python -m content_factory.shadow_evidence --check-manual "$out_db"
+    new_published=$(published_count "$temp_db")
     if ! old_published=$(published_count "$out_db"); then
         echo "Cannot count published posts in the current shadow DB $out_db; keeping it" >&2
         exit 1
@@ -150,6 +180,11 @@ fi
 # The new database must be as clean as the old one before it takes its place.
 if ! sends_clean "$temp_db"; then
     echo "The freshly imported shadow DB fails the send checks; keeping the old database" >&2
+    exit 1
+fi
+check_sidecars
+if [[ $(db_identity) != "$previous_identity" ]]; then
+    echo "The current shadow DB changed during refresh; keeping it: $out_db" >&2
     exit 1
 fi
 mv -fT -- "$temp_db" "$out_db"
