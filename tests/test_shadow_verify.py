@@ -389,7 +389,7 @@ def test_m1_the_refresh_keeps_a_shadow_db_that_shows_sends_and_swaps_a_clean_one
     evidence = out_db.read_bytes()
     refused = run_refresh(tmp_path, snapshot, out_db)
     assert refused.returncode == 1, refused.stdout + refused.stderr
-    assert "attempt_rows=1" in refused.stderr and "keeping it as evidence" in refused.stderr
+    assert refused.stderr == "current database failed send checks\n"
     assert "applied importer" not in refused.stdout  # it stopped before importing
     assert out_db.read_bytes() == evidence
     assert sorted(path.name for path in out_db.parent.iterdir()) == ["shadow.sqlite3", "shadow.sqlite3.refresh.lock"]  # no scratch left; the refresh lock stays
@@ -397,7 +397,7 @@ def test_m1_the_refresh_keeps_a_shadow_db_that_shows_sends_and_swaps_a_clean_one
     out_db.write_bytes(b"not a database" * 100)  # a DB that cannot be verified is not replaced either
     junk = out_db.read_bytes()
     unreadable = run_refresh(tmp_path, snapshot, out_db)
-    assert unreadable.returncode == 1 and "keeping it as evidence" in unreadable.stderr
+    assert unreadable.returncode == 1 and unreadable.stderr == "current database failed send checks\n"
     assert out_db.read_bytes() == junk
 
 
@@ -425,7 +425,7 @@ def test_r2_the_refresh_verifies_the_new_db_before_the_swap(tmp_path):
                     '    print("FAIL 1 deliveries come from the import only: attempt_rows=1"); _s.exit(1)\n'
                     + copy.read_text())
     refused = run_refresh(tmp_path, snapshot, out_db)
-    assert refused.returncode == 1 and "freshly imported shadow DB fails" in refused.stderr, refused.stderr
+    assert refused.returncode == 1 and refused.stderr == "staged database failed send checks\n", refused.stderr
     assert out_db.read_bytes() == working
 
 

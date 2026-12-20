@@ -21,7 +21,7 @@
 #   Every start, including the retry and the recovery after a failure or TERM, asks again. A blocked start leaves
 #   the factory stopped (the preview is down, nothing else) and says so.
 # Time: the whole run is capped at BUDGET seconds and every external command at its own limit (`timeout`).
-# Logs: phase names, return codes and counts only. Source text, refresh/import output, docker output and compose.env
+# Logs: phase names, return codes, counts and fixed failure reasons. Source text, subprocess output and compose.env
 #   never reach stdout, stderr, the digest or disk: they go to files in the private tmpfs dir and are deleted.
 # Snapshot: only in a 0700 dir on tmpfs ($XDG_RUNTIME_DIR, /run/user/UID or /dev/shm), never on a persistent disk.
 #   TERM/INT/HUP: the running command is stopped, the snapshot is deleted, no new work starts, and the factory is
@@ -187,9 +187,8 @@ failed=()
 stopped=0
 svc="not touched"
 skipped=0
-db_sig() { stat -c '%i:%s:%Y' -- "$db" 2>/dev/null || echo none; }
+db_sig() { stat -Lc '%d:%i' -- "$db" 2>/dev/null || echo none; }
 db_before=$(db_sig)
-db_after=$db_before
 
 # read_source NAME: one source file into the tmpfs snapshot, at most MAX_BYTES, never empty.
 read_source() {
@@ -211,10 +210,10 @@ resolve_one() {
     printf %s "$ids"
 }
 
-# `docker inspect ID` is read as JSON, never sliced by separators. Args: kind, full ID, compose file, DB dir, file.
+# `docker inspect ID` is read as JSON, never sliced by separators.
 INSPECT_PY='
 import json, os, sys
-kind, cid, compose_file, db_dir, path = sys.argv[1:6]
+kind, cid, compose_file, db_dir, path, require_stopped = sys.argv[1:7]
 try:
     data = json.load(open(path))
     assert isinstance(data, list) and len(data) == 1
@@ -228,6 +227,8 @@ try:
         cfg = labels.get("com.docker.compose.project.config_files") or ""
         assert os.path.exists(cfg) and os.path.realpath(cfg) == compose_file
         assert any(m.get("Source") == db_dir and m.get("Destination") == "/var/lib/cfs-factory" for m in mounts)
+        if require_stopped:
+            assert (c.get("State") or {}).get("Running") is False
     else:
         assert labels.get("com.docker.compose.service") == "cfs-postgres"
         assert any(m.get("Type") == "volume" and m.get("Name") == "postiz-cf-shadow_cfs-postgres-data"
@@ -240,16 +241,18 @@ except Exception:
 # postiz-cf-b2 checkout, so its config path is not checked.
 inspect_ok() {
     run 30 docker inspect "$2" >"$work/info.out" 2>/dev/null || return 1
-    python3 -I -c "$INSPECT_PY" "$1" "$2" "$compose_file" "$state/factory-db" "$work/info.out"
+    python3 -I -c "$INSPECT_PY" "$1" "$2" "$compose_file" "$state/factory-db" "$work/info.out" "${3:-}"
 }
 
-# prove_owner: exactly one container of project postiz-cf-shadow / service cfs-factory, created from THIS fork's
-# compose file and holding THIS state dir's DB. Nothing else is stopped, and `up` later touches nothing else.
+# prove_owner [STOPPED_ID]: exactly one container of this project, service, fork and DB dir.
+# Refresh also requires the same stopped container.
 prove_owner() {
-    local id
+    local id expected_stopped_id=${1:-}
     [[ -f "$compose_file" && -f "$state/compose.env" && -d "$state/factory-db" ]] || return 1
     id=$(resolve_one cfs-factory) || return 1
-    inspect_ok factory "$id"
+    [[ -z "$expected_stopped_id" || "$id" == "$expected_stopped_id" ]] || return 1
+    inspect_ok factory "$id" "$expected_stopped_id" || return 1
+    factory_id=$id
 }
 
 # postiz_counts: counts from the verified cfs-postgres container, by its full ID, in a read-only session.
@@ -292,8 +295,38 @@ start_factory() {
     return 1
 }
 
+retention_reason() {
+    local reason
+    reason=$(<"$work/retention.out")
+    case "$reason" in
+        'retained history: unsupported snapshot records'|'retained history: no confirmed history'|\
+        'retained history: stale capture'|'retained history: confirmed history missing'|\
+        'retained history: current database changed'|'retained history: current SQLite sidecar'|\
+        'retained history: invalid staged database'|'retained history: staged SQLite sidecar'|\
+        'retained history: manual refresh requires a separate diagnostic database'|\
+        'retained history: SQLite busy'|'retained history: SQLite check failed'|\
+        'retained history: invalid capture or unreadable input') printf '%s' "$reason" ;;
+        *) printf '%s' 'retained history check failed' ;;
+    esac
+}
+
+refresh_reason() {
+    local reason
+    reason=$(<"$work/refresh-error.out")
+    case "$reason" in
+        'Shabbat window'|'Shabbat window unknown'|'missing or unreadable snapshot'|'empty snapshot'|\
+        'database overlaps snapshot'|'another refresh holds the lock'|'current database changed'|\
+        'current SQLite sidecar'|'current database failed send checks'|'invalid staged database'|\
+        'staged SQLite sidecar'|'staged database copy failed'|'snapshot import failed'|\
+        'missing applied import summary'|'no entries or published history'|'import reported warnings'|\
+        'unexpected import skip reason'|'retained history check failed'|'cannot count current published posts'|\
+        'fewer published posts'|'staged database failed send checks'|'database replacement failed') printf '%s' "$reason" ;;
+        *) printf '%s' 'refresh operation failed' ;;
+    esac
+}
+
 refresh_phases() {
-    local name rc line
+    local name rc line stopped_id prior_inode prior_identity installed_inode
     local prepared=() retention=(--check-manual "$db")
     if ! prove_owner; then
         failed+=("ownership (container is not the shadow one)")
@@ -325,12 +358,13 @@ refresh_phases() {
     run 60 env PYTHONPATH=src .venv/bin/python -m content_factory.shadow_evidence "${retention[@]}" \
         >"$work/retention.out" 2>&1; rc=$?
     phase retention "$rc"
-    if (( rc != 0 )); then failed+=("retained history"); return; fi
+    if (( rc != 0 )); then failed+=("$(retention_reason)"); return; fi
     if ! stateful_ok stop 90 $((deadline - SECONDS)); then
         if [[ "$block_kind" == window ]]; then skipped=1; else failed+=("stop blocked: $block"); fi
         return
     fi
     if ! prove_owner; then failed+=("ownership before stop"); return; fi
+    stopped_id=$factory_id
     # The refresh swaps the DB file: the factory must not hold it open (docs/importers.md, "Shadow").
     stopped=1
     svc="stopped by this run"
@@ -339,10 +373,38 @@ refresh_phases() {
     if (( rc != 0 )); then failed+=("stop cfs-factory"); return; fi
     (( ! terminated )) || return
     if ! stateful_ok refresh 300; then failed+=("refresh blocked: $block"); return; fi
-    run 300 bash scripts/shadow_yh_refresh.sh "$snap" "$db" "${prepared[@]}" >"$work/refresh.out" 2>&1; rc=$?
-    db_after=$(db_sig)
+    if ! prove_owner "$stopped_id"; then failed+=("refresh blocked: stopped ownership"); return; fi
+    if [[ -e "$db" || -L "$db" ]]; then
+        prior_identity=$(stat -Lc '%d:%i|%s|%y|%z' -- "$db" 2>/dev/null) || {
+            failed+=("refresh: cannot identify current database"); return;
+        }
+        prior_inode=${prior_identity%%|*}
+    else
+        prior_identity=missing
+        prior_inode=none
+    fi
+    run 300 env CFS_YH_EXPECTED_DB_IDENTITY="$prior_identity" bash scripts/shadow_yh_refresh.sh \
+        "$snap" "$db" "${prepared[@]}" >"$work/refresh.out" 2>"$work/refresh-error.out"; rc=$?
     phase refresh "$rc"
-    if (( rc != 0 )); then failed+=("refresh (exit $rc)"); fi
+    if (( rc == 75 && ${#prepared[@]} && ! terminated )) && [[ $(refresh_reason) == 'current SQLite sidecar' ]]; then
+        echo "refresh recovery: current SQLite sidecar"
+        # Give shutdown one short grace period. Recheck the guard and the same stopped container.
+        run 2 sleep 1 >/dev/null 2>&1 || { failed+=("refresh recovery interrupted"); return; }
+        if ! stateful_ok refresh 390; then failed+=("refresh recovery blocked: $block"); return; fi
+        if ! prove_owner "$stopped_id"; then failed+=("refresh recovery blocked: stopped ownership"); return; fi
+        # The refresh lock protects the identity comparison and repeats retention on the staged copy.
+        run 300 env CFS_YH_EXPECTED_DB_IDENTITY="$prior_identity" bash scripts/shadow_yh_refresh.sh \
+            "$snap" "$db" "${prepared[@]}" >"$work/refresh.out" 2>"$work/refresh-error.out"; rc=$?
+        phase refresh-retry "$rc"
+    fi
+    if (( rc != 0 )); then
+        failed+=("refresh: $(refresh_reason) (exit $rc)")
+        return
+    fi
+    installed_inode=$(db_sig)
+    if [[ "$installed_inode" == none || "$installed_inode" == "$prior_inode" ]]; then
+        failed+=("refresh: database was not replaced")
+    fi
 }
 
 refresh_phases
@@ -418,7 +480,7 @@ if (( ${#failed[@]} )); then
         db_text="DB replaced: the new one is in place, the old one is not kept"
     fi
     [[ "$db_after" != none ]] || db_text="DB missing"
-    summary="Shadow YourHelp: refresh $(date -u '+%d.%m %H:%M') UTC failed: ${failed[*]}. $db_text. Service: $svc. Log: $state/daily.log."
+    summary="Shadow YourHelp: refresh $(date -u '+%d.%m %H:%M') UTC failed: ${failed[*]}. $db_text. Service: $svc."
     echo "$summary" >&2
     timeout -k 5 20 python3 "$notify_py" content-factory "$summary" >/dev/null 2>&1 </dev/null || true
     exit 1
