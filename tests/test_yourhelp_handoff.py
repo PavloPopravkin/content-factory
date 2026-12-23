@@ -34,6 +34,7 @@ from content_factory.importers.yourhelp import read_yourhelp
 from content_factory.models import (ActivePublisher, Part, Result, Slot, State, TenantKind,
                                     imported_delivery_key)
 from content_factory.scheduler import tick
+from content_factory.shadow_match import legacy_content
 from content_factory.storage import Store, lock_file, utc_text
 from guardkit import KEYS, ORG, ORG_KEY, SECRET, build_world
 from postiz_fake import FakePostiz
@@ -825,6 +826,46 @@ def test_facebook_and_instagram_content_matches_the_legacy_senders(rehearsal, le
             slots.publish_channel(item, channel, slots.media_path(item), {}, None)
             own = slot.for_channel(f"yourhelp-{channel}")
             assert (own.caption, [asset.source for asset in store.media(own)]) == sent[channel]
+
+
+@pytest.mark.parametrize("channel", ["fb", "ig", "tgcamp"])
+@pytest.mark.parametrize("row", [
+    *CONTENT_ROWS.values(),
+    {"kind": "story", "urls": [CDN + "s1.jpg", CDN + "s2.jpg"], "caption": "Shared words"},
+    {"kind": "story", "file": "reels/r1.mp4", "urls": [CDN + "s1.mp4"], "caption": "Shared words"},
+    {"kind": "photos", "fb_feed_video": True, "urls": [CDN + "v.mp4", CDN + "v2.mp4"], "caption": "Shared words"},
+])
+def test_shadow_expectation_is_what_legacy_hands_to_its_senders(rehearsal, legacy_modules, monkeypatch, tmp_path, row,
+                                                                channel):
+    """The match must not learn the legacy rules from the importer, so its own restatement is held to the original."""
+    slots, _ = legacy_modules
+    sent = []
+
+    def record(text, media):
+        sent.append((text, [str(source) for source in media]))
+        return {}
+
+    def telegram(method, data, files=None):
+        _, text, media = telegram_call(method, data, files or {})
+        record(text, [source for _, source in media])
+        return [{"message_id": 1}] if method == "sendMediaGroup" else {"message_id": 1}
+
+    monkeypatch.setattr(slots, "tg_api", telegram)
+    monkeypatch.setattr(slots, "video_meta", lambda path: {})
+    monkeypatch.setattr(slots.A, "fb_reel", lambda path, text: record(text, [path]))
+    monkeypatch.setattr(slots.A, "fb_photos", lambda urls, text: record(text, urls))
+    monkeypatch.setattr(slots, "fb_feed_video", lambda url, text: record(text, [url]))
+    monkeypatch.setattr(slots, "fb_story", lambda url, path: record("", [path if slots.is_video(url) else url]))
+    monkeypatch.setattr(slots, "ig_story", lambda url, **kw: record("", [url]))
+    monkeypatch.setattr(slots.A, "ig_post", lambda kind, urls, text, **kw: record(
+        text, urls[:1] if kind == "reel" else urls))
+    store, item = import_row(rehearsal, tmp_path, row)
+    with store:
+        slots.publish_channel(item, channel, slots.media_path(item), {}, None)
+    _, text, media = legacy_content(item, channel, Path(slots.A.HERE))
+    # Telegram gets a long text as a message of its own before the media.
+    assert (text, [source for _, source in media]) == (
+        "".join(part for part, _ in sent), [source for _, sources in sent for source in sources])
 
 
 @pytest.mark.parametrize("factory_publisher", ["telegram", "postiz"])

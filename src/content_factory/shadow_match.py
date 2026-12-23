@@ -1,28 +1,40 @@
-"""Compare a YourHelp snapshot with the shadow plan without publishing or changing SQLite."""
+"""Compare a YourHelp snapshot with the shadow plan without publishing or changing SQLite.
+
+Text and media are proven from two independent sides: `legacy_content` reads the raw plan row by the rules of the legacy
+sender, the factory side is the stored slot as `Slot.for_channel` gives it to a publisher. Media files are not readable
+from here, so the media hash covers the ordered list of references (type and path or URL), never the bytes: a file
+replaced under the same name goes unnoticed.
+"""
 
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from typing import Any
 from zoneinfo import ZoneInfo
 
-from pydantic import AwareDatetime, TypeAdapter, ValidationError
+from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
 from .config import Tenant
-from .importers.common import has_public_receipt, legacy_channel_id, legacy_channels, legacy_slot
+from .importers.common import has_public_receipt, legacy_channel_id, legacy_channels, legacy_slot, read_json
 from .importers.yourhelp import KYIV, read_yourhelp
-from .models import IMPORTED_DELIVERY_PREFIX, Asset, Model, Slot, State
+from .models import IMPORTED_DELIVERY_PREFIX, Kind, Model, Slot, State
 from .planner import admit, shabbat_violations
-from .shadow_evidence import CAPTURE_VERSION, EXPECTED_SKIPS, Capture, covered_days, snapshot_paths
+from .shadow_evidence import EXPECTED_SKIPS, Capture, covered_days, snapshot_paths
 from .storage import Store, payload_hash, utc_text
 
 TOLERANCE = timedelta(minutes=5)
+# What a recorded day proves. Independent of CAPTURE_VERSION, which names the capture event; days recorded up to 2
+# stored that number here. A day of another version does not count until it is compared again.
+MATCH_VERSION = 3
+LEGACY_VIDEO = (".mp4", ".mov")  # slots.VIDEO
 
 
 class Mismatch(Model):
@@ -32,6 +44,15 @@ class Mismatch(Model):
     factory_id: str | None = None
 
 
+class Compared(Model):
+    """One publication found on both sides, with the hashes of what legacy sends (absent: it cannot be evaluated)."""
+    channel_id: str
+    legacy_id: str | None = None
+    factory_id: str
+    text_sha256: str | None = None
+    media_sha256: str | None = None
+
+
 class DayMatch(Model):
     day: date
     matched: bool
@@ -39,6 +60,7 @@ class DayMatch(Model):
     streak: int = 0
     captured_at: AwareDatetime | None = None
     evidence_version: int | None = None
+    compared: list[Compared] = Field(default_factory=list)
 
     def summary(self) -> str:
         return (f"match day={self.day} matched={str(self.matched).lower()} "
@@ -53,15 +75,57 @@ class Publication:
     slot_id: str
     channel_id: str
     at: datetime  # UTC, for elapsed-time comparisons across DST changes
-    content_hash: str
+    content: tuple[str, str, str] | None  # kind, text hash, media hash; None: legacy could not send this row
     receipt: str | None
     legacy_id: str | None = None
 
 
-def _content_hash(slot: Slot, assets: list[Asset]) -> str:
-    # The importer knows the ordered media references, but never reads their bytes.
-    return payload_hash({"kind": slot.kind, "caption": slot.caption,
-                         "media": [(asset.kind, asset.source) for asset in assets]})
+def _content(kind: Kind, text: str, media: list[tuple[str, str]]) -> tuple[str, str, str]:
+    return kind, sha256(text.encode()).hexdigest(), payload_hash({"media": media})
+
+
+def _is_video(url: str) -> bool:
+    return os.path.splitext(url.split("?")[0])[1].lower() in LEGACY_VIDEO
+
+
+def legacy_content(row: dict[str, Any], channel: str, root: Path) -> tuple[Kind, str, list[tuple[str, str]]]:
+    """Kind, text and ordered (type, reference) media that `slots.publish_channel` hands to its sender.
+
+    Restates the legacy rules on the raw row and must not share content code with the importer it checks.
+    Raises where legacy itself would fail."""
+    kind, file = row["kind"], row.get("file")
+    video = False  # the sender takes a video whatever the name says
+    if channel == "tgcamp":
+        text, video = (row.get("tg_caption") or row.get("caption") or "").strip(), kind == "reel"
+        sources = [file] if video else (row.get("tg_urls") or row.get("urls") or [])[:10]
+    elif channel not in ("fb", "ig"):
+        raise ValueError("legacy does not send to this channel")
+    elif kind == "story":  # the story senders take no text
+        text, url = "", row["urls"][0]
+        video = channel == "fb" and _is_video(url)
+        sources = [file if video else url]
+    else:
+        text, video = row["caption"], kind == "reel"
+        if channel == "fb" and row.get("fb_feed_video"):
+            video, sources = True, [row["urls"][0]]
+        elif kind == "reel":
+            sources = [file if channel == "fb" else row["urls"][0]]
+        else:
+            sources = row["urls"]
+    if not isinstance(text, str) or not isinstance(sources, list) or not all(
+            isinstance(source, str) and source for source in sources):
+        raise ValueError("unusable text or media")
+    return (Kind(kind) if kind in ("reel", "story") else Kind.POST, text,
+            [("video" if video or _is_video(source) else "photo",
+              source if source.startswith(("http://", "https://")) else os.path.abspath(root / source))
+             for source in sources])
+
+
+def _expected_content(row: dict[str, Any], channel: str, root: Path) -> tuple[str, str, str] | None:
+    try:
+        return _content(*legacy_content(row, channel, root))
+    except (ValueError, TypeError, LookupError, AttributeError):
+        return None
 
 
 def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, media_root: Path
@@ -80,6 +144,7 @@ def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, 
         raise ValueError("YourHelp snapshot has unreadable or unsupported records") from exc
     if report.warnings or report.skipped.keys() - EXPECTED_SKIPS:
         raise ValueError("YourHelp snapshot has unreadable or unsupported records")
+    plan = {row["id"]: row for row in read_json(source, list)}  # the reader refused rows without a unique ID
 
     timeline = []
     for entry in report.entries:
@@ -95,7 +160,8 @@ def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, 
             receipt = entry.receipts.get(token)
             own = slot.for_channel(channels[token])
             sent = [by_id[asset_id] for asset_id in own.media_ids]
-            timeline.append((Publication(slot.id, channels[token], at, _content_hash(own, sent),
+            content = _expected_content(plan[entry.legacy_id], token, media_root)
+            timeline.append((Publication(slot.id, channels[token], at, content,
                                          receipt.state if receipt else None, entry.legacy_id), own, sent))
     timeline.sort(key=lambda item: (item[0].at, item[0].slot_id, item[0].channel_id))
 
@@ -164,8 +230,8 @@ def _factory_posts(tenant: Tenant, store: Store, start: datetime, end: datetime)
         if slot_id not in slots:
             slots[slot_id] = store.get_slot(tenant.slug, slot_id)
         own = slots[slot_id].for_channel(channel_id)
-        found[channel_id].append(Publication(slot_id, channel_id, datetime.fromisoformat(at),
-                                             _content_hash(own, store.media(own)), receipt))
+        content = _content(own.kind, own.caption, [(asset.kind, asset.source) for asset in store.media(own)])
+        found[channel_id].append(Publication(slot_id, channel_id, datetime.fromisoformat(at), content, receipt))
     return found
 
 
@@ -174,7 +240,15 @@ def _same_time(legacy: Publication, factory: Publication) -> bool:
 
 
 def _same_content(legacy: Publication, factory: Publication) -> bool:
-    return legacy.content_hash == factory.content_hash
+    return legacy.content is not None and legacy.content == factory.content
+
+
+def _content_reasons(legacy: Publication, factory: Publication) -> list[str]:
+    if legacy.content is None or factory.content is None:
+        return ["legacy_content_not_evaluated"]
+    return [reason for reason, expected, actual in zip(("kind_mismatch", "text_mismatch", "media_mismatch"),
+                                                       legacy.content, factory.content, strict=True)
+            if expected != actual]
 
 
 def _pair(legacy: list[Publication], factory: list[Publication],
@@ -191,20 +265,21 @@ def _pair(legacy: list[Publication], factory: list[Publication],
     return remaining, pairs
 
 
-def _compare_channel(legacy: list[Publication], factory: list[Publication]) -> list[Mismatch]:
+def _compare_channel(legacy: list[Publication], factory: list[Publication]
+                     ) -> tuple[list[Mismatch], list[tuple[Publication, Publication]]]:
     # For equal content, assigning the earliest eligible slot leaves all later options open.
-    legacy, _ = _pair(legacy, factory, lambda a, b: a.receipt == b.receipt and a.receipt in (None, State.PUBLISHED)
-                      and _same_time(a, b) and _same_content(a, b))
+    legacy, compared = _pair(legacy, factory, lambda a, b: a.receipt == b.receipt and a.receipt in (None, State.PUBLISHED)
+                             and _same_time(a, b) and _same_content(a, b))
     mismatches = []
     # Use the import's stable identity to diagnose a known pair even if both time and content changed.
     for condition in (lambda a, b: a.slot_id == b.slot_id, _same_content, _same_time):
         legacy, pairs = _pair(legacy, factory, condition)
+        compared.extend(pairs)
         for expected, actual in pairs:
             ids = {"channel_id": expected.channel_id, "legacy_id": expected.legacy_id, "factory_id": actual.slot_id}
             if not _same_time(expected, actual):
                 mismatches.append(Mismatch(**ids, reason="time_mismatch"))
-            if not _same_content(expected, actual):
-                mismatches.append(Mismatch(**ids, reason="content_mismatch"))
+            mismatches.extend(Mismatch(**ids, reason=reason) for reason in _content_reasons(expected, actual))
             if expected.receipt == State.UNKNOWN:
                 mismatches.append(Mismatch(**ids, reason="unconfirmed_legacy_receipt"))
             elif actual.receipt not in (None, State.PUBLISHED):
@@ -220,7 +295,7 @@ def _compare_channel(legacy: list[Publication], factory: list[Publication]) -> l
                                reason="unconfirmed_factory_receipt" if post.receipt not in (None, State.PUBLISHED)
                                else "extra_factory_slot")
                       for post in factory)
-    return mismatches
+    return mismatches, compared
 
 
 def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture: Capture) -> DayMatch:
@@ -232,10 +307,16 @@ def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture:
                       for legacy, channel, orphan_day in capture.orphans
                       if orphan_day == day.isoformat() and (legacy, channel) not in visible_orphans)
     factory = _factory_posts(tenant, store, start, end)
+    compared = []
     for channel in sorted(expected.keys() | factory.keys()):
-        mismatches.extend(_compare_channel(expected.get(channel, []), factory.get(channel, [])))
+        found, pairs = _compare_channel(expected.get(channel, []), factory.get(channel, []))
+        mismatches.extend(found)
+        for legacy, actual in pairs:
+            _, text, media = legacy.content or (None, None, None)
+            compared.append(Compared(channel_id=channel, legacy_id=legacy.legacy_id, factory_id=actual.slot_id,
+                                     text_sha256=text, media_sha256=media))
     return DayMatch(day=day, matched=not mismatches, mismatches=mismatches, captured_at=capture.time(),
-                    evidence_version=CAPTURE_VERSION)
+                    evidence_version=MATCH_VERSION, compared=compared)
 
 
 def match_days(tenant: Tenant, day: date | None, source: Path, db: Path, path: Path) -> list[DayMatch]:
@@ -296,7 +377,7 @@ def _record_days(tenant: Tenant, day: date | None, days: list[date], source: Pat
         history = [by_day[day] for day in sorted(by_day)]
         previous = None
         for row in history:
-            row.matched = bool(row.captured_at and row.evidence_version == CAPTURE_VERSION and not row.mismatches)
+            row.matched = bool(row.captured_at and row.evidence_version == MATCH_VERSION and not row.mismatches)
             adjacent_streak = previous.streak if previous and (row.day - previous.day).days == 1 else 0
             row.streak = adjacent_streak + 1 if row.matched else 0
             previous = row

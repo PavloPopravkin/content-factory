@@ -156,7 +156,7 @@ def _legacy_content(row: dict, token: str) -> tuple[str, list[str]]:
 
 
 def _contents(row: dict, entry: Entry, parent: Path) -> dict[str, tuple[str | None, list[str] | None]]:
-    """Per channel, only what differs from the shared content of a planned entry."""
+    """Per channel, only what differs from the shared content of the entry."""
     contents = {}
     for token in entry.channels:
         if token not in ("fb", "ig", "tgcamp", "tg"):
@@ -171,11 +171,15 @@ def _contents(row: dict, entry: Entry, parent: Path) -> dict[str, tuple[str | No
     return contents
 
 
-def planned_entry(row: dict, parent: Path) -> Entry:
-    """What the import makes of a plan row nobody has sent yet."""
-    entry = entry_from_plan(row, parent, KYIV, _media(row, {}), {})
+def _entry(row: dict, parent: Path, receipts: dict[str, Receipt]) -> Entry:
+    entry = entry_from_plan(row, parent, KYIV, _media(row, receipts), receipts)
     entry.contents = _contents(row, entry, parent)
     return entry
+
+
+def planned_entry(row: dict, parent: Path) -> Entry:
+    """What the import makes of a plan row nobody has sent yet."""
+    return _entry(row, parent, {})
 
 
 def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path: Path | None = None,
@@ -269,9 +273,7 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
                 if time_at(row.get("at"), KYIV) <= now:
                     report.skipped["past plan entry without a publication receipt"] += 1
                     continue
-            parent = media_root or source.parent
-            entry = (entry_from_plan(row, parent, KYIV, _media(row, receipts), receipts) if receipts
-                     else planned_entry(row, parent))
+            entry = _entry(row, media_root or source.parent, receipts)
             entry.variants = {key: row[key] for key in ("tg_caption", "fb_feed_video") if key in row}
             if "tg_urls" in row and (not receipts or "tgcamp" in receipts or "tg" in receipts):
                 entry.variants["tg_urls"] = row["tg_urls"]

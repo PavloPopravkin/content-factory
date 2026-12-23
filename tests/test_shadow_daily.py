@@ -126,9 +126,11 @@ def test_a_clean_run_stops_refreshes_starts_and_verifies_in_order_and_leaves_no_
     match_line = "match day=2026-12-10 matched=true streak=3 mismatches=0"
     assert lines.count(match_line) == 1
     assert lines.index("verify check 5 PASS") < lines.index(match_line)
-    assert json.loads(env["match"].read_text()) == [
+    rows = json.loads(env["match"].read_text())
+    assert [len(row.pop("compared")) for row in rows][:2] == [0, 0]
+    assert rows == [
         {"day": f"2026-12-{day:02d}", "matched": True, "streak": day - 7, "mismatches": [],
-         "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 2} for day in (8, 9, 10)]
+         "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 3} for day in (8, 9, 10)]
     assert env["db"].is_file()
     assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
     assert "SECRET" not in done.stdout + done.stderr and "secret-host" not in done.stdout + done.stderr

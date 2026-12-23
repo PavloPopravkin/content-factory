@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
 import shutil
 import stat
 import subprocess
@@ -15,7 +16,8 @@ from content_factory.config import load_tenant
 from content_factory.importers.common import process_report
 from content_factory.importers.yourhelp import KYIV, read_yourhelp
 from content_factory.models import Slot
-from content_factory import shadow_evidence
+from content_factory import shadow_evidence, shadow_match
+from content_factory.importers import yourhelp
 from content_factory.shadow_evidence import CAPTURE_EVENT, Capture, snapshot_digests
 from content_factory.storage import Store, utc_text
 from test_importers import make_tenant, write_journal, write_json
@@ -113,8 +115,11 @@ def test_matches_state_and_journal_receipts_per_channel_and_pending_plan(shadow)
     db = shadow[1]
     build_factory(shadow)
     before = db.read_bytes()
-    assert run(shadow) == {"day": str(DAY), "matched": True, "streak": 1, "mismatches": [],
-                           "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 2}
+    report = run(shadow)
+    assert [(c["channel_id"], c["legacy_id"]) for c in report.pop("compared")] == [
+        ("yourhelp-fb", "published"), ("yourhelp-fb", "pending"), ("yourhelp-ig", "published")]
+    assert report == {"day": str(DAY), "matched": True, "streak": 1, "mismatches": [],
+                      "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 3}
     assert db.read_bytes() == before
     assert not db.with_name(db.name + "-wal").exists()
     assert not db.with_name(db.name + "-shm").exists()
@@ -125,9 +130,9 @@ def test_matches_state_and_journal_receipts_per_channel_and_pending_plan(shadow)
     ("extra", {"extra_factory_slot"}),
     ("channel", {"missing_factory_slot", "extra_factory_slot"}),
     ("time", {"time_mismatch"}),
-    ("caption", {"content_mismatch"}),
-    ("media", {"content_mismatch"}),
-    ("time_and_caption", {"time_mismatch", "content_mismatch"}),
+    ("caption", {"text_mismatch"}),
+    ("media", {"media_mismatch"}),
+    ("time_and_caption", {"time_mismatch", "text_mismatch"}),
 ])
 def test_mismatches_have_only_ids_and_reasons(shadow, change, reasons):
     snapshot(shadow, [planned("p1")])
@@ -156,10 +161,11 @@ def test_mismatches_have_only_ids_and_reasons(shadow, change, reasons):
         assert row.get("factory_id") in {slot.id, "extra", None}
 
 
-@pytest.mark.parametrize("change", [
-    "UPDATE slot_channel_content SET caption='changed'",
-    "UPDATE slot_channel_asset SET position=position+5 WHERE position=0"], ids=["text", "media order"])
-def test_a_channels_own_content_is_compared_on_that_channel_only(shadow, change):
+@pytest.mark.parametrize(("change", "reason"), [
+    ("UPDATE slot_channel_content SET caption='changed'", "text_mismatch"),
+    ("UPDATE slot_channel_asset SET position=position+5 WHERE position=0", "media_mismatch")],
+    ids=["text", "media order"])
+def test_a_channels_own_content_is_compared_on_that_channel_only(shadow, change, reason):
     urls = [f"https://media.example.test/{name}.jpg" for name in "ab"]
     config = yaml.safe_load(shadow[0].read_text())
     for channel in config["channels"]:
@@ -171,7 +177,7 @@ def test_a_channels_own_content_is_compared_on_that_channel_only(shadow, change)
     assert set(slot.channel_content) == {"yourhelp-tgcamp"} and run(shadow)["matched"]
     with Store(shadow[1]) as store, store.db:
         store.db.execute(change)
-    assert run(shadow)["mismatches"] == [{"channel_id": "yourhelp-tgcamp", "reason": "content_mismatch",
+    assert run(shadow)["mismatches"] == [{"channel_id": "yourhelp-tgcamp", "reason": reason,
                                             "legacy_id": "p1", "factory_id": slot.id}]
 
 
@@ -437,7 +443,7 @@ def test_relocated_snapshot_preserves_exact_relative_media_references(shadow, tm
     with Store(shadow[1]) as store:
         asset, = store.media(slot)
         store.update_asset(asset.model_copy(update={"source": str(tmp_path / "other" / "photo.jpg")}))
-    assert run(shadow, source=relocated / "slots.json")["mismatches"][0]["reason"] == "content_mismatch"
+    assert run(shadow, source=relocated / "slots.json")["mismatches"][0]["reason"] == "media_mismatch"
 
 
 @pytest.mark.parametrize(("status", "result", "bad_channels"), [
@@ -623,3 +629,120 @@ def test_report_rename_fsyncs_parent_and_failure_prints_no_success(shadow, monke
     result = invoke(shadow)
     assert result.exit_code == 1 and "match day=" not in result.output
     assert observed == [True]
+
+
+URL = "https://media.example.test/"
+RECEIPTS = {"fb": {"post_id": "1_2"}, "ig": {"media_id": "3"}, "tgcamp": {"message_ids": [4]}}
+REEL = {"kind": "reel", "file": "reels/r1.mp4", "urls": [URL + "r1.mp4"], "tg_caption": "Telegram words"}
+PHOTOS = {"kind": "photos", "urls": [URL + "1.jpg", URL + "2.jpg"], "tg_urls": [URL + "tg.jpg"]}
+
+
+def content_snapshot(shadow, row, *, published, channels=("fb", "ig", "tgcamp")):
+    config = yaml.safe_load(shadow[0].read_text())
+    for channel in config["channels"]:
+        channel["capabilities"].append("carousel")
+    shadow[0].write_text(yaml.safe_dump(config))
+    row = planned("p1", channels=channels) | row
+    journal = [{"id": "p1", "ts": row["at"], "result": {name: RECEIPTS[name] for name in channels}}]
+    snapshot(shadow, [row], journal=journal if published else ())
+    return row
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["pending", "published"])
+@pytest.mark.parametrize(("row", "broken", "expected"), [
+    (REEL, lambda row, token, text, media: (row["caption"] if token == "tgcamp" else text, media),
+     {("yourhelp-tgcamp", "text_mismatch")}),
+    (REEL, lambda row, token, text, media: (text, media if token == "ig" else [row["file"], *row["urls"]]),
+     {("yourhelp-fb", "media_mismatch"), ("yourhelp-tgcamp", "media_mismatch")}),
+    (PHOTOS, lambda row, token, text, media: (text, row["urls"]), {("yourhelp-tgcamp", "media_mismatch")}),
+], ids=["tg_caption ignored", "reel sends file and urls", "tg_urls ignored"])
+def test_a_broken_importer_is_a_mismatch(shadow, monkeypatch, published, row, broken, expected):
+    content_snapshot(shadow, row, published=published)
+    original = yourhelp._legacy_content
+    with monkeypatch.context() as patch:  # the match reads through the same broken importer
+        patch.setattr(yourhelp, "_legacy_content", lambda row, token: broken(row, token, *original(row, token)))
+        build_factory(shadow)
+        report = run(shadow)
+    assert not report["matched"]
+    assert {(m["channel_id"], m["reason"]) for m in report["mismatches"]} == expected
+    shadow[1].unlink()
+    build_factory(shadow)
+    assert run(shadow)["matched"]
+
+
+def test_a_published_row_without_channel_content_is_a_mismatch(shadow, monkeypatch):
+    """The import before match version 3 kept only the shared text and all media of a published row."""
+    content_snapshot(shadow, REEL, published=True)
+    monkeypatch.setattr(yourhelp, "_contents", lambda *args: {})
+    build_factory(shadow)
+    assert {m["reason"] for m in run(shadow)["mismatches"]} == {"text_mismatch", "media_mismatch"}
+
+
+@pytest.mark.parametrize(("row", "expected"), [
+    (REEL, {"fb": (SECRET, [("video", "/plan/reels/r1.mp4")]), "ig": (SECRET, [("video", URL + "r1.mp4")]),
+            "tgcamp": ("Telegram words", [("video", "/plan/reels/r1.mp4")])}),
+    (PHOTOS | {"tg_caption": " Words\n"}, {
+        "fb": (SECRET, [("photo", URL + "1.jpg"), ("photo", URL + "2.jpg")]),
+        "ig": (SECRET, [("photo", URL + "1.jpg"), ("photo", URL + "2.jpg")]),
+        "tgcamp": ("Words", [("photo", URL + "tg.jpg")])}),
+    ({"kind": "photos", "urls": [f"{URL}{n}.jpg" for n in range(12)]}, {
+        "fb": (SECRET, [("photo", f"{URL}{n}.jpg") for n in range(12)]),
+        "tgcamp": (SECRET, [("photo", f"{URL}{n}.jpg") for n in range(10)])}),
+    ({"kind": "story", "urls": [URL + "1.jpg", URL + "2.jpg"]}, {
+        "fb": ("", [("photo", URL + "1.jpg")]), "ig": ("", [("photo", URL + "1.jpg")])}),
+    ({"kind": "story", "file": "/abs/s.mp4", "urls": [URL + "s.mp4?v=1"]}, {
+        "fb": ("", [("video", "/abs/s.mp4")]), "ig": ("", [("video", URL + "s.mp4?v=1")])}),
+    ({"kind": "photos", "fb_feed_video": True, "urls": [URL + "v.mp4", URL + "2.mp4"]}, {
+        "fb": (SECRET, [("video", URL + "v.mp4")]),
+        "ig": (SECRET, [("video", URL + "v.mp4"), ("video", URL + "2.mp4")])}),
+], ids=["reel", "photos", "ten items", "story", "video story", "feed video"])
+@pytest.mark.parametrize("published", [False, True], ids=["pending", "published"])
+def test_expected_content_by_kind_and_channel_matches_the_factory(shadow, row, expected, published):
+    row = content_snapshot(shadow, row, published=published, channels=tuple(expected))
+    for channel, content in expected.items():
+        assert shadow_match.legacy_content(row, channel, Path("/plan"))[1:] == content
+    slot, = build_factory(shadow)
+    report = run(shadow)
+    assert report["matched"], report
+    assert [{**c, "text_sha256": len(c["text_sha256"]), "media_sha256": len(c["media_sha256"])}
+            for c in report["compared"]] == [
+        {"channel_id": f"yourhelp-{channel}", "legacy_id": "p1", "factory_id": slot.id, "text_sha256": 64,
+         "media_sha256": 64} for channel in sorted(expected)]
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["pending", "published"])
+def test_a_row_legacy_could_not_send_is_a_mismatch(shadow, published):
+    content_snapshot(shadow, {"kind": "reel"}, published=published, channels=("fb",))  # a Facebook reel without a file
+    build_factory(shadow)
+    report = run(shadow)
+    assert [m["reason"] for m in report["mismatches"]] == ["legacy_content_not_evaluated"]
+    assert "text_sha256" not in report["compared"][0]
+
+
+def test_a_day_of_an_old_match_version_counts_only_after_a_new_comparison(shadow):
+    snapshot(shadow)
+    build_factory(shadow, captured_at="2026-12-13T04:00:00Z")
+    history = shadow[1].with_suffix(".match.json")
+    days = [DAY + timedelta(days=offset) for offset in range(3)]
+    bad = {"channel_id": "yourhelp-fb", "reason": "content_mismatch"}
+
+    def record(first_mismatches):
+        history.write_text(json.dumps([
+            {"day": str(day), "matched": True, "streak": n, "captured_at": "2026-12-13T04:00:00Z",
+             "evidence_version": shadow_evidence.CAPTURE_VERSION, "mismatches": first_mismatches if n == 1 else []}
+            for n, day in enumerate(days, 1)]))
+
+    def recent():
+        config, db, _ = shadow
+        result = RUNNER.invoke(app, ["--db", str(db), "--tenants-root", str(config.parents[1]),
+                                     "shadow", "match", "--tenant", "yourhelp", "--recent"])
+        assert result.exit_code == 0, result.output
+        return [(row["matched"], row["streak"]) for row in json.loads(history.read_text())]
+
+    record([])
+    assert run(shadow, days[2])["streak"] == 1
+    assert [row["matched"] for row in json.loads(history.read_text())] == [False, False, True]
+    assert recent() == [(True, 1), (True, 2), (True, 3)]
+    record([bad])
+    assert recent() == [(False, 0), (True, 1), (True, 2)]
+    assert json.loads(history.read_text())[0]["mismatches"] == [bad]
