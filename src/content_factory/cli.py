@@ -203,11 +203,15 @@ def import_yourhelp(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
                     source: Annotated[Path, typer.Option()], apply: Annotated[bool, typer.Option()] = False,
                     db: Annotated[Path | None, typer.Option()] = None,
                     state: Annotated[Path | None, typer.Option()] = None,
-                    journal: Annotated[Path | None, typer.Option()] = None) -> None:
+                    journal: Annotated[Path | None, typer.Option()] = None,
+                    media_root: Annotated[Path | None, typer.Option(
+                        help="Absolute directory for relative media files (default: beside slots.json)")] = None) -> None:
     """Import a YourHelp plan and its available publication receipts."""
+    if media_root is not None and not media_root.is_absolute():
+        raise ValueError("media root must be an absolute path")
     _, default_state, default_journal = snapshot_paths(source)
     inputs = [source, state or default_state, journal or default_journal]
-    report = read_yourhelp(source, state_path=state, journal_path=journal)
+    report = read_yourhelp(source, state_path=state, journal_path=journal, media_root=media_root)
     _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db, inputs=inputs)
 
 

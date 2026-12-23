@@ -5,8 +5,9 @@ r"""Prepare the working YourHelp SQLite once from a finished import, or check th
         "$PROJECT_PYTHON" ops/yourhelp_bootstrap.py prepare /secure/.../import/yourhelp.sqlite3
     CF_DB=/secure/.../yourhelp.sqlite3 PYTHONPATH=src "$PROJECT_PYTHON" ops/yourhelp_bootstrap.py check
 
-SOURCE is a fresh database written by `cf import yourhelp --apply`. It lives in its own 0700 directory on the same
-LUKS volume as CF_DB. A writer may still hold it open: the online backup includes every commit in its WAL.
+SOURCE is a fresh database written by `cf import yourhelp --media-root <legacy directory> --apply`. It lives in its own
+0700 directory on the same LUKS volume as CF_DB. A writer may still hold it open: the online backup includes every
+commit in its WAL.
 
 The snapshot is checked in memory and written to an unnamed file (O_TMPFILE) next to CF_DB, so there is no staging
 name to replace, to reopen or to clean up. Linking the checked descriptor publishes it and never replaces a name.
@@ -15,9 +16,10 @@ CF_DB.lock is the factory tick lock. It is held during `prepare` and stays in pl
 
 Exit codes:
   0  prepared: the file, its directory entry and its receipt are confirmed
-  1  refused: this run published nothing
-  3  unconfirmed: CF_DB exists without a confirmed completion. It is never deleted or replaced. Repeat `prepare`
-     with the same source: it verifies the existing file and only adds the missing receipt
+  1  refused: this run published nothing, and CF_DB does not exist
+  3  unconfirmed: CF_DB exists and this run did not confirm it, whatever the reason. It is never deleted or replaced.
+     Repeat `prepare` with the same source: it verifies the existing file and only adds the missing receipt.
+     After reason=OSError remount the volume before `check` or a repeat: until then reads may come from the page cache
   4  absent: `check` found no database
 After any other exit (a signal, power loss) run `check`. It compares the exact bytes, so it applies before first use.
 """
@@ -87,6 +89,20 @@ def unconfirmed():
         raise Unconfirmed(str(exc)) from None
     except BaseException as exc:
         raise Unconfirmed(type(exc).__name__) from None
+
+
+@contextmanager
+def existing_is_unconfirmed(db: Path):
+    """No refusal is clean while the database name exists, even when it comes before the first look at the file."""
+    existed = os.path.lexists(db)
+    try:
+        yield
+    except Unconfirmed:
+        raise
+    except Exception as exc:
+        if existed or os.path.lexists(db):
+            raise Unconfirmed(str(exc) if isinstance(exc, Refused) else type(exc).__name__) from None
+        raise
 
 
 # --- the private volume ---------------------------------------------------------------------------------------
@@ -203,6 +219,19 @@ def read_all(fd: int) -> bytes:
         return file.read()
 
 
+def open_descriptors(inode: tuple[int, int]) -> set[str]:
+    """This process's descriptors of one (st_dev, st_ino). SQLite opens paths, so this shows what it reached."""
+    found = set()
+    for entry in os.listdir("/proc/self/fd"):
+        try:
+            info = os.stat(f"/proc/self/fd/{entry}")
+        except FileNotFoundError:  # the descriptor of this listing
+            continue
+        if (info.st_dev, info.st_ino) == inode:
+            found.add(entry)
+    return found
+
+
 def hold_lock(stack: ExitStack, directory: int, name: str) -> int:
     fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
     stack.callback(os.close, fd)
@@ -262,35 +291,31 @@ def snapshot(source: Path, directory: int, fd: int) -> tuple[bytes, str]:
         info = os.fstat(fd)
         return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-    def descriptors():
-        found = set()
-        for entry in os.listdir("/proc/self/fd"):
-            try:
-                if os.path.samestat(os.stat(f"/proc/self/fd/{entry}"), os.fstat(fd)):
-                    found.add(entry)
-            except FileNotFoundError:  # the descriptor of this listing
-                pass
-        return found
-
     before, main = sidecars(), identity()
     if before and before.keys() != {"-wal", "-shm"}:
         raise Refused("source_sidecars_incomplete")
     # Without a WAL there is no writer. Immutable mode then keeps SQLite from creating sidecars next to the source.
     uri = source.as_uri() + ("?mode=ro" if before else "?mode=ro&immutable=1")
-    known = descriptors()
+    info = os.fstat(fd)
+    inode = info.st_dev, info.st_ino
+    known = {item: open_descriptors(item) for item in (inode, *before.values())}
     with (closing(sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)) as reader,
           closing(sqlite3.connect(":memory:")) as copy):
         # SQLite opens a path. Prove that it reached the inode checked above.
-        if not descriptors() - known:
+        if not open_descriptors(inode) - known[inode]:
             raise Refused("source_changed")
         reader.execute("PRAGMA temp_store=MEMORY")
         reader.execute("BEGIN")
         digest = content_digest(reader)
         reader.backup(copy)
         image = copy.serialize()
-        if sidecars() != before or (not before and identity() != main):
+        # The same proof for the WAL and SHM, which SQLite opens by name at the first read.
+        if (sidecars() != before or (not before and identity() != main)
+                or not all(open_descriptors(item) - known[item] for item in before.values())):
             raise Refused("source_changed")
     require_name(directory, source.name, fd, "source_changed")
+    if os.fstat(fd).st_nlink != 1:
+        raise Refused("source_changed")
     if image[:16] != b"SQLite format 3\0" or image[18:20] not in (b"\1\1", b"\2\2"):
         raise Refused("invalid_sqlite_header")
     # The copied header still asks for the source's WAL mode. sqlite3_deserialize documents this reset.
@@ -321,6 +346,7 @@ def inspect(image: bytes) -> dict:
     from content_factory.importers.common import IMPORT_RUN_EVENT, has_public_receipt
     from content_factory.models import imported_delivery_key
     from content_factory.shadow_evidence import LEGACY_DIRECTORY
+    from content_factory.storage import utc_text
 
     with closing(sqlite3.connect(":memory:")) as db:
         db.deserialize(image)
@@ -358,15 +384,22 @@ def inspect(image: bytes) -> dict:
         if not 0 < history < slots:
             raise Refused("no_plan_or_no_history")
 
-        # An import from a copied snapshot resolves relative files against that copy, not the legacy directory.
+        # The importer skips overdue slots. One that came due since its first event may already be sent by legacy.
+        if db.execute("""SELECT 1 FROM slot s WHERE s.at > (SELECT min(at) FROM event_log) AND s.at <= ?
+                AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=s.tenant_slug AND d.slot_id=s.id)""",
+                      (utc_text(datetime.now(timezone.utc)),)).fetchone():
+            raise Refused("planned_slot_due_since_import")
+
+        # Without --media-root an import from a copied plan resolves relative files against that copy.
         media = db.execute("""SELECT json_extract(a.data,'$.source') FROM slot_asset sa
             JOIN asset a ON a.tenant_slug=sa.tenant_slug AND a.id=sa.asset_id
             WHERE NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=sa.tenant_slug AND d.slot_id=sa.slot_id)""")
-        stray = sum(not source.startswith(("http://", "https://", f"{LEGACY_DIRECTORY}/")) for source, in media)
+        if not all(source.startswith(("http://", "https://", f"{LEGACY_DIRECTORY}/")) for source, in media):
+            raise Refused("planned_media_outside_legacy")
         return {"imported_at": runs[0][0], "migration": migration, "slots": slots, "planned": slots - history,
                 "history": history, "skipped": run["skipped"], "receipts_public": public,
                 "receipts_sparse": states["published"] - public, "receipts_unknown": states["unknown"],
-                "planned_media_outside_legacy": stray, "content_sha256": content_digest(db)}
+                "content_sha256": content_digest(db)}
 
 
 # --- commands -------------------------------------------------------------------------------------------------
@@ -465,7 +498,12 @@ def check(db: Path) -> dict:
             raise Unconfirmed("no_receipt")
         fd = open_private(stack, home, db.name)
         receipt = confirm_receipt(stack, home, db.name, fd)
+        info = os.fstat(fd)
+        inode = info.st_dev, info.st_ino
+        known = open_descriptors(inode)
         with Store(db, read_only=True) as store:
+            if not open_descriptors(inode) - known:
+                raise Refused("file_changed")
             owners = {store.active_publisher(TENANT, channel).value for channel in CHANNELS}
             slots = store.slots(TENANT)
             history = {delivery.slot_id for delivery in store.deliveries(TENANT)}
@@ -486,11 +524,12 @@ def main(argv: list[str] | None = None) -> int:
     sys.dont_write_bytecode = True
     try:
         db = working_path()
-        if args.command == "prepare":
-            check_window(os.environ.get("CF_TENANTS_ROOT", ""))
-            receipt = prepare(db, canonical(args.source))
-        else:
-            receipt = check(db)
+        with existing_is_unconfirmed(db):
+            if args.command == "prepare":
+                check_window(os.environ.get("CF_TENANTS_ROOT", ""))
+                receipt = prepare(db, canonical(args.source))
+            else:
+                receipt = check(db)
     except Refused as exc:
         print(f"state={exc.state} reason={exc}", file=sys.stderr)
         return exc.code
@@ -500,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
         return Refused.code
     print("state=prepared", *(f"{key}={receipt[key]}" for key in (
         "slots", "planned", "history", "receipts_public", "receipts_sparse", "receipts_unknown", "skipped",
-        "planned_media_outside_legacy", "migration", "imported_at", "sha256")))
+        "migration", "imported_at", "sha256")))
     return 0
 
 

@@ -1,6 +1,6 @@
 """Offline checks for preparing the working YourHelp database. Every source here is synthetic."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 import json
@@ -15,6 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from content_factory import cli, storage
+from content_factory.shadow_evidence import LEGACY_DIRECTORY
 from content_factory.storage import Store, existing_lock, lock_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +27,7 @@ finally:
     sys.path.pop(0)
 
 COUNTS = {"slots": 5, "planned": 2, "history": 3, "receipts_public": 1, "receipts_sparse": 1, "receipts_unknown": 1,
-          "skipped": 1, "planned_media_outside_legacy": 1, "migration": 19}
+          "skipped": 2, "migration": 19}
 
 
 def write_plan(directory):
@@ -40,7 +41,7 @@ def write_plan(directory):
     plan = [row("partly-sent", old, ["fb", "ig", "tgcamp"]), row("state-only", old, ["ig"]),
             row("uncertain", old, ["tgcamp"]), row("upcoming", future, ["fb", "ig", "tgcamp"]),
             row("upcoming-reel", future, ["tgcamp"], kind="reel", file="reels/new.mp4"),
-            row("held", future, ["fb"], ask=True)]
+            row("held", future, ["fb"], ask=True), row("overdue", old, ["fb"])]
     state = {"state-only": {"status": "posted", "ts": old},
              "uncertain": {"delivery": {"anchor": old, "channels": {
                  "tgcamp": {"status": "unknown", "ts": old, "progress": {}}}}}}
@@ -70,6 +71,15 @@ class Site:
         assert "secret" not in (out + err).casefold()
         return code, (out + err).strip()
 
+    def load(self, *options):
+        """Import the copied plan into a new source database."""
+        for entry in self.vault.iterdir():
+            entry.unlink()
+        result = CliRunner().invoke(cli.app, [
+            "--tenants-root", str(ROOT / "tenants"), "import", "yourhelp", "--tenant", "yourhelp",
+            "--source", str(self.plan / "slots.json"), "--db", str(self.source), "--apply", *options])
+        assert result.exit_code == 0, result.output
+
     def prepare(self):
         return self.run("prepare", str(self.source))
 
@@ -97,13 +107,10 @@ def site(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CF_DB", str(site.db))
     monkeypatch.setenv("CF_TENANTS_ROOT", str(ROOT / "tenants"))
 
-    plan = tmp_path / "plan"
-    plan.mkdir()
-    write_plan(plan)
-    result = CliRunner().invoke(cli.app, [
-        "--tenants-root", str(ROOT / "tenants"), "import", "yourhelp", "--tenant", "yourhelp",
-        "--source", str(plan / "slots.json"), "--db", str(site.source), "--apply"])
-    assert result.exit_code == 0, result.output
+    site.plan = tmp_path / "plan"
+    site.plan.mkdir()
+    write_plan(site.plan)
+    site.load("--media-root", str(LEGACY_DIRECTORY))
     return site
 
 
@@ -187,13 +194,22 @@ def hold_live_wal(source, ready, done):
         os._exit(0)  # like a crash: SQLite gets no chance to fold the WAL into the main file
 
 
-def test_commit_that_exists_only_in_the_live_wal_is_kept(site):
+@contextmanager
+def live_wal(site):
     fork = multiprocessing.get_context("fork")
     ready, done = fork.Event(), fork.Event()
     writer = fork.Process(target=hold_live_wal, args=(site.source, ready, done))
     writer.start()
     try:
         assert ready.wait(60)
+        yield writer
+    finally:
+        done.set()
+        writer.join(60)
+
+
+def test_commit_that_exists_only_in_the_live_wal_is_kept(site):
+    with live_wal(site) as writer:
         query = "SELECT json_extract(external_ids,'$.message_id') FROM delivery WHERE external_ids<>'{}'"
         assert rows(site.source, query) == [(123,)]  # immutable mode reads the main file only
         wal = site.vault / (site.source.name + "-wal")
@@ -202,14 +218,80 @@ def test_commit_that_exists_only_in_the_live_wal_is_kept(site):
         assert code == 0, output
         assert (identity(site.source), identity(wal)) == before
         assert writer.is_alive()
-    finally:
-        done.set()
-        writer.join(60)
     assert rows(site.db, query) == [(456,)]
     assert rows(site.db, "SELECT count(*) FROM slot WHERE caption='uncommitted'") == [(0,)]
     assert site.names() == {site.db.name, site.receipt.name, site.lock.name}
     assert site.db.read_bytes()[18:20] == b"\1\1"
     assert site.check()[0] == 0
+
+
+def test_source_wal_must_be_the_one_sqlite_reads(site, monkeypatch):
+    """The path leads SQLite to the same main file in a directory without the WAL, then the extra name goes away."""
+    connect, digest = sqlite3.connect, bootstrap.content_digest
+
+    def redirect(path, **kwargs):
+        if str(path).startswith("file:"):
+            site.vault.rename(site.secure / "moved")
+            site.vault.mkdir(0o700)
+            site.source.hardlink_to(site.secure / "moved" / site.source.name)
+        return connect(path, **kwargs)
+
+    def read_then_unlink(db):
+        result = digest(db)
+        site.source.unlink(missing_ok=True)
+        return result
+
+    with live_wal(site):
+        monkeypatch.setattr(sqlite3, "connect", redirect)
+        monkeypatch.setattr(bootstrap, "content_digest", read_then_unlink)
+        assert site.prepare() == (1, "state=refused reason=source_changed")
+    assert not site.db.exists()
+
+
+def test_source_that_gains_a_second_name_while_read_refuses(site, monkeypatch):
+    digest, second = bootstrap.content_digest, site.vault / "second-name"
+
+    def link_and_read(db):
+        if not second.exists():
+            second.hardlink_to(site.source)
+        return digest(db)
+
+    with live_wal(site):
+        monkeypatch.setattr(bootstrap, "content_digest", link_and_read)
+        assert site.prepare() == (1, "state=refused reason=source_changed")
+    assert not site.db.exists()
+
+
+def test_planned_media_must_be_in_the_legacy_directory(site):
+    query = "SELECT json_extract(data,'$.source') FROM asset WHERE json_extract(data,'$.source') LIKE '%.mp4'"
+    site.load()  # the relative reel resolves against the copied plan
+    assert rows(site.source, query) == [(str(site.plan / "reels/new.mp4"),)]
+    assert site.prepare() == (1, "state=refused reason=planned_media_outside_legacy")
+    assert not site.db.exists()
+    site.load("--media-root", str(LEGACY_DIRECTORY))
+    code, output = site.prepare()
+    assert code == 0, output
+    assert rows(site.db, query) == [(f"{LEGACY_DIRECTORY}/reels/new.mp4",)]
+
+
+def test_planned_slot_that_came_due_after_the_import_refuses(site, monkeypatch):
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=2)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bootstrap, "datetime", Later)
+        assert site.prepare() == (1, "state=refused reason=planned_slot_due_since_import")
+    assert not site.db.exists()
+    assert site.prepare()[0] == 0
+
+
+def test_planned_slot_overdue_before_the_import_is_accepted(site):
+    edit_source(site, """UPDATE slot SET at='2026-01-01T10:00:00+00:00' WHERE id=(
+        SELECT slot_id FROM event_log WHERE json_extract(details,'$.legacy_id')='upcoming')""")
+    code, output = site.prepare()
+    assert code == 0, output
 
 
 def test_staging_never_has_a_name_or_a_path_for_sqlite(site, monkeypatch):
@@ -282,7 +364,7 @@ def test_installer_that_ignores_the_lock_wins_the_race(site, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "link", other_first)
-        assert site.prepare() == (1, "state=refused reason=name_already_exists")
+        assert site.prepare() == (3, "state=unconfirmed reason=name_already_exists")
     winner = identity(site.db)
     assert winner[1] == b"other installer" and not site.receipt.exists()
     assert site.check() == (3, "state=unconfirmed reason=no_receipt")
@@ -304,7 +386,7 @@ def test_parallel_installers_publish_once(site):
     for installer in installers:
         installer.join(60)
     codes = [installer.exitcode for installer in installers]
-    assert 0 in codes and set(codes) <= {0, 1}
+    assert 0 in codes and set(codes) <= {0, 1, 3}  # a loser reports 3 once the winner's name exists
     assert site.names() == {site.db.name, site.receipt.name, site.lock.name}
     assert site.check()[0] == 0
 
@@ -412,6 +494,58 @@ def test_consumer_opens_only_after_the_receipt(site, monkeypatch):
     assert site.check()[0] == 0 and opened == [{"read_only": True}]
 
 
+@pytest.mark.parametrize("receipt", ["confirmed", "missing", "damaged"])
+def test_every_refusal_with_an_existing_database_is_unconfirmed(site, monkeypatch, receipt):
+    assert site.prepare()[0] == 0
+    original = site.receipt.read_bytes()
+    if receipt == "missing":
+        site.receipt.unlink()
+    elif receipt == "damaged":
+        site.receipt.write_bytes(b"{")
+        assert site.prepare() == site.check() == (3, "state=unconfirmed reason=JSONDecodeError")
+    published = identity(site.db)
+
+    with existing_lock(site.lock):
+        assert site.prepare() == (3, "state=unconfirmed reason=lock_busy")
+    site.home.chmod(0o750)
+    assert site.prepare() == site.check() == (3, "state=unconfirmed reason=nonprivate_directory")
+    site.home.chmod(0o700)
+    with monkeypatch.context() as patch:
+        patch.setitem(site.answers, "lsblk", "disk")
+        assert site.prepare() == site.check() == (3, "state=unconfirmed reason=secure_mount_mismatch")
+    with monkeypatch.context() as patch:
+        patch.setattr(postiz_backup_checks, "guard", lambda *_: 10)
+        assert site.prepare() == (3, "state=unconfirmed reason=shabbat_closed")
+    assert site.run("prepare", "relative.sqlite3") == (3, "state=unconfirmed reason=invalid_path")
+
+    assert identity(site.db) == published
+    if receipt == "damaged":
+        site.receipt.write_bytes(original)
+    assert site.prepare()[0] == site.check()[0] == 0
+    assert identity(site.db) == published
+
+
+def test_check_proves_that_the_consumer_opened_the_confirmed_file(site, monkeypatch):
+    assert site.prepare()[0] == 0
+    connect = sqlite3.connect
+
+    def swap_and_return(path, **kwargs):
+        if not str(path).startswith("file:"):
+            return connect(path, **kwargs)
+        aside = site.home / "aside"
+        site.db.rename(aside)
+        site.db.write_bytes(aside.read_bytes())
+        try:
+            return connect(path, **kwargs)
+        finally:
+            aside.replace(site.db)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", swap_and_return)
+        assert site.check() == (3, "state=unconfirmed reason=file_changed")
+    assert site.check()[0] == 0
+
+
 def test_receipt_covers_only_the_prepared_bytes(site):
     assert site.prepare()[0] == 0
     content = site.db.read_bytes()
@@ -419,13 +553,13 @@ def test_receipt_covers_only_the_prepared_bytes(site):
         consumer.execute("UPDATE slot SET caption='edited'")
     used = identity(site.db)
     for run in (site.check, site.prepare):
-        assert run() == (1, "state=refused reason=database_changed_since_receipt")
+        assert run() == (3, "state=unconfirmed reason=database_changed_since_receipt")
     assert identity(site.db) == used
     site.db.rename(site.home / "moved")
     assert site.check() == site.prepare() == (1, "state=refused reason=receipt_without_database")
     site.db.write_bytes(content)
     site.db.chmod(0o600)
-    assert site.check() == (1, "state=refused reason=receipt_for_another_database")
+    assert site.check() == (3, "state=unconfirmed reason=receipt_for_another_database")
 
 
 def edit_source(site, *statements):
