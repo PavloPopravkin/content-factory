@@ -424,6 +424,15 @@ class Store:
         legacy, legacy_closed = check_legacy(root, slot, require_plan=owner == ActivePublisher.LEGACY_YOURHELP)
         held, unmatched, shared = check_pending_slots(self, slot, channel_id, legacy, legacy_closed, now)
         if owner == ActivePublisher.FACTORY:
+            # Imported from the legacy plan, then removed there: legacy would not send it, so the factory must not.
+            lone = [slot_id] * (slot_id not in legacy) + [
+                item["slot_id"] for item in unmatched if item["source"] == "factory"]
+            gone = [ident for ident in lone if self.db.execute("""SELECT 1 FROM event_log
+                WHERE tenant_slug=? AND slot_id=? AND event='legacy_slot_imported' LIMIT 1""",
+                (tenant, ident)).fetchone()]
+            if gone:
+                raise ValueError(f"imported tgcamp slots are no longer in the legacy plan: {', '.join(gone)}. "
+                                 "Cancel them with `cf slot cancel` or restore the plan rows, then repeat the handoff")
             check_shared_content(self, root, channel_id, shared, legacy)
             check_media(self.db, slot.at, skip={item["slot_id"] for item in held})
         self.db.execute("""INSERT INTO publisher_handoff VALUES(?,?,?,?)

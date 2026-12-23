@@ -1942,6 +1942,32 @@ def test_factory_takes_the_channel_only_with_the_content_of_the_legacy_plan(rehe
     assert result.exit_code == 0, result.output
 
 
+@pytest.mark.parametrize("change", ["row", "channel"])
+@pytest.mark.parametrize("position", ["later", "boundary"])
+def test_an_imported_slot_gone_from_the_legacy_plan_blocks_the_factory_until_cancelled(
+        rehearsal, legacy_owned, position, change):
+    _, tenant, root, target, _, _, _, final = rehearsal
+    plan_row(root, "later", PHOTOS)
+    assert import_plan(rehearsal).added == 1
+    ident, slot_id = ("later", scheduled("later", AT)[0].id) if position == "later" else (final.caption, final.id)
+    if position == "boundary":
+        with Store(target) as store, store.db:
+            store._event(tenant.slug, "legacy_slot_imported", slot_id=slot_id)
+    plan = json.loads((root / "slots.json").read_text())
+    write_json(root / "slots.json", [item for item in plan if item["id"] != ident] if change == "row" else [
+        item | {"channels": ["fb"]} if item["id"] == ident else item for item in plan])
+    before = db_dump(target)
+    result = legacy_owned()
+    assert result.exit_code == 1 and "no longer in the legacy plan" in result.output, result.output
+    assert slot_id in result.output
+    assert db_dump(target) == before
+    if position == "later":
+        with Store(target) as store:
+            store.cancel(tenant.slug, slot_id)
+        result = legacy_owned()
+        assert result.exit_code == 0, result.output
+
+
 def test_the_boundary_slot_is_compared_and_a_refresh_lets_the_handoff_through(rehearsal, legacy_owned):
     _, _, root, target, _, _, _, final = rehearsal
     [row] = [item for item in json.loads((root / "slots.json").read_text()) if item["id"] == final.caption]
