@@ -231,8 +231,7 @@ def test_yourhelp_refresh_pending_takes_text_and_media_from_the_plan(tmp_path, m
         assert store.get_slot("yourhelp", ids["changed"]) == after["changed"]
 
 
-def test_yourhelp_history_keeps_one_shared_content(tmp_path):
-    """A row with a receipt records what went out: no channel content, the same slot as before migration 020."""
+def test_yourhelp_history_keeps_what_each_channel_got(tmp_path):
     source = write_json(tmp_path / "slots.json", [
         {"id": "h1", "at": "2026-12-01T12:00", "kind": "reel", "channels": ["fb", "tgcamp"], "file": "reels/r1.mp4",
          "urls": ["https://example.test/r1.mp4"], "caption": "Shared words", "tg_caption": "Telegram words"}])
@@ -240,7 +239,8 @@ def test_yourhelp_history_keeps_one_shared_content(tmp_path):
         "status": "posted", "ts": "2026-12-01T12:01:00+02:00", "result": {"fb": {"post_id": "1_2"}, "tgcamp": {"message_id": 7}}}})
     write_journal(tmp_path / "posted.jsonl", [])
     entry, = read_yourhelp(source, now=NOW).entries
-    assert set(entry.receipts) == {"fb", "tgcamp"} and entry.contents == {}
+    assert set(entry.receipts) == {"fb", "tgcamp"} and entry.media == [str(tmp_path / "reels/r1.mp4")]
+    assert entry.contents == {"tgcamp": ("Telegram words", None)}
 
 
 def test_yourhelp_media_root_replaces_the_directory_of_a_copied_plan(tmp_path):

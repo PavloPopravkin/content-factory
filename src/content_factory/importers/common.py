@@ -46,7 +46,7 @@ class Entry:
     media: list[str]
     receipts: dict[str, Receipt] = field(default_factory=dict)
     variants: dict[str, Any] = field(default_factory=dict)
-    # Channel token -> (own caption, own media sources, each a subset of `media`); None inherits. Planned entries only.
+    # Channel token -> (own caption, own media sources, each a subset of `media`); None inherits.
     contents: dict[str, tuple[str | None, list[str] | None]] = field(default_factory=dict)
 
 
