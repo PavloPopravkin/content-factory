@@ -203,8 +203,8 @@ def check_legacy(root: Path, slot: Slot, *, require_plan: bool) -> tuple[
 
 def check_pending_slots(store: Store, slot: Slot, channel: str,
                         legacy: dict[str, tuple[datetime, str | None]], legacy_closed: set[str],
-                        now: datetime) -> list[dict[str, str]]:
-    """Reject disputed work before recording explicit exclusions and expired rows."""
+                        now: datetime) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Reject disputed work, then return the rows held back and the later pending rows only one plan knows."""
     tenant = slot.tenant_slug
     config = store.db.execute("SELECT config FROM tenant WHERE tenant_slug=?", (tenant,)).fetchone()[0]
     lateness = timedelta(minutes=Schedule.model_validate(json.loads(config)["schedule"]).max_lateness_minutes)
@@ -232,7 +232,7 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
             reason = "terminal"
         factory[ident] = (datetime.fromisoformat(row["at"]), reason)
 
-    held = []
+    held, unmatched = [], []
     for ident in sorted(factory.keys() | legacy.keys()):
         if ident == slot.id:
             continue
@@ -246,6 +246,9 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
         if legacy_row:
             candidates.append(("legacy", legacy_row[0], legacy_reason or factory_reason, LEGACY_LATENESS))
         if ident not in legacy_closed and all(at > slot.at for _, at, _, _ in candidates):
+            source, at, reason, _ = candidates[0]
+            if len(candidates) == 1 and not reason and ident not in excluded:
+                unmatched.append({"slot_id": ident, "source": source, "at": utc_text(at)})
             continue
         for source, at, reason, limit in candidates:
             timestamp = utc_text(at)
@@ -264,4 +267,4 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
                 state = "due" if at <= now else "future"
                 raise ValueError(f"{source} tgcamp pending {state} slot {ident} at {timestamp} must be resolved first")
             held.append({"slot_id": ident, "source": source, "at": timestamp, "reason": reason})
-    return held
+    return held, unmatched

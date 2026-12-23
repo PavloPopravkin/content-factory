@@ -296,8 +296,10 @@ class Store:
 
     def set_active_publisher(self, tenant: str, channel_id: str, owner: ActivePublisher, *,
                              expected: ActivePublisher, legacy_root: Path | None = None,
-                             next_slot_id: str | None = None) -> None:
-        """Drain and compare-and-swap under the same writer lock used for Postiz admission."""
+                             next_slot_id: str | None = None) -> list[dict[str, str]]:
+        """Drain and compare-and-swap under the same writer lock used for Postiz admission.
+
+        Returns the later pending slots only one of the two plans knows (YourHelp tgcamp)."""
         from .guard_journal import publisher_handoff_blocker
 
         managed = (tenant, channel_id) == YOURHELP_TGCAMP
@@ -334,8 +336,11 @@ class Store:
             blocker = publisher_handoff_blocker(self, tenant, channel_id)
             if blocker:
                 raise ValueError(f"channel {channel_id} is not drained: {blocker}")
-            delivery = self.db.execute("""SELECT state FROM delivery
-                WHERE tenant_slug=? AND channel_id=? AND state NOT IN ('published','failed') LIMIT 1""",
+            # A deferral had no public effect, and the tick never retries it once its slot is missed or cancelled.
+            delivery = self.db.execute("""SELECT d.state FROM delivery d
+                JOIN slot s ON s.tenant_slug=d.tenant_slug AND s.id=d.slot_id
+                WHERE d.tenant_slug=? AND d.channel_id=? AND d.state NOT IN ('published','failed')
+                  AND NOT (d.state='deferred' AND (s.missed OR s.cancelled)) LIMIT 1""",
                                        (tenant, channel_id)).fetchone()
             if delivery is not None:
                 raise ValueError(f"channel {channel_id} is not drained: delivery {delivery['state']}")
@@ -372,6 +377,7 @@ class Store:
                 # Last check before the commit, under .slots.lock: catches a writer that ignores the lock.
                 if plan_bytes(root) != plan:
                     raise ValueError("legacy plan changed during handoff")
+        return details.get("unmatched_slots", [])
 
     def _handoff_slot(self, tenant: str, channel_id: str, slot_id: str, owner: ActivePublisher,
                       root: Path) -> dict[str, Any]:
@@ -394,13 +400,13 @@ class Store:
         if slot.at <= now:
             raise ValueError("next slot must be in the future at handoff")
         legacy, legacy_closed = check_legacy(root, slot, require_plan=owner == ActivePublisher.LEGACY_YOURHELP)
-        held = check_pending_slots(self, slot, channel_id, legacy, legacy_closed, now)
+        held, unmatched = check_pending_slots(self, slot, channel_id, legacy, legacy_closed, now)
         self.db.execute("""INSERT INTO publisher_handoff VALUES(?,?,?,?)
             ON CONFLICT(tenant_slug,channel_id) DO UPDATE SET next_slot_id=excluded.next_slot_id,
                 starts_at=excluded.starts_at""", (tenant, channel_id, slot_id, at))
         self.db.executemany("INSERT OR IGNORE INTO publisher_handoff_excluded VALUES(?,?,?)",
                             ((tenant, item["slot_id"], channel_id) for item in held))
-        return {"next_slot_id": slot_id, "starts_at": at, "held_slots": held}
+        return {"next_slot_id": slot_id, "starts_at": at, "held_slots": held, "unmatched_slots": unmatched}
 
     def add_member(self, member: Member, *, if_same: bool = False) -> str:
         conflict = " ON CONFLICT(tenant_slug,tg_user_id) DO NOTHING" if if_same else ""

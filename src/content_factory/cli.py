@@ -453,11 +453,13 @@ def publisher_handoff(ctx: typer.Context, legacy_root: Annotated[Path, typer.Opt
     tenant, channel = YOURHELP_TGCAMP
     try:
         with Store(ctx.obj.db, existing=True) as store:
-            store.set_active_publisher(tenant, channel, owner, expected=expected,
-                                       legacy_root=legacy_root, next_slot_id=next_slot)
+            unmatched = store.set_active_publisher(tenant, channel, owner, expected=expected,
+                                                   legacy_root=legacy_root, next_slot_id=next_slot)
     except sqlite3.Error as exc:
         raise ValueError(f"handoff database unavailable, busy or incompatible: {exc}") from exc
     typer.echo(f"tenant={tenant} channel={channel} from={expected.value} to={owner.value} next_slot={next_slot}")
+    for row in unmatched:
+        typer.echo(f"pending only in {row['source']}: slot {row['slot_id']} at {row['at']}")
 
 
 @app.command("tick")

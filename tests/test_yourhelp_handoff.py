@@ -1234,3 +1234,244 @@ def test_loader_refuses_invalid_input_and_unsafe_lock(rehearsal, loader, bad):
     assert loader.bytes() == before
     if bad == "missing lock":
         assert not lock.exists()
+
+
+@pytest.mark.parametrize("closed_by", ["missed", "cancelled"])
+@pytest.mark.parametrize(("table", "state"), [
+    ("delivery", "deferred"), ("delivery", "submitting"), ("delivery", "accepted"), ("delivery", "unknown"),
+    ("attempt", "sent"), ("attempt", "reserved"), ("attempt", "unknown"),
+    ("guard_attempt", "in_flight"), ("guard_attempt", "unknown"),
+])
+def test_only_a_deferred_delivery_of_a_closed_slot_lets_the_handoff_through(rehearsal, closed_by, table, state):
+    _, tenant, root, target, first, _, next_slot, _ = rehearsal
+    with Store(target) as store:
+        if table == "guard_attempt":
+            guard_attempt(store, first, state)
+        elif table == "attempt":
+            with store.db:
+                store.db.execute("INSERT INTO attempt VALUES(?,?,?,?,?,'send',?,?,?)",
+                                 (tenant.slug, first.id, TARGET, "old-attempt", "old-post", state,
+                                  utc_text(AT), utc_text(AT)))
+        else:
+            store.begin_delivery(first, TARGET)
+            with store.db:
+                store.db.execute("UPDATE delivery SET state=?,next_attempt_at=?",
+                                 (state, utc_text(AT) if state == "deferred" else None))
+        store.miss(first) if closed_by == "missed" else store.cancel(tenant.slug, first.id)
+    result = run_handoff(target, root, next_slot)
+    if state == "deferred":
+        assert result.exit_code == 0, result.output
+        assert_unchanged(target, owner=LEGACY, audits=1)
+    else:
+        assert result.exit_code == 1 and f"{table} {state}" in result.output, result.output
+        assert_unchanged(target)
+
+
+@pytest.mark.parametrize("closed_by", ["missed", "cancelled"])
+def test_legacy_never_sends_a_closed_slot_with_a_deferred_delivery(rehearsal, legacy_modules, transport, closed_by):
+    clock, tenant, root, target, _, _, next_slot, _ = rehearsal
+    slots, _ = legacy_modules
+    early, early_item = scheduled("deferred-early", clock.at - timedelta(minutes=30))
+    later, later_item = scheduled("deferred-later", next_slot.at + timedelta(minutes=1))
+    plan = root / "slots.json"
+    write_json(plan, [*json.loads(plan.read_text()), early_item, later_item])
+    with Store(target) as store:
+        for slot in (early, later):
+            store.add_slot(slot)
+            store.defer(store.begin_delivery(slot, TARGET), at=clock.at, error="429")
+            store.miss(slot) if closed_by == "missed" else store.cancel(tenant.slug, slot.id)
+    result = run_handoff(target, root, next_slot)
+    assert result.exit_code == 0, result.output
+    clock.at = later.at
+    slots.main()
+    slots.main()
+    assert transport == {("legacy", next_slot.caption): 1}
+
+
+@pytest.mark.parametrize("expected,owner", [(FACTORY, LEGACY), (LEGACY, FACTORY)])
+def test_command_reports_and_audits_later_slots_known_to_one_side(rehearsal, expected, owner):
+    clock, tenant, root, target, _, _, selected, final = rehearsal
+    if expected == LEGACY:
+        assert run_handoff(target, root, selected).exit_code == 0
+        write_json(root / "slots-state.json", {selected.caption: {"result": {"tgcamp": "receipt"}}})
+        clock.at, selected = selected.at, final
+    later = selected.at + timedelta(hours=1)
+    factory_only, _ = scheduled("factory-only", later)
+    legacy_only, legacy_item = scheduled("legacy-only", later)
+    shared, shared_item = scheduled("both-sides", later)
+    cancelled, _ = scheduled("cancelled-later", later)
+    manual, manual_item = scheduled("manual-later", later)
+    with Store(target) as store:
+        for slot in (factory_only, shared, cancelled):
+            store.add_slot(slot)
+        store.cancel(tenant.slug, cancelled.id)
+    plan = root / "slots.json"
+    write_json(plan, [*json.loads(plan.read_text()), legacy_item, shared_item, dict(manual_item, ask=True)])
+    result = run_handoff(target, root, selected, expected=expected, owner=owner)
+    assert result.exit_code == 0, result.output
+    with Store(target) as store:
+        assert store.active_publisher(tenant.slug, TARGET) == owner
+        audit = json.loads(store.db.execute("""SELECT details FROM event_log
+            WHERE event='active_publisher_changed' ORDER BY rowid DESC""").fetchone()[0])
+    for source, slot in (("factory", factory_only), ("legacy", legacy_only)):
+        assert f"only in {source}: slot {slot.id} at {utc_text(later)}" in result.output, result.output
+    assert not any(slot.id in result.output for slot in (shared, cancelled, manual))
+    assert sorted((row["source"], row["slot_id"], row["at"]) for row in audit["unmatched_slots"]) == [
+        ("factory", factory_only.id, utc_text(later)), ("legacy", legacy_only.id, utc_text(later))]
+
+
+@pytest.mark.parametrize("handed", [False, True])
+def test_loader_lists_tgcamp_rows_missing_from_sqlite(rehearsal, loader, handed):
+    _, _, root, target, _, _, next_slot, _ = rehearsal
+    if handed:
+        assert run_handoff(target, root, next_slot).exit_code == 0
+    assert "нет в SQLite" not in loader.push(loader.plan()).err
+    _, row = scheduled("not-imported", next_slot.at + timedelta(minutes=5))
+    neighbor = {"id": "neighbor", "at": "2026-12-21T16:00:00", "kind": "photos", "channels": ["fb", "ig"]}
+    for _ in range(2):  # the second push installs identical bytes and still warns
+        result = loader.push([*loader.plan()[:5], row, neighbor])
+        assert result.code == 0 and "план ок: 7" in result.out, (result.out, result.err)
+        [line] = [line for line in result.err.splitlines() if "нет в SQLite" in line]
+        assert "not-imported" in line and "12:25" in line, line
+
+
+def add_held(root, at):
+    """Legacy rows for one time: tgcamp only, all three channels, tgcamp only.
+
+    A held attempt saves nothing. The mixed row's FB attempt puts the first row on disk with it; the last row stays
+    unsaved, so legacy later reports it through the "missed" path."""
+    saved, saved_item = scheduled("saved-held", at)
+    mixed, mixed_item = scheduled("mixed-held", at)
+    mixed_item.update(channels=["fb", "ig", "tgcamp"], urls=[])
+    unsaved, unsaved_item = scheduled("last-held", at)
+    plan = root / "slots.json"
+    write_json(plan, [*json.loads(plan.read_text()), saved_item, mixed_item, unsaved_item])
+    return saved, mixed, unsaved
+
+
+def tgcamp_record(root, slot):
+    return json.loads((root / "slots-state.json").read_text())[slot.caption]["delivery"]["channels"]["tgcamp"]
+
+
+@pytest.mark.parametrize("cause", ["owner", "no database", "no config", "not in SQLite", "outside the handoff"])
+def test_legacy_alarm_for_a_held_slot_depends_on_the_cause(rehearsal, legacy_modules, transport, monkeypatch, cause):
+    clock, _, root, target, _, _, next_slot, final = rehearsal
+    slots, _ = legacy_modules
+    if cause == "outside the handoff":  # the factory owns the channel but may not send a slot before its boundary
+        assert run_handoff(target, root, next_slot).exit_code == 0
+        write_json(root / "slots-state.json", {next_slot.caption: {"result": {"tgcamp": "receipt"}, "status": "posted"}})
+        clock.at = next_slot.at
+        assert run_handoff(target, root, final, expected=LEGACY, owner=FACTORY).exit_code == 0
+    saved, mixed, unsaved = held = add_held(root, clock.at)
+    if cause != "not in SQLite":
+        with Store(target) as store:
+            for slot in held:
+                store.add_slot(slot)
+
+    def refuse(*args, **kwargs):
+        raise slots.D.ChannelError("synthetic", slots.D.RETRY)
+
+    monkeypatch.setattr(slots.A, "fb_photos", refuse)
+    monkeypatch.setattr(slots.A, "ig_post", refuse)
+    slots.main()
+    if cause == "no database":
+        target.rename(target.with_suffix(".offline"))
+    elif cause == "no config":
+        (root / CONFIG).unlink()
+    sent = []
+    monkeypatch.setattr(slots.A, "tg", sent.append)
+    clock.at = mixed.at + timedelta(hours=3, minutes=1)
+    slots.main()
+    about = {slot.caption: [text for text in sent if slot.caption in text] for slot in held}
+    [mixed_alarm] = about[mixed.caption]
+    assert "FB: не ушёл" in mixed_alarm and "IG: не ушёл" in mixed_alarm, mixed_alarm
+    assert ("канал табора" not in mixed_alarm) == (cause == "owner"), mixed_alarm
+    for slot, words in ((saved, "канал табора: не ушёл"), (unsaved, "пропущен, опоздание больше 3 часов")):
+        assert [words in text for text in about[slot.caption]] == [True] * (cause != "owner"), sent
+    # The closed state is on disk, so a later change of owner cannot bring the alarm back.
+    assert [tgcamp_record(root, slot)["status"] for slot in (saved, mixed)] == ["exhausted"] * 2
+    assert json.loads((root / "slots-state.json").read_text())[unsaved.caption]["status"] == "missed"
+    sent.clear()
+    slots.main()
+    assert not [text for text in sent if any(slot.caption in text for slot in held)]
+    assert not transport
+
+
+def test_window_closing_inside_a_tick_is_silent_only_under_the_factory(rehearsal, legacy_modules, transport):
+    clock, _, root, target, _, _, _, _ = rehearsal
+    slots, _ = legacy_modules
+    single, _, _ = add_held(root, clock.at)
+    item = next(i for i in json.loads((root / "slots.json").read_text()) if i["id"] == single.caption)
+    with Store(target) as store:
+        store.add_slot(single)
+    clock.at += timedelta(hours=3, minutes=1)
+    for offline in (False, True):
+        state = {single.caption: {}}
+        slots.D.start(state[single.caption], item, ["tgcamp"], single.at, single.at, slots.A.HERE)
+        if offline:
+            target.rename(target.with_suffix(".offline"))
+        with slots.D.try_lock(root / ".slots.lock") as lock:
+            notes = slots.D.run_due(state[single.caption], slots.slot_env(state, item, None, lock))
+        assert ["не ушёл" in note for note in notes] == [True] * offline
+        assert tgcamp_record(root, single)["status"] == "exhausted"
+    assert not transport
+
+
+def break_state(root, target, fault):
+    config = root / CONFIG
+    if fault == "no database":
+        target.rename(target.with_suffix(".offline"))
+    elif fault == "broken database":
+        for suffix in ("-wal", "-shm"):
+            target.with_name(target.name + suffix).unlink(missing_ok=True)
+        target.write_bytes(b"not a database" * 100)
+    elif fault == "no config":
+        config.unlink()
+    else:
+        config.chmod(0o664)
+
+
+@pytest.mark.parametrize("fault", ["no database", "broken database", "no config", "writable config"])
+@pytest.mark.parametrize("handed", [False, True])
+def test_unavailable_state_lets_only_unchanged_tgcamp_rows_install(rehearsal, loader, fault, handed):
+    _, _, root, target, _, _, next_slot, _ = rehearsal
+    mixed, item = scheduled("mixed-kept", next_slot.at + timedelta(minutes=5))
+    item.update(channels=["fb", "tgcamp"], ask=False)
+    with Store(target) as store:
+        store.add_slot(mixed)
+    assert loader.push([*loader.plan(), item]).code == 0
+    if handed:
+        assert run_handoff(target, root, next_slot).exit_code == 0
+    break_state(root, target, fault)
+    neighbor = {"id": "neighbor", "at": "2026-12-21T16:00:00", "kind": "photos", "channels": ["fb", "ig"]}
+    result = loader.push([neighbor, *reversed(loader.plan())])
+    assert result.code == 0 and "план ок: 7" in result.out, (result.out, result.err)
+    assert "SQLite не проверена" in result.err, result.err
+    assert loader.bytes() == loader.canon.read_bytes()
+
+    before, plan = loader.bytes(), loader.plan()
+    kept = next(i for i in plan if i["id"] == mixed.caption)
+    others = [i for i in plan if i is not kept]
+    _, added = scheduled("added", next_slot.at + timedelta(minutes=6))
+    for changed in (moved(plan, mixed.caption, "2026-12-21T14:27:00"), others, [*plan, added], [*others, dict(kept, channels=["fb"])],
+                    [*others, dict(kept, caption="new")], [*others, dict(kept, ask=0)]):
+        refused = loader.push(changed)
+        assert refused.code == 2 and "план не изменён" in refused.err, (refused.out, refused.err)
+        assert loader.bytes() == before
+
+
+def test_busy_sqlite_asks_the_loader_to_retry(rehearsal, loader):
+    _, _, _, target, _, _, next_slot, _ = rehearsal
+    before = loader.bytes()
+    with closing(sqlite3.connect(target)) as writer:
+        writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+        writer.execute("BEGIN IMMEDIATE")
+        for plan in (loader.plan(), moved(loader.plan(), next_slot.caption)):
+            result = loader.push(plan)
+            assert result.code == 75 and "повторите позже" in result.err, (result.out, result.err)
+            assert loader.bytes() == before
+    assert loader.push(moved(loader.plan(), next_slot.caption)).code == 0
+
+
+def test_default_run_keeps_its_temporary_files_inside_the_checkout(pytestconfig):
+    assert pytestconfig.getini("addopts") == ["--basetemp=.cf/pytest"]

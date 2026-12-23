@@ -2,25 +2,33 @@
 
 ## Круг 4, 22.12: фиксированный конфиг, смешанный план, заморозка пограничного слота
 
-**Статус: pytest круга 4 не запускался.** Здесь нет pytest, typer и httpx. Приёмка открыта до команд S3 ниже.
+**Статус 23.12:** профиль с входами legacy после правок по ревью дал 125 passed. `tests/test_storage.py` и `tests/test_platform.py` дали 127 passed. Остальные команды приёмки ниже после правок не запускались, приёмка открыта.
 
 ### Что изменено
 
 - Отметки `.tgcamp-handoff` больше нет. Отказ команды не меняет режим загрузчика.
 - Режим включает один файл `<legacy_root>/.tgcamp-handoff.json` с ключами `cf_db` и `legacy_root`. Его читают команда, загрузчик и крон. Оболочка команды заранее задаёт `CF_YOURHELP_HANDOFF_CONFIG` из рабочей конфигурации. Загрузчик и крон находят файл в своём каталоге.
-- Без пригодного файла загрузчик отказывает (код 2), крон удерживает tgcamp, команда отказывает.
+- Без пригодного файла крон удерживает tgcamp, команда отказывает. Загрузчик ставит план, если строки с tgcamp прежние, иначе отказывает (код 2).
 - Сверка байтов `slots.json` стоит последней перед коммитом, под `.slots.lock`.
 - Новая строка tgcamp, в том числе смешанная, сохраняется в плане. FB и IG выходят. tgcamp ждёт, пока строка с тем же временем появится в SQLite.
 - Загрузчик не даёт снять, перенести или удержать ждущий слот, по которому план и SQLite согласны.
 - `Store.revise` и `cf slot move` не меняют время выбранного пограничного слота до следующей передачи. Текст и отмена работают как раньше.
 
+### Правки по ревью, 23.12
+
+- **Зависшая доставка.** `deferred` у слота с `missed` или `cancelled` передачу не держит. `deferred` у живого слота держит. Незакрытые `submitting`, `accepted`, `unknown`, `reserved`, `sent`, `in_flight` держат всегда. Legacy такой закрытый слот не отправляет.
+- **Слоты одной стороны.** Команда печатает строку `pending only in factory|legacy: slot <id> at <время>` на каждый ожидающий слот tgcamp позже границы, который есть только в одном плане. Тот же список лежит в аудите, ключ `unmatched_slots`. Передачу он не запрещает.
+- **Строки вне SQLite.** После установки загрузчик печатает в stderr каждую строку tgcamp, которой нет в SQLite. Код возврата прежний.
+- **Тревоги legacy.** Пока tgcamp у фабрики и фабрика отвечает за слот, legacy закрывает его без "не ушёл" и без "пропущен". FB и IG той же строки тревожат как раньше. Нет базы, конфига или строки в SQLite, слот вне границы фабрики - тревога остаётся.
+- **Недоступные база или конфиг.** План ставится, если набор строк с tgcamp прежний. Порядок строк не важен, любое изменение поля важно. В stderr идёт "SQLite не проверена". Набор изменился: код 2. SQLite занята: код 75 при любом плане.
+
 ### Контракт `push-slots.sh`
 
 | Код | Значение | План в рабочем каталоге |
 | ---: | --- | --- |
-| 0 | установлен или уже такой же; сбой показа статуса даёт только строку в stderr | новый |
-| 2 | отказ проверки, конфига, SQLite или замка | прежний |
-| 75 | `.slots.lock` занят, повторить позже | прежний |
+| 0 | установлен или уже такой же, в том числе без проверки SQLite при прежних строках tgcamp; строки вне SQLite и сбой показа статуса дают только stderr | новый |
+| 2 | отказ проверки плана или замка; конфиг или SQLite недоступны, а строки tgcamp изменились | прежний |
+| 75 | `.slots.lock` или SQLite заняты, повторить позже | прежний |
 | 74 | замена прошла, fsync каталога не подтверждён, повторить | новый |
 | 1 | `delivery.py` без `install_plan` или сбой запуска | прежний |
 
@@ -33,6 +41,7 @@
 5. Под `flock` на `.slots.lock` положить `delivery.py`, `autopost.py`, `slots.py`. Потом `intake/push-slots.sh` в каноне. Sudoers разрешает `sudo -n env ... python3`.
 6. Preflight после патча, только чтение: `sudo -n python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import delivery; print(delivery.tgcamp_database(sys.argv[1] + "/.slots.lock"))' /root/compute/yourhelp-autopost` печатает путь рабочей базы. Команда проверяет конфиг. Канал и миграции проверяет пункт 1.
 7. Команду передачи запускать только после патча: старый legacy не читает владельца.
+8. Выпуск фабрики откатывать лишь после передачи канала на `legacy_yourhelp` новым кодом: старый тик не читает границу и исключения и при владельце `factory` повторно отправит слот, который уже отправил legacy.
 
 Пока записи передачи в SQLite нет, загрузчик ставит любой план верной формы под замком.
 
@@ -56,7 +65,7 @@ cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost
 - Ручной `cp` в рабочий каталог обходит загрузчик.
 - **`social.py` не проверен.** Его нет среди копий. Не подтверждено, что `social.push` вызывает shell и что участник узнаёт об отказе. Смотрителю: `grep -n -A10 'def push' intake/social.py` в каноне и проверка, что код возврата не теряется.
 
-### Команды приёмки для смотрителя (S3, здесь не запускались)
+### Команды приёмки для смотрителя (S3)
 
 ```bash
 export PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
@@ -68,7 +77,7 @@ pytest -q -rP -p no:cacheprovider --basetemp=.cf/w-independent tests/test_indepe
 
 После прогона удалить скопированный тест из `tests/`. Отдельно повторить `independent-marker.out`: отметка не должна появиться.
 
-### Что проверено здесь
+### Что проверено 22.12 до прогона pytest
 
 - GNU patch `--dry-run --batch --fuzz=0` и применение по копиям входов без смещений.
 - Смоук на stdlib с настоящими `Store`, `push-slots.sh`, пропатченным `slots.py`, заглушкой sudo и транспорта: все сценарии из списка изменений прошли, коды 0, 2 и 74 получены.
@@ -106,9 +115,9 @@ pytest -q -rP -p no:cacheprovider --basetemp=.cf/w-independent tests/test_indepe
 export PYTHONPATH="$PWD/src"
 export PYTHONDONTWRITEBYTECODE=1
 
-# Из чистой копии с временными файлами внутри неё
-TMPDIR="$PWD" pytest -q -rs -p no:cacheprovider tests/test_yourhelp_handoff.py
-TMPDIR="$PWD" pytest -q -rs -p no:cacheprovider tests/test_yourhelp_handoff.py \
+# Из чистой копии с временными файлами внутри неё. Прогон 21.12 шёл без --basetemp, ключ добавлен 23.12
+TMPDIR="$PWD" pytest -q -rs -p no:cacheprovider --basetemp=.cf/handoff-clean tests/test_yourhelp_handoff.py
+TMPDIR="$PWD" pytest -q -rs -p no:cacheprovider --basetemp=.cf/handoff-clean-all tests/test_yourhelp_handoff.py \
   tests/test_platform.py tests/test_storage.py tests/test_bridge_legacy.py \
   tests/test_scheduler.py tests/test_telegram.py tests/test_postiz.py
 
@@ -158,5 +167,5 @@ cf publisher-handoff --legacy-root "$FIXTURE_LEGACY_ROOT" --next-slot "$SLOT_FOR
 - `src/content_factory/storage.py`, `src/content_factory/yourhelp_handoff.py`
 - `migrations/019_handoff_legacy_exclusions.sql`
 - `tests/conftest.py`, `tests/test_yourhelp_handoff.py`
-- `.gitignore`, `pyproject.toml`
+- `.gitignore`
 - `ops/yourhelp-tgcamp-handoff.patch`, `ops/yourhelp-tgcamp-handoff-receipt.md`
