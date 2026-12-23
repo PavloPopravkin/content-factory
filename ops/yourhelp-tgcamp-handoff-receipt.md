@@ -41,8 +41,13 @@
 4. Preflight до патча: права и inode, `stat -Lc '%U %a %d:%i %n'` для конфига, базы и трёх замков из всех трёх контекстов запуска. Значения device и inode совпадают.
 5. Под `flock` на `.slots.lock` положить `delivery.py`, `autopost.py`, `slots.py`. Потом `intake/push-slots.sh` в каноне. Sudoers разрешает `sudo -n env ... python3`.
 6. Preflight после патча, только чтение: `sudo -n python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import delivery; print(delivery.tgcamp_database(sys.argv[1] + "/.slots.lock"))' /root/compute/yourhelp-autopost` печатает путь рабочей базы. Команда проверяет конфиг. Канал и миграции проверяет пункт 1.
-7. Команду передачи запускать только после патча: старый legacy не читает владельца.
-8. Выпуск фабрики откатывать лишь после передачи канала на `legacy_yourhelp` новым кодом: старый тик не читает границу и исключения и при владельце `factory` повторно отправит слот, который уже отправил legacy.
+7. Издатель, пока владелец legacy. До этого пункта `ops/yourhelp_bootstrap.py check` уже прошёл: он ждёт `dry` и сверяет хеш базы, а первый тик базу меняет.
+   - В рабочей копии `$CF_TENANTS_ROOT/yourhelp/tenant.yaml` на `/secure` у `yourhelp-tgcamp` поставить `publisher: telegram`, `external_id` (ID канала, как `TG_CAMP` у legacy) и `secret_ref` (имя переменной). Токен того же бота лежит под этим именем в `tick.env`. Репозиторный `tenant.yaml` остаётся `dry`.
+   - `cf tenant validate "$CF_TENANTS_ROOT/yourhelp/tenant.yaml"`, затем один тик через юнит из `deploy/yourhelp/README.md`: он переносит настройку в базу.
+   - Сверка: `sqlite3 "file:$CF_DB?mode=ro" "SELECT json_extract(config,'$.publisher'), json_extract(config,'$.external_id'), json_extract(config,'$.secret_ref'), active_publisher FROM channel WHERE id='yourhelp-tgcamp'"`.
+   - Передача на `factory` отказывает до записи, если в базе `dry`, пустой `external_id` или пустой `secret_ref`. Сам токен и ID канала она не проверяет. Откат на legacy этой проверки не делает.
+8. Команду передачи запускать только после патча: старый legacy не читает владельца.
+9. Выпуск фабрики откатывать лишь после передачи канала на `legacy_yourhelp` новым кодом: старый тик не читает границу и исключения и при владельце `factory` повторно отправит слот, который уже отправил legacy.
 
 Пока записи передачи в SQLite нет, загрузчик ставит любой план верной формы под замком.
 
@@ -57,6 +62,27 @@ cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost
 ### Новые слоты после передачи
 
 Команды `cf import-autopost` нет. ID слотов legacy совпадают с ID из `cf import yourhelp`. Этот импорт при владельце legacy добавляет новые записи и не обновляет существующий ID. Автоматической синхронизации нет: пока строку не импортировали, tgcamp по ней не выйдет. Через 3 часа после времени слота окно закрывается.
+
+Порядок первой недели, когда в плане появились новые строки tgcamp:
+
+1. Откат командой выше. `NEXT_SLOT` - ближайший ожидающий слот A, который есть в обоих планах. Строка раньше A или в то же время, которой нет в SQLite, откат остановит: её убрать из плана или ждать 3 часа после её времени.
+2. Импорт: `cf import yourhelp --tenant yourhelp --source <канон>/slots.json --media-root /root/compute/yourhelp-autopost --apply --db "$CF_DB"`. При владельце `factory` он новые строки tgcamp пропускает.
+3. Дождаться, пока legacy отправит слот A. Граница идёт только вперёд, поэтому передать обратно с самим A нельзя.
+4. Передача со следующим ожидающим слотом B: та же команда, `--next-slot <B> --expected legacy_yourhelp --to factory`. Строк `pending only in legacy` в выводе быть не должно.
+
+### Доставка `unknown`
+
+Telegram не ответил или тик прерван: пост мог выйти. Фабрика его не повторяет, `unknown` держит откат. Открыть канал и проверить глазами, потом от пользователя `pavel` закрыть одной командой:
+
+```bash
+cf --db "$CF_DB" delivery-resolve "$SLOT" --tenant yourhelp --channel yourhelp-tgcamp --outcome published --message-id <ID> --reason "<что видно в канале>" --confirm-channel-checked
+cf --db "$CF_DB" delivery-resolve "$SLOT" --tenant yourhelp --channel yourhelp-tgcamp --outcome not-published --reason "<что видно в канале>" --confirm-channel-checked
+```
+
+- `--message-id` повторить для каждого сообщения альбома. ID - последнее число в ссылке на сообщение.
+- Команда только записывает исход и аудит `delivery_resolved`. Она работает для `unknown` прямого Telegram-издателя. При занятом замке тика повторить.
+- Если Telegram уже вернул часть ID, "не опубликовано" не принимается: закрыть как `published` и перечислить все ID.
+- После `not-published` доставка становится `failed`: ни фабрика, ни legacy этот пост сами не отправят. Нужен пост - публиковать вручную.
 
 ### Границы
 

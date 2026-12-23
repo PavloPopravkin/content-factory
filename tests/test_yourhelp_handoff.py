@@ -31,7 +31,7 @@ from content_factory.admission import ReserveRequest, StepRequest, decide, decid
 from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.importers.common import process_report
 from content_factory.importers.yourhelp import read_yourhelp
-from content_factory.models import ActivePublisher, Result, Slot, State, TenantKind
+from content_factory.models import ActivePublisher, Part, Result, Slot, State, TenantKind
 from content_factory.scheduler import tick
 from content_factory.storage import Store, lock_file, utc_text
 from guardkit import KEYS, ORG, ORG_KEY, SECRET, build_world
@@ -1702,6 +1702,188 @@ def test_busy_sqlite_asks_the_loader_to_retry(rehearsal, loader):
             assert result.code == 75 and "повторите позже" in result.err, (result.out, result.err)
             assert loader.bytes() == before
     assert loader.push(moved(loader.plan(), next_slot.caption)).code == 0
+
+
+def db_dump(target):
+    with closing(sqlite3.connect(target)) as db:
+        return list(db.iterdump())
+
+
+def set_channel(target, **values):
+    with closing(sqlite3.connect(target)) as db, db:
+        for key, value in values.items():
+            db.execute("UPDATE channel SET config=json_set(config,?,?) WHERE id=?", ("$." + key, value, TARGET))
+
+
+@pytest.mark.parametrize(("name", "value"), [("publisher", "dry"), ("external_id", ""), ("external_id", " "),
+                                             ("secret_ref", ""), ("secret_ref", None)])
+def test_factory_takes_the_channel_only_with_a_live_publisher(rehearsal, name, value):
+    clock, tenant, root, target, _, _, next_slot, final = rehearsal
+    set_channel(target, **dict([(name, value)]))
+    # The way back never depends on the factory's publisher.
+    back = run_handoff(target, root, next_slot)
+    assert back.exit_code == 0, back.output
+    write_json(root / "slots-state.json", {next_slot.caption: {"result": {"tgcamp": "receipt"}}})
+    clock.at = next_slot.at
+    before = db_dump(target)
+    result = run_handoff(target, root, final, expected=LEGACY, owner=FACTORY)
+    assert result.exit_code == 1 and name in result.output, result.output
+    assert db_dump(target) == before
+    set_channel(target, **dict([(name, getattr(tenant.channel(TARGET), name))]))
+    result = run_handoff(target, root, final, expected=LEGACY, owner=FACTORY)
+    assert result.exit_code == 0, result.output
+
+
+PUBLISHED = ("--outcome", "published", "--message-id", "41", "--message-id", "42")
+NOT_PUBLISHED = ("--outcome", "not-published")
+
+
+def resolve(target, slot, *outcome, reason="checked the channel by eye", confirm=True):
+    args = ["--db", str(target), "delivery-resolve", slot.id, "--tenant", "yourhelp", "--channel", TARGET, *outcome]
+    if reason is not None:
+        args += ["--reason", reason]
+    if confirm:
+        args.append("--confirm-channel-checked")
+    return CliRunner().invoke(cli.app, args, env=dict(COLUMNS="200", NO_COLOR="1"))
+
+
+@pytest.mark.parametrize("outcome", [PUBLISHED, NOT_PUBLISHED])
+def test_operator_closes_an_unknown_delivery_and_the_rollback_passes(rehearsal, outcome):
+    _, tenant, root, target, first, _, next_slot, _ = rehearsal
+    with Store(target) as store:
+        set_delivery(store, first, "unknown")
+    assert "delivery unknown" in run_handoff(target, root, next_slot).output
+    result = resolve(target, first, *outcome)
+    assert result.exit_code == 0, result.output
+    ids = ["41", "42"] if outcome == PUBLISHED else []
+    with Store(target, existing=True) as store:
+        [delivery] = store.deliveries(tenant.slug, first.id)
+        assert delivery.state == (State.PUBLISHED if ids else State.FAILED)
+        assert delivery.external_ids == (dict(chat_id="-1000000000001", message_ids=ids) if ids else dict())
+        assert [part.external_id for part in store.parts(tenant.slug, delivery.id)] == ids
+        [event] = store.db.execute("SELECT * FROM event_log WHERE event='delivery_resolved'").fetchall()
+    assert (event["slot_id"], event["delivery_id"]) == (first.id, delivery.id)
+    assert json.loads(event["details"]) == dict(
+        channel_id=TARGET, to=delivery.state.value, reason="checked the channel by eye", message_ids=ids,
+        previous_error=None, **dict([("from", "unknown")]))
+    before = db_dump(target)
+    again = resolve(target, first, *outcome)
+    assert again.exit_code == 1 and delivery.state.value in again.output, again.output
+    assert db_dump(target) == before
+    result = run_handoff(target, root, next_slot)
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("state", [state.value for state in State if state != State.UNKNOWN])
+def test_only_an_unknown_delivery_can_be_closed(rehearsal, state):
+    _, _, _, target, first, *_ = rehearsal
+    with Store(target) as store:
+        set_delivery(store, first, state)
+    before = db_dump(target)
+    for outcome in (PUBLISHED, NOT_PUBLISHED):
+        result = resolve(target, first, *outcome)
+        assert result.exit_code == 1 and state in result.output, result.output
+    assert db_dump(target) == before
+
+
+@pytest.mark.parametrize(("outcome", "options", "words"), [
+    (NOT_PUBLISHED, dict(confirm=False), "--confirm-channel-checked"),
+    (NOT_PUBLISHED, dict(reason=" "), "reason"),
+    (NOT_PUBLISHED, dict(reason=None), "--reason"),
+    ((), dict(), "--outcome"),
+    (("--outcome", "published"), dict(), "message ID"),
+    (("--outcome", "published", "--message-id", "0"), dict(), "message ID"),
+    (("--outcome", "published", "--message-id", "41", "--message-id", "41"), dict(), "message ID"),
+    ((*NOT_PUBLISHED, "--message-id", "41"), dict(), "message ID"),
+])
+def test_closing_needs_a_complete_statement(rehearsal, outcome, options, words):
+    _, _, _, target, first, *_ = rehearsal
+    with Store(target) as store:
+        set_delivery(store, first, "unknown")
+    before = db_dump(target)
+    result = resolve(target, first, *outcome, **options)
+    assert result.exit_code != 0 and words in result.output, result.output
+    assert db_dump(target) == before
+
+
+def test_closing_keeps_the_ids_telegram_already_returned(rehearsal):
+    _, tenant, _, target, first, *_ = rehearsal
+    with Store(target) as store:
+        delivery = store.begin_delivery(first, TARGET)
+        part = Part(tenant_slug=tenant.slug, delivery_id=delivery.id, kind="message", external_id="40")
+        store.checkpoint(delivery, Result(state=State.UNKNOWN, parts=[part],
+                                          external_ids=dict(chat_id="-1000000000001", message_ids=["40"])))
+    before = db_dump(target)
+    for outcome in (NOT_PUBLISHED, PUBLISHED):
+        result = resolve(target, first, *outcome)
+        assert result.exit_code == 1 and "40" in result.output, result.output
+    assert db_dump(target) == before
+    result = resolve(target, first, *PUBLISHED, "--message-id", "40")
+    assert result.exit_code == 0, result.output
+    with Store(target, existing=True) as store:
+        assert sorted(part.external_id for part in store.parts(tenant.slug, delivery.id)) == ["40", "41", "42"]
+
+
+def test_closing_is_atomic_and_refuses_while_a_tick_runs(rehearsal, monkeypatch):
+    _, _, _, target, first, *_ = rehearsal
+    with Store(target) as store:
+        set_delivery(store, first, "unknown")
+    before = db_dump(target)
+    with lock_file(target).open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert "holds the database lock" in resolve(target, first, *NOT_PUBLISHED).output
+    with closing(sqlite3.connect(target)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert "database is locked" in resolve(target, first, *NOT_PUBLISHED).output
+
+    def fail(*args, **kwargs):
+        raise ValueError("synthetic audit failure")
+
+    monkeypatch.setattr(Store, "_event", fail)
+    for outcome in (PUBLISHED, NOT_PUBLISHED):
+        assert "synthetic audit failure" in resolve(target, first, *outcome).output
+    assert db_dump(target) == before
+
+
+@pytest.mark.parametrize("publisher", ["postiz", "dry"])
+def test_only_a_telegram_channel_is_closed_by_hand(rehearsal, publisher):
+    _, _, _, target, first, *_ = rehearsal
+    with Store(target) as store:
+        set_delivery(store, first, "unknown")
+    set_channel(target, publisher=publisher)
+    before = db_dump(target)
+    result = resolve(target, first, *NOT_PUBLISHED)
+    assert result.exit_code == 1 and publisher in result.output, result.output
+    assert db_dump(target) == before
+
+
+def test_after_not_published_neither_side_sends_the_post(rehearsal, legacy_modules, transport):
+    clock, tenant, root, target, _, _, next_slot, _ = rehearsal
+    slots, _ = legacy_modules
+    lost, item = scheduled("lost-answer", clock.at - timedelta(minutes=5))
+    plan = root / "slots.json"
+    write_json(plan, [*json.loads(plan.read_text()), item])
+
+    def factory_tick():
+        with Store(target) as store:
+            cli.run_tick(store, tenant, clock=clock.now, decision_clock=clock.now)
+
+    with Store(target) as store:
+        store.add_slot(lost)
+        set_delivery(store, lost, "unknown")
+    result = resolve(target, lost, *NOT_PUBLISHED)
+    assert result.exit_code == 0, result.output
+    assert not transport  # the command itself sends nothing
+    factory_tick()
+    slots.main()
+    result = run_handoff(target, root, next_slot)
+    assert result.exit_code == 0, result.output
+    factory_tick()
+    slots.main()
+    clock.at = next_slot.at
+    slots.main()
+    assert not [key for key in transport if key[1] == lost.caption]
+    assert transport["legacy", next_slot.caption] == 1  # legacy does send, it only leaves the closed post alone
 
 
 def test_default_run_keeps_its_temporary_files_inside_the_checkout(pytestconfig):
