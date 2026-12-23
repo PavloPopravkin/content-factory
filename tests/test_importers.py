@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -140,6 +141,121 @@ def test_yourhelp_import_is_read_only_until_apply_and_idempotent(tmp_path, monke
     assert not (tmp_path / ".slots.lock").exists()
 
 
+def test_yourhelp_reel_gives_every_channel_what_legacy_would_send(tmp_path, monkeypatch):
+    """A real plan row: slots.publish_channel uploads `file` to Facebook and Telegram and gives Instagram the URL."""
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    make_tenant(tmp_path / "tenants", "yourhelp", "yourhelp")
+    (tmp_path / "reels").mkdir()
+    (tmp_path / "reels/r1.mp4").write_bytes(b"synthetic video")
+    url = "https://example.test/r1.mp4"
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "r1", "at": "2026-12-15T12:00", "kind": "reel", "channels": ["fb", "ig", "tgcamp"],
+         "file": "reels/r1.mp4", "urls": [url], "caption": "Shared words", "tg_caption": "Telegram words"}])
+    invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        slot, = store.slots("yourhelp")
+        sent = {channel["config"]["id"]: (channel["text"], [item.get("source", item["sha256"]) for item in channel["media"]])
+                for channel in store.payload(slot)["channels"]}
+    digest = hashlib.sha256(b"synthetic video").hexdigest()
+    assert sent == {"yourhelp-fb": ("Shared words", [digest]), "yourhelp-ig": ("Shared words", [url]),
+                    "yourhelp-tgcamp": ("Telegram words", [digest])}
+    # A later plan with other words does not touch the imported slot, its channels' content included.
+    row = json.loads(source.read_text())[0]
+    write_json(source, [{**row, "tg_caption": "Later words", "urls": ["https://example.test/later.mp4"]}])
+    assert "added=0 existing=1" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        assert store.slots("yourhelp") == [slot]
+
+
+def test_yourhelp_refresh_pending_takes_text_and_media_from_the_plan(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    make_tenant(tmp_path / "tenants", "yourhelp", "yourhelp")
+    one, two, three = (f"https://example.test/{n}.jpg" for n in range(3))
+    row = {"at": "2026-12-15T12:00", "kind": "photos", "channels": ["fb", "tgcamp"], "urls": [one],
+           "caption": "Shared words", "tg_caption": "Telegram words"}
+    names = ("changed", "same", "delivered", "cancelled", "other kind", "moved")
+    source = write_json(tmp_path / "slots.json", [row | {"id": name} for name in names])
+    assert "added=6" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    db = tmp_path / "db/factory.sqlite3"
+    with Store(db) as store:
+        ids = {json.loads(details)["legacy_id"]: slot_id for slot_id, details in store.db.execute(
+            "SELECT slot_id, details FROM event_log WHERE event='legacy_slot_imported'")}
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='factory'")
+            store.db.execute("UPDATE slot SET approved_version=1, approved_hash='synthetic'")
+        store.begin_delivery(store.get_slot("yourhelp", ids["delivered"]), "yourhelp-fb")
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='legacy_yourhelp'")
+        store.cancel("yourhelp", ids["cancelled"])
+        before = {name: store.get_slot("yourhelp", ident) for name, ident in ids.items()}
+        assert before["changed"].approved_version == 1
+    new = row | {"caption": "Later shared", "tg_caption": "Later telegram", "urls": [two, one], "tg_urls": [three]}
+    write_json(source, [new | {"id": "changed"}, row | {"id": "same"}, new | {"id": "delivered"},
+                        new | {"id": "cancelled"}, new | {"id": "other kind", "kind": "story"},
+                        new | {"id": "moved", "at": "2026-12-15T13:00"}, row | {"id": "new"}])
+    refused = RUNNER.invoke(app, ["--tenants-root", str(tmp_path / "tenants"), "import", "yourhelp", "--tenant",
+                                  "yourhelp", "--source", str(source), "--db", str(db), "--refresh-pending"])
+    assert refused.exit_code == 1 and "--apply" in refused.output, refused.output
+
+    output = invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply", "--refresh-pending")
+    assert "added=1 existing=6 refreshed=2" in output, output
+    for name, reason in (("delivered", "delivery"), ("cancelled", "cancelled"), ("other kind", "kind"),
+                         ("moved", "time")):
+        assert any(ids[name] in line and reason in line for line in output.splitlines()), (name, output)
+    assert ids["changed"] not in output and ids["same"] not in output and "Later" not in output
+    with Store(db) as store:
+        after = {name: store.get_slot("yourhelp", ident) for name, ident in ids.items()}
+        for name in ("same", "delivered", "cancelled", "other kind"):
+            assert after[name] == before[name], name
+        for name in ("changed", "moved"):
+            slot = after[name]
+            assert (slot.version, slot.approved_version, slot.at) == (2, None, before[name].at)
+            sent = {}
+            for channel in slot.channel_ids:
+                own = slot.for_channel(channel)
+                sent[channel] = (own.caption, [asset.source for asset in store.media(own)])
+            assert sent == {"yourhelp-fb": ("Later shared", [two, one]), "yourhelp-tgcamp": ("Later telegram", [three])}
+        events = store.db.execute(
+            "SELECT slot_id, details FROM event_log WHERE event='legacy_slot_refreshed'").fetchall()
+        assert {event[0] for event in events} == {ids["changed"], ids["moved"]}
+        assert not any("Later" in event[1] for event in events)
+        assert not list(store.db.execute("PRAGMA foreign_key_check"))
+        # A slot with a channel the factory owns belongs to the factory: the plan no longer changes it.
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='factory' WHERE id='yourhelp-tgcamp'")
+    write_json(source, [row | {"id": "changed"}])
+    output = invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply", "--refresh-pending")
+    assert "refreshed=0" in output, output
+    assert any(ids["changed"] in line and "owned by factory" in line for line in output.splitlines()), output
+    with Store(db) as store:
+        assert store.get_slot("yourhelp", ids["changed"]) == after["changed"]
+
+
+def test_yourhelp_history_keeps_one_shared_content(tmp_path):
+    """A row with a receipt records what went out: no channel content, the same slot as before migration 020."""
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "h1", "at": "2026-12-01T12:00", "kind": "reel", "channels": ["fb", "tgcamp"], "file": "reels/r1.mp4",
+         "urls": ["https://example.test/r1.mp4"], "caption": "Shared words", "tg_caption": "Telegram words"}])
+    write_json(tmp_path / "slots-state.json", {"h1": {
+        "status": "posted", "ts": "2026-12-01T12:01:00+02:00", "result": {"fb": {"post_id": "1_2"}, "tgcamp": {"message_id": 7}}}})
+    write_journal(tmp_path / "posted.jsonl", [])
+    entry, = read_yourhelp(source, now=NOW).entries
+    assert set(entry.receipts) == {"fb", "tgcamp"} and entry.contents == {}
+
+
+def test_yourhelp_media_root_replaces_the_directory_of_a_copied_plan(tmp_path):
+    shutil.copytree(ROOT / "tenants/yourhelp", tmp_path / "tenants/yourhelp")
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "next", "at": "2099-01-01T12:00", "kind": "reel", "channels": ["tgcamp"], "file": "reels/new.mp4"}])
+    refused = RUNNER.invoke(app, ["--tenants-root", str(tmp_path / "tenants"), "import", "yourhelp", "--tenant",
+                                  "yourhelp", "--source", str(source), "--media-root", "legacy"])
+    assert refused.exit_code == 1 and "media root must be an absolute path" in refused.output
+    assert "added=1" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--media-root", "/legacy/plan", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        slot, = store.slots("yourhelp")
+        assert [asset.source for asset in store.media(slot)] == ["/legacy/plan/reels/new.mp4"]
+
+
 def test_yourhelp_auto_planned_import_has_no_approval_audit(tmp_path, monkeypatch):
     monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
     shutil.copytree(ROOT / "tenants/yourhelp", tmp_path / "tenants/yourhelp")
@@ -214,9 +330,10 @@ def test_cutover_to_factory_is_refused_while_imported_planned_slots_wait(tmp_pat
             store.set_active_publisher("yourhelp", "yourhelp-fb", ActivePublisher.FACTORY,
                                        expected=ActivePublisher.LEGACY_YOURHELP)
         assert store.active_publisher("yourhelp", "yourhelp-fb") == ActivePublisher.LEGACY_YOURHELP
-        # A channel with no imported planned slot still flips.
-        store.set_active_publisher("yourhelp", "yourhelp-tgcamp", ActivePublisher.FACTORY,
-                                   expected=ActivePublisher.LEGACY_YOURHELP)
+        # A tgcamp transfer also requires the coordinated legacy locks and a next slot.
+        with pytest.raises(ValueError, match="requires the legacy root and next slot"):
+            store.set_active_publisher("yourhelp", "yourhelp-tgcamp", ActivePublisher.FACTORY,
+                                       expected=ActivePublisher.LEGACY_YOURHELP)
         # A cancelled imported slot no longer holds the channel.
         for slot in store.slots("yourhelp"):
             store.cancel("yourhelp", slot.id)

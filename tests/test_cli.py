@@ -61,6 +61,21 @@ def test_quick_start_cli(tmp_path, monkeypatch):
         assert len(store.deliveries("demo")) == 1
 
 
+def test_tick_has_its_own_exit_code_for_a_busy_lock(tmp_path, monkeypatch):
+    demo(tmp_path)
+    assert invoke(tmp_path, "db", "migrate").exit_code == 0
+    with Store(tmp_path / "db.sqlite3") as store, store.lock():
+        busy = invoke(tmp_path, "tick", "--tenant", "demo")
+    assert busy.exit_code == 75 and "holds the database lock" in busy.output
+
+    def fail(*args, **kwargs):
+        raise ValueError("synthetic failure")
+
+    monkeypatch.setattr("content_factory.cli.run_tick", fail)
+    failed = invoke(tmp_path, "tick", "--tenant", "demo")
+    assert failed.exit_code == 1 and "synthetic failure" in failed.output
+
+
 def test_cli_fails_clearly_on_naive_at(tmp_path):
     demo(tmp_path)
     result = invoke(tmp_path, "slot", "add", "--tenant", "demo", "--at", "2026-10-25T10:00:00",

@@ -57,8 +57,9 @@ class HttpPublisher:
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         self.gate()
+        kwargs.setdefault("timeout", 30.0)
         try:
-            response = self.client.request(method, url, timeout=30.0, **kwargs)
+            response = self.client.request(method, url, **kwargs)
         except httpx.RequestError as exc:
             # Deliberately omit request URLs and bodies: Telegram URLs contain the bot token.
             raise UnknownResult(f"transport {type(exc).__name__}; verify externally before retry") from None
@@ -115,7 +116,7 @@ class HttpPublisher:
 def validate_slot_context(slot: Slot, channel: Channel, media: list[Asset]) -> None:
     """The slot, its channel and its media belong together; checked before any byte leaves the process."""
     if (channel.id not in slot.channel_ids or any(a.tenant_slug != slot.tenant_slug for a in media)
-            or [a.id for a in media] != slot.media_ids):
+            or [a.id for a in media] != slot.for_channel(channel.id).media_ids):
         raise PublishRejected("tenant, slot, channel or media context mismatch")
 
 

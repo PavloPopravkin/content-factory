@@ -189,8 +189,6 @@ def test_a_later_upload_of_the_same_attempt_keeps_the_send_deadline(store, tenan
     (lambda w: w.store.cancel(w.tenant.slug, w.slot.id), "slot_cancelled"),
     (lambda w: w.store.db.execute("UPDATE slot SET version=version+1 WHERE id=?", (w.slot.id,)) and w.store.db.commit(),
      "slot_changed"),
-    (lambda w: w.store.set_active_publisher(w.tenant.slug, w.slot.channel_ids[0], ActivePublisher.LEGACY_AUTOPOST,
-                                            expected=ActivePublisher.FACTORY), "channel_owner:legacy_autopost"),
 ])
 def test_what_the_operator_changes_stops_the_next_request(world, change, reason):
     attempt = world.reserved()

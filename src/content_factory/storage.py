@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
 import fcntl
@@ -11,16 +11,18 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 from typing import Any, Iterator
 
 from pydantic import AwareDatetime
 
 from .config import Tenant
-from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, Delivery, Member, Model, Part, Result, Role, Slot, State,
-                     new_id)
+from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, ChannelContent, Delivery, Member, Model, Part, Result,
+                     Role, Slot, State, is_imported_delivery_key, new_id)
 
 HASH_VERSION = 2
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}")
+YOURHELP_TGCAMP = ("yourhelp", "yourhelp-tgcamp")
 
 
 def utc_text(at: datetime) -> str:
@@ -97,8 +99,16 @@ def execution_payload(slot: Slot, channels: list[dict[str, Any]], media: list[As
     """Canonical per-channel publish payload (PLAN-PLATFORM 4 п.1). Every part of it gates the approval."""
     when = slot.at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     digests = [media_digest(a) for a in media]
+    by_id = {a.id: digest for a, digest in zip(media, digests)}
+
+    def content(channel_id: str) -> dict[str, Any]:
+        if not slot.channel_content:  # byte-identical to the payload approved before channels had their own content
+            return {"text": slot.caption, "media": digests}
+        own = slot.for_channel(channel_id)
+        return {"text": own.caption, "media": [by_id[a] for a in own.media_ids]}
+
     return {"v": HASH_VERSION, "tenant": slot.tenant_slug, "kind": str(slot.kind), "when_utc": when,
-            "channels": [{"config": config, "text": slot.caption, "media": digests}
+            "channels": [{"config": config, **content(config["id"])}
                          for config in sorted(channels, key=lambda c: c["id"])]}
 
 
@@ -114,6 +124,31 @@ class LockedError(RuntimeError):
 def lock_file(db_path: str | Path) -> Path:
     path = Path(db_path).resolve()
     return path.with_suffix(path.suffix + ".lock")
+
+
+@contextmanager
+def existing_lock(path: Path) -> Iterator[Callable[[], None]]:
+    """Lock the live inode and let the caller recheck it before committing."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise LockedError(f"not a regular lock file: {path.name}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+
+        def verify() -> None:
+            if not os.path.samestat(before, opened) or not os.path.samestat(opened, path.lstat()):
+                raise LockedError(f"lock file changed: {path.name}")
+
+        verify()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockedError(f"lock is busy: {path.name}") from exc
+        verify()
+        yield verify
+    finally:
+        os.close(fd)
 
 
 def lock_is_held(db_path: str | Path) -> bool | None:
@@ -153,7 +188,7 @@ def migration_files(directory: Path | None = None) -> list[tuple[int, str, str, 
 
 
 class Store:
-    def __init__(self, path: str | Path, *, read_only: bool = False):
+    def __init__(self, path: str | Path, *, read_only: bool = False, existing: bool = False):
         self.path = Path(path).resolve()
         if read_only:
             uri = self.path.as_uri() + "?mode=ro"
@@ -161,12 +196,15 @@ class Store:
             if not any(self.path.with_name(self.path.name + suffix).exists() for suffix in ("-wal", "-journal")):
                 uri += "&immutable=1"
             self.db = sqlite3.connect(uri, uri=True, timeout=10)
+        elif existing:
+            # Operator handoff must neither create a database nor wait for a busy writer.
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=0)
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(self.path, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
-        if not read_only:
+        if not read_only and not existing:
             self.db.execute("PRAGMA journal_mode=WAL")
 
     def __enter__(self) -> "Store":
@@ -252,35 +290,157 @@ class Store:
             raise ValueError(f"unknown channel {channel_id!r} for tenant {tenant}")
         return ActivePublisher(row[0])
 
+    def channel_config(self, tenant: str, channel_id: str) -> dict[str, Any]:
+        row = self.db.execute("SELECT config FROM channel WHERE tenant_slug=? AND id=?", (tenant, channel_id)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown channel {channel_id!r} for tenant {tenant}")
+        return json.loads(row[0])
+
+    def slot_in_publisher_window(self, slot: Slot, channel_id: str) -> bool:
+        if (slot.tenant_slug, channel_id) != YOURHELP_TGCAMP:
+            return True
+        h = self.db.execute("""SELECT starts_at, next_slot_id FROM publisher_handoff
+            WHERE tenant_slug=? AND channel_id=?""", (slot.tenant_slug, channel_id)).fetchone()
+        excluded = self.db.execute("""SELECT 1 FROM publisher_handoff_excluded
+            WHERE tenant_slug=? AND slot_id=? AND channel_id=?""", (slot.tenant_slug, slot.id, channel_id)).fetchone()
+        if excluded or h is None:
+            return not excluded
+        at = utc_text(slot.at)
+        return at == h["starts_at"] if slot.id == h["next_slot_id"] else at > h["starts_at"]
+
     def set_active_publisher(self, tenant: str, channel_id: str, owner: ActivePublisher, *,
-                             expected: ActivePublisher) -> None:
-        """Cutover step: the only way to change who publishes a channel. Compare-and-swap, journaled,
-        and refused while a tick holds the database lock so ownership cannot flip mid-send."""
-        with self.lock(), self.db:
+                             expected: ActivePublisher, legacy_root: Path | None = None,
+                             next_slot_id: str | None = None) -> list[dict[str, str]]:
+        """Drain and compare-and-swap under the same writer lock used for Postiz admission.
+
+        Returns the later pending slots only one of the two plans knows (YourHelp tgcamp)."""
+        from .guard_journal import publisher_handoff_blocker
+
+        managed = (tenant, channel_id) == YOURHELP_TGCAMP
+        if managed:
+            if legacy_root is None or next_slot_id is None:
+                raise ValueError("YourHelp tgcamp requires the legacy root and next slot for handoff")
+            allowed = {ActivePublisher.FACTORY, ActivePublisher.LEGACY_YOURHELP}
+            if expected not in allowed or owner not in allowed:
+                raise ValueError("YourHelp tgcamp can move only between factory and legacy_yourhelp")
+        elif legacy_root is not None or next_slot_id is not None:
+            raise ValueError("a coordinated legacy handoff is available only for YourHelp tgcamp")
+
+        with ExitStack() as stack:
+            checks = []
+            if managed:
+                from .yourhelp_handoff import configured_root, plan_bytes
+
+                root = configured_root(self.path, legacy_root)
+                for path in (root / ".slots.lock", root / ".queue.lock", lock_file(self.path)):
+                    checks.append(stack.enter_context(existing_lock(path)))
+                plan = plan_bytes(root)
+            else:
+                stack.enter_context(self.lock())
+            timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+            self.db.execute("PRAGMA busy_timeout=0")
+            stack.callback(self.db.execute, f"PRAGMA busy_timeout={timeout}")
+            stack.enter_context(self.db)
             self.db.execute("BEGIN IMMEDIATE")
             current = self.active_publisher(tenant, channel_id)
             if current != expected:
                 raise ValueError(f"channel {channel_id} is owned by {current.value}, expected {expected.value}")
             if owner == current:
                 raise ValueError(f"channel {channel_id} is already owned by {owner.value}")
-            if owner == ActivePublisher.FACTORY:
+            if managed and owner == ActivePublisher.FACTORY:
+                # A dry publisher records "published" without sending, so both sides would skip the post in silence.
+                config = self.channel_config(tenant, channel_id)
+                if config.get("publisher") in (None, "dry"):
+                    raise ValueError(f"channel {channel_id} cannot move to factory: publisher is {config.get('publisher')}")
+                for name in ("external_id", "secret_ref"):
+                    if not (config.get(name) or "").strip():
+                        raise ValueError(f"channel {channel_id} cannot move to factory: {name} is empty")
+            blocker = publisher_handoff_blocker(self, tenant, channel_id)
+            if blocker:
+                raise ValueError(f"channel {channel_id} is not drained: {blocker}")
+            # A deferral had no public effect, and the tick never retries it once its slot is missed or cancelled.
+            delivery = self.db.execute("""SELECT d.state FROM delivery d
+                JOIN slot s ON s.tenant_slug=d.tenant_slug AND s.id=d.slot_id
+                WHERE d.tenant_slug=? AND d.channel_id=? AND d.state NOT IN ('published','failed')
+                  AND NOT (d.state='deferred' AND (s.missed OR s.cancelled)) LIMIT 1""",
+                                       (tenant, channel_id)).fetchone()
+            if delivery is not None:
+                raise ValueError(f"channel {channel_id} is not drained: delivery {delivery['state']}")
+            details = {"channel_id": channel_id, "from": current.value, "to": owner.value}
+            if managed:
+                details.update(self._handoff_slot(tenant, channel_id, next_slot_id, owner, root))
+                details["expected"] = expected.value
+            elif owner == ActivePublisher.FACTORY:
                 # Imported planned slots carry no approval audit (auto tenants): the legacy engine still holds them,
                 # so flipping the channel would publish them twice. Cancel or let them pass first.
                 pending = self.db.execute(
                     """SELECT COUNT(*) FROM slot s JOIN slot_channel sc
                          ON sc.tenant_slug=s.tenant_slug AND sc.slot_id=s.id
                        WHERE s.tenant_slug=? AND sc.channel_id=? AND s.at>? AND NOT s.cancelled
-                         AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=s.tenant_slug AND d.slot_id=s.id)
+                         AND NOT EXISTS (SELECT 1 FROM delivery d
+                                         WHERE d.tenant_slug=s.tenant_slug AND d.slot_id=s.id AND d.channel_id=sc.channel_id)
                          AND EXISTS (SELECT 1 FROM event_log e WHERE e.tenant_slug=s.tenant_slug AND e.slot_id=s.id
                                      AND e.event='legacy_slot_imported')""",
                     (tenant, channel_id, utc_text(datetime.now(timezone.utc)))).fetchone()[0]
                 if pending:
                     raise ValueError(f"channel {channel_id} cannot move to factory: {pending} imported planned "
                                      "slots (legacy_slot_imported, no deliveries, in the future) still reference it")
-            self.db.execute("UPDATE channel SET active_publisher=? WHERE tenant_slug=? AND id=?",
-                            (owner, tenant, channel_id))
-            self._event(tenant, "active_publisher_changed",
-                        details={"channel_id": channel_id, "from": current.value, "to": owner.value})
+            changed = self.db.execute("""UPDATE channel SET active_publisher=?
+                WHERE tenant_slug=? AND id=? AND active_publisher=?""",
+                                      (owner, tenant, channel_id, expected)).rowcount
+            if changed != 1:
+                raise ValueError(f"channel {channel_id} owner changed")
+            self._event(tenant, "active_publisher_changed", slot_id=next_slot_id, details=details)
+            for verify in checks:
+                verify()
+            if managed:
+                if details["starts_at"] <= utc_text(datetime.now(timezone.utc)):
+                    raise ValueError("next slot became due before handoff could commit")
+                # Last check before the commit, under .slots.lock: catches a writer that ignores the lock.
+                if plan_bytes(root) != plan:
+                    raise ValueError("legacy plan changed during handoff")
+        return details.get("unmatched_slots", [])
+
+    def _handoff_slot(self, tenant: str, channel_id: str, slot_id: str, owner: ActivePublisher,
+                      root: Path) -> dict[str, Any]:
+        from .yourhelp_handoff import check_legacy, check_media, check_pending_slots, check_shared_content
+
+        slot = self.get_slot(tenant, slot_id)
+        at = utc_text(slot.at)
+        previous = self.db.execute("""SELECT starts_at FROM publisher_handoff
+            WHERE tenant_slug=? AND channel_id=?""", (tenant, channel_id)).fetchone()
+        if (channel_id not in slot.channel_ids or slot.cancelled or slot.missed
+                or not self.slot_in_publisher_window(slot, channel_id)
+                or (previous is not None and at <= previous["starts_at"])):
+            raise ValueError("next slot does not advance the selected channel's handoff")
+        for table in ("delivery", "guard_attempt", "attempt"):
+            if self.db.execute(f"""SELECT 1 FROM {table}
+                WHERE tenant_slug=? AND slot_id=? AND channel_id=? LIMIT 1""",
+                               (tenant, slot_id, channel_id)).fetchone():
+                raise ValueError(f"next slot already has a {table} record for the selected channel")
+        now = datetime.now(timezone.utc)
+        if slot.at <= now:
+            raise ValueError("next slot must be in the future at handoff")
+        legacy, legacy_closed = check_legacy(root, slot, require_plan=owner == ActivePublisher.LEGACY_YOURHELP)
+        held, unmatched, shared = check_pending_slots(self, slot, channel_id, legacy, legacy_closed, now)
+        if owner == ActivePublisher.FACTORY:
+            # Imported from the legacy plan, then removed there: legacy would not send it, so the factory must not.
+            lone = [slot_id] * (slot_id not in legacy) + [
+                item["slot_id"] for item in unmatched if item["source"] == "factory"]
+            gone = [ident for ident in lone if self.db.execute("""SELECT 1 FROM event_log
+                WHERE tenant_slug=? AND slot_id=? AND event='legacy_slot_imported' LIMIT 1""",
+                (tenant, ident)).fetchone()]
+            if gone:
+                raise ValueError(f"imported tgcamp slots are no longer in the legacy plan: {', '.join(gone)}. "
+                                 "Cancel them with `cf slot cancel` or restore the plan rows, then repeat the handoff")
+            check_shared_content(self, root, channel_id, shared, legacy)
+            check_media(self.db, slot.at, skip={item["slot_id"] for item in held})
+        self.db.execute("""INSERT INTO publisher_handoff VALUES(?,?,?,?)
+            ON CONFLICT(tenant_slug,channel_id) DO UPDATE SET next_slot_id=excluded.next_slot_id,
+                starts_at=excluded.starts_at""", (tenant, channel_id, slot_id, at))
+        self.db.executemany("INSERT OR IGNORE INTO publisher_handoff_excluded VALUES(?,?,?)",
+                            ((tenant, item["slot_id"], channel_id) for item in held))
+        return {"next_slot_id": slot_id, "starts_at": at, "held_slots": held, "unmatched_slots": unmatched}
 
     def add_member(self, member: Member, *, if_same: bool = False) -> str:
         conflict = " ON CONFLICT(tenant_slug,tg_user_id) DO NOTHING" if if_same else ""
@@ -398,16 +558,21 @@ class Store:
 
     def delivered_asset_ids(self, tenant: str) -> set[str]:
         """Assets of slots with a delivery that may be public: already-published frames. A failed delivery still
-        counts when it keeps a saved part (e.g. one story of a sequence went out before the next one failed)."""
-        return {r[0] for r in self.db.execute("""SELECT DISTINCT sa.asset_id FROM slot_asset sa
+        counts when it keeps a saved part (e.g. one story of a sequence went out before the next one failed).
+        The shared list counts whichever channel was delivered, a channel's own list only with its own delivery."""
+        return {r[0] for r in self.db.execute("""SELECT sa.asset_id FROM
+                (SELECT tenant_slug,slot_id,NULL AS channel_id,asset_id FROM slot_asset
+                 UNION ALL SELECT tenant_slug,slot_id,channel_id,asset_id FROM slot_channel_asset) sa
             JOIN delivery d ON d.tenant_slug=sa.tenant_slug AND d.slot_id=sa.slot_id
+                AND (sa.channel_id IS NULL OR d.channel_id=sa.channel_id)
             WHERE sa.tenant_slug=? AND (d.state IN ('submitting','accepted','published','unknown')
                 OR EXISTS (SELECT 1 FROM part p WHERE p.tenant_slug=d.tenant_slug AND p.delivery_id=d.id))""",
                                                   (tenant,))}
 
     def media(self, slot: Slot) -> list[Asset]:
+        """Every asset the slot publishes; for one channel pass `slot.for_channel(channel_id)`."""
         assets = []
-        for asset_id in slot.media_ids:
+        for asset_id in slot.all_media_ids:
             row = self.db.execute("SELECT data FROM asset WHERE tenant_slug=? AND id=?",
                                   (slot.tenant_slug, asset_id)).fetchone()
             if row is None:
@@ -438,7 +603,26 @@ class Store:
                             [(slot.tenant_slug, slot.id, c) for c in slot.channel_ids])
         self.db.executemany("INSERT INTO slot_asset VALUES(?,?,?,?)",
                             [(slot.tenant_slug, slot.id, a, i) for i, a in enumerate(slot.media_ids)])
+        self._insert_channel_content(slot)
         self._event(slot.tenant_slug, "slot_added", slot_id=slot.id)
+
+    def _insert_channel_content(self, slot: Slot) -> None:
+        for channel_id, own in slot.channel_content.items():
+            key = (slot.tenant_slug, slot.id, channel_id)
+            self.db.execute("INSERT INTO slot_channel_content VALUES(?,?,?,?,?)",
+                            (*key, own.caption, own.media_ids is not None))
+            self.db.executemany("INSERT INTO slot_channel_asset VALUES(?,?,?,?,?)",
+                                [(*key, a, i) for i, a in enumerate(own.media_ids or [])])
+
+    def _channel_content(self, tenant: str, slot_id: str) -> dict[str, dict[str, Any]]:
+        content = {}
+        for channel_id, caption, own_media in self.db.execute("""SELECT channel_id,caption,own_media
+                FROM slot_channel_content WHERE tenant_slug=? AND slot_id=? ORDER BY channel_id""",
+                                                              (tenant, slot_id)).fetchall():
+            content[channel_id] = {"caption": caption, "media_ids": [r[0] for r in self.db.execute(
+                """SELECT asset_id FROM slot_channel_asset WHERE tenant_slug=? AND slot_id=? AND channel_id=?
+                    ORDER BY position""", (tenant, slot_id, channel_id))] if own_media else None}
+        return content
 
     def import_legacy_slot(self, slot: Slot, assets: list[Asset], deliveries: list[tuple[Delivery, list[Part]]],
                            *, importer: str, details: dict[str, Any], audit_approval: bool) -> bool:
@@ -475,6 +659,43 @@ class Store:
                             details={"actor": actor, "via": Via.IMPORT, "reason": "legacy approval"})
         return True
 
+    def refresh_legacy_slot(self, slot: Slot, assets: list[Asset], *, importer: str) -> tuple[bool, str | None] | None:
+        """Give an imported pending slot the text and media of the current legacy plan: a new version, no approval.
+
+        Returns None for a slot that is not imported yet, else whether it changed and what kept it as it was."""
+        tenant = slot.tenant_slug
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute("SELECT 1 FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot.id)).fetchone():
+                return None
+            saved = self.get_slot(tenant, slot.id)
+            if self.deliveries(tenant, slot.id):
+                return False, "it has a delivery"
+            for channel in saved.channel_ids:
+                owner = self.active_publisher(tenant, channel)
+                if owner != ActivePublisher(f"legacy_{importer}"):
+                    return False, f"channel {channel} is owned by {owner.value}"
+            if saved.cancelled or saved.missed:
+                return False, "cancelled" if saved.cancelled else "missed"
+            if saved.kind != slot.kind or set(saved.channel_ids) != set(slot.channel_ids):
+                return False, "the plan gives it another kind or other channels"
+            note = None if saved.at == slot.at else "its time only, the plan gives another one (`cf slot move`)"
+            if (saved.caption, saved.media_ids, saved.channel_content) == (slot.caption, slot.media_ids, slot.channel_content):
+                return False, note
+            self.db.executemany("INSERT INTO asset VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                                [(asset.id, tenant, asset.model_dump_json()) for asset in assets])
+            self.db.execute("""UPDATE slot SET caption=?,version=version+1,approved_version=NULL,approved_hash=NULL
+                WHERE tenant_slug=? AND id=?""", (slot.caption, tenant, slot.id))
+            for table in ("slot_asset", "slot_channel_asset", "slot_channel_content"):
+                self.db.execute(f"DELETE FROM {table} WHERE tenant_slug=? AND slot_id=?", (tenant, slot.id))
+            self.db.executemany("INSERT INTO slot_asset VALUES(?,?,?,?)",
+                                [(tenant, slot.id, asset_id, i) for i, asset_id in enumerate(slot.media_ids)])
+            self._insert_channel_content(slot)
+            self._reset_postiz_mirror_backoff(tenant, slot.id)
+            self._event(tenant, "legacy_slot_refreshed", slot_id=slot.id,
+                        details={"importer": importer, "version": saved.version + 1})
+        return True, note
+
     def get_slot(self, tenant: str, slot_id: str) -> Slot:
         row = self.db.execute("SELECT * FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot_id)).fetchone()
         if row is None:
@@ -484,6 +705,7 @@ class Store:
             "SELECT channel_id FROM slot_channel WHERE tenant_slug=? AND slot_id=? ORDER BY channel_id", (tenant, slot_id))]
         data["media_ids"] = [r[0] for r in self.db.execute(
             "SELECT asset_id FROM slot_asset WHERE tenant_slug=? AND slot_id=? ORDER BY position", (tenant, slot_id))]
+        data["channel_content"] = self._channel_content(tenant, slot_id)
         return Slot.model_validate(data)
 
     def slots(self, tenant: str) -> list[Slot]:
@@ -778,13 +1000,17 @@ class Store:
             self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_cancelled", slot_id=slot_id)
 
-    def revise(self, tenant: str, slot_id: str, *, caption: str | None, at: datetime) -> Slot:
+    def revise(self, tenant: str, slot_id: str, *, caption: str | None, at: datetime,
+               channel_content: dict[str, ChannelContent] | None = None) -> Slot:
         """Edit the slot: a new version, with the approval cleared and any open card stale.
 
         The delivery check and the version bump share one write transaction, and the bump names the version it
         read. A delivery cannot begin between them, and two revisions get two versions (a card issued for the
         older one stays invalid). `caption=None` keeps the caption as the transaction reads it, so a move does
-        not overwrite a caption edited a moment earlier."""
+        not overwrite a caption edited a moment earlier.
+
+        `caption` is the shared text: a channel with its own text keeps it. `channel_content=None` keeps every
+        channel's own content; a dict replaces all of it ({} returns every channel to the shared content)."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             slot = self.get_slot(tenant, slot_id)
@@ -792,12 +1018,25 @@ class Store:
                 raise ValueError("cannot revise a slot after delivery started; create a new slot")
             candidate = Slot.model_validate({**slot.model_dump(), "caption": slot.caption if caption is None else caption,
                                             "at": at, "version": slot.version + 1,
-                                            "approved_version": None, "approved_hash": None})
+                                            "approved_version": None, "approved_hash": None,
+                                            **({} if channel_content is None else {"channel_content": channel_content})})
+            # The legacy loader may not move the promised boundary slot, so the factory may not either.
+            if (tenant == YOURHELP_TGCAMP[0] and utc_text(candidate.at) != utc_text(slot.at)
+                    and not slot.cancelled and not slot.missed and self.db.execute(
+                        """SELECT 1 FROM publisher_handoff WHERE tenant_slug=? AND channel_id=? AND next_slot_id=?""",
+                        (*YOURHELP_TGCAMP, slot_id)).fetchone()):
+                raise ValueError("cannot move the selected handoff slot before the next publisher handoff")
             changed = self.db.execute("""UPDATE slot SET caption=?,at=?,version=version+1,approved_version=NULL,
                 approved_hash=NULL WHERE tenant_slug=? AND id=? AND version=?""",
                 (candidate.caption, utc_text(candidate.at), tenant, slot_id, slot.version)).rowcount
             if not changed:
                 raise ValueError("slot changed during the revision; read it again")
+            if channel_content is not None:
+                if any(a.origin == AssetOrigin.HISTORY for a in self.media(candidate)):
+                    raise ValueError("history assets record past posts and cannot be published")
+                for table in ("slot_channel_asset", "slot_channel_content"):
+                    self.db.execute(f"DELETE FROM {table} WHERE tenant_slug=? AND slot_id=?", (tenant, slot_id))
+                self._insert_channel_content(candidate)
             self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_revised", slot_id=slot_id)
         return candidate
@@ -825,6 +1064,10 @@ class Store:
             persisted = self.get_slot(slot.tenant_slug, slot.id)
             if persisted.version != slot.version or channel_id not in persisted.channel_ids:
                 raise ValueError("stale slot or channel outside slot")
+            if (slot.tenant_slug, channel_id) == YOURHELP_TGCAMP and (
+                    self.active_publisher(slot.tenant_slug, channel_id) != ActivePublisher.FACTORY
+                    or not self.slot_in_publisher_window(persisted, channel_id)):
+                raise ValueError("publisher handoff no longer allows this delivery")
             self._insert_delivery(delivery)
             self._event(slot.tenant_slug, "submitting", slot_id=slot.id, delivery_id=delivery.id)
         return delivery
@@ -868,6 +1111,44 @@ class Store:
         delivery.external_ids = merged
         delivery.state = result.state
         delivery.error = result.error
+
+    def resolve_unknown(self, tenant: str, slot_id: str, channel_id: str, *, published: bool,
+                        message_ids: list[int], reason: str) -> State:
+        """Record what a person saw in a Telegram channel after a lost answer. Sends nothing, retries nothing: the tick
+        and the legacy engine both skip a slot whose delivery is `published` or `failed`."""
+        if not reason.strip():
+            raise ValueError("the reason must not be empty")
+        ids = [str(i) for i in message_ids]
+        if published != bool(ids) or len(set(ids)) != len(ids) or any(i <= 0 for i in message_ids):
+            raise ValueError("give every message ID once, as a positive number, for `published` and none for `not-published`")
+        with self.lock(), self.db:  # the tick reconciles `unknown` under the same lock and would overwrite the answer
+            self.db.execute("BEGIN IMMEDIATE")
+            config = self.channel_config(tenant, channel_id)
+            if config.get("publisher") != "telegram":
+                raise ValueError(f"channel {channel_id} publishes through {config.get('publisher')}, not telegram")
+            delivery = next((d for d in self.deliveries(tenant, slot_id) if d.channel_id == channel_id), None)
+            if delivery is None or delivery.state != State.UNKNOWN:
+                raise ValueError(f"only an unknown delivery can be closed; slot {slot_id} in {channel_id} has "
+                                 f"{delivery.state.value if delivery else 'no delivery'}")
+            if is_imported_delivery_key(delivery.delivery_key):
+                raise ValueError(f"the delivery of slot {slot_id} was imported from legacy: its outcome belongs to the "
+                                 "legacy receipts, not to the factory")
+            known = {str(i) for i in delivery.external_ids.get("message_ids", [])}
+            known |= {part.external_id for part in self.parts(tenant, delivery.id)}
+            if known - set(ids):
+                raise ValueError(f"Telegram already returned message IDs {', '.join(sorted(known))}: "
+                                 "close the delivery as published and list them too")
+            state = State.PUBLISHED if published else State.FAILED
+            external = delivery.external_ids | ({"chat_id": config["external_id"], "message_ids": ids} if ids else {})
+            self.db.execute("UPDATE delivery SET state=?,external_ids=?,error=? WHERE tenant_slug=? AND id=?",
+                            (state, json.dumps(external), None if published else "not published, checked by hand",
+                             tenant, delivery.id))
+            self._insert_parts(delivery, [Part(tenant_slug=tenant, delivery_id=delivery.id, kind="message", external_id=i)
+                                          for i in ids if i not in known])
+            self._event(tenant, "delivery_resolved", slot_id=slot_id, delivery_id=delivery.id,
+                        details={"channel_id": channel_id, "from": State.UNKNOWN, "to": state, "reason": reason,
+                                 "message_ids": ids, "previous_error": delivery.error})
+        return state
 
     def parts(self, tenant: str, delivery_id: str) -> list[Part]:
         return [Part.model_validate(dict(r)) for r in self.db.execute(

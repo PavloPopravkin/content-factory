@@ -5,7 +5,8 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Annotated, Any, Callable
+import sqlite3
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -22,12 +23,12 @@ from .importers.yourhelp import KYIV, read_yourhelp
 from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
-from .models import Asset, BotBinding, BotMode, Kind, Member, Role, Slot
+from .models import ActivePublisher, Asset, BotBinding, BotMode, Kind, Member, Role, Slot
 from .receipt_view import safe_receipt
 from .scheduler import mirror_drafts as run_mirror_drafts, tick as run_tick
 from .shadow_evidence import EXPECTED_SKIPS, Capture, SNAPSHOT_NAMES, capture_yourhelp, covered_days, snapshot_paths
 from .shadow_match import match_days
-from .storage import LockedError, Store, Via
+from .storage import LockedError, Store, Via, YOURHELP_TGCAMP
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 tenant_app = typer.Typer(no_args_is_help=True)
@@ -54,6 +55,8 @@ app.add_typer(bot_app, name="bot")
 app.add_typer(member_app, name="member")
 app.add_typer(admin_app, name="admin")
 app.add_typer(curator_app, name="curator")
+
+TICK_BUSY = 75  # EX_TEMPFAIL, as in the YourHelp loader: nothing was done, the next tick tries again
 
 
 @dataclass
@@ -152,7 +155,8 @@ def _library_problems(problems: list[str]) -> None:
 
 
 def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Report, *,
-                   apply: bool, db: Path | None, inputs: list[Path], capture: Capture | None = None) -> None:
+                   apply: bool, db: Path | None, inputs: list[Path], capture: Capture | None = None,
+                   refresh: bool = False) -> None:
     _validate_tenant_slug(tenant)
     target = (db if db is not None else ctx.obj.db).resolve()
     owners_source = ""
@@ -167,7 +171,7 @@ def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Repor
             with Store(target) as store:
                 store.migrate()
                 store.register(config)
-                process_report(config, importer, report, store=store)
+                process_report(config, importer, report, store=store, refresh=refresh)
                 if capture is not None:
                     if report.warnings or report.skipped.keys() - EXPECTED_SKIPS:
                         raise ValueError("YourHelp snapshot has unreadable or unsupported records")
@@ -186,12 +190,15 @@ def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Repor
         report.warnings.append("tenant.yaml unavailable; --apply will refuse")
     mode = "applied" if apply else "dry-run"
     changes = f" added={report.added} existing={report.existing}" if apply else ""
+    changes += f" refreshed={report.refreshed}" if refresh else ""
     typer.echo(f"{mode} importer={importer} tenant={tenant} total={report.total} published={report.published} "
                f"planned={report.planned} skipped={sum(report.skipped.values())}{changes}")
     if owners_source:
         typer.echo(owners_source)
     for reason, count in sorted(report.skipped.items()):
         typer.echo(f"  skipped {count}: {reason}")
+    for slot_id, reason in report.kept.items():
+        typer.echo(f"  kept slot {slot_id}: {reason}")
     for warning in dict.fromkeys(report.warnings):
         typer.echo(f"  warning: {warning}")
 
@@ -202,12 +209,21 @@ def import_yourhelp(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
                     source: Annotated[Path, typer.Option()], apply: Annotated[bool, typer.Option()] = False,
                     db: Annotated[Path | None, typer.Option()] = None,
                     state: Annotated[Path | None, typer.Option()] = None,
-                    journal: Annotated[Path | None, typer.Option()] = None) -> None:
+                    journal: Annotated[Path | None, typer.Option()] = None,
+                    media_root: Annotated[Path | None, typer.Option(
+                        help="Absolute directory for relative media files (default: beside slots.json)")] = None,
+                    refresh_pending: Annotated[bool, typer.Option("--refresh-pending", help=(
+                        "Also give imported slots without deliveries the text and media of the plan, while legacy "
+                        "owns their channels"))] = False) -> None:
     """Import a YourHelp plan and its available publication receipts."""
+    if media_root is not None and not media_root.is_absolute():
+        raise ValueError("media root must be an absolute path")
+    if refresh_pending and not apply:
+        raise ValueError("--refresh-pending changes imported slots, so it needs --apply")
     _, default_state, default_journal = snapshot_paths(source)
     inputs = [source, state or default_state, journal or default_journal]
-    report = read_yourhelp(source, state_path=state, journal_path=journal)
-    _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db, inputs=inputs)
+    report = read_yourhelp(source, state_path=state, journal_path=journal, media_root=media_root)
+    _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db, inputs=inputs, refresh=refresh_pending)
 
 
 @shadow_app.command("capture-yourhelp", hidden=True)
@@ -442,6 +458,45 @@ def slot_cancel(ctx: typer.Context, slot_id: str, tenant: Annotated[str | None, 
     typer.echo(f"cancelled {slot_id}; existing publications are retained")
 
 
+@app.command("publisher-handoff")
+@user_errors
+def publisher_handoff(ctx: typer.Context, legacy_root: Annotated[Path, typer.Option()],
+                      next_slot: Annotated[str, typer.Option()],
+                      expected: Annotated[ActivePublisher, typer.Option()],
+                      owner: Annotated[ActivePublisher, typer.Option("--to")]) -> None:
+    """Transfer YourHelp tgcamp and its next slot in an existing, migrated database."""
+    tenant, channel = YOURHELP_TGCAMP
+    try:
+        with Store(ctx.obj.db, existing=True) as store:
+            unmatched = store.set_active_publisher(tenant, channel, owner, expected=expected,
+                                                   legacy_root=legacy_root, next_slot_id=next_slot)
+    except sqlite3.Error as exc:
+        raise ValueError(f"handoff database unavailable, busy or incompatible: {exc}") from exc
+    typer.echo(f"tenant={tenant} channel={channel} from={expected.value} to={owner.value} next_slot={next_slot}")
+    for row in unmatched:
+        typer.echo(f"pending only in {row['source']}: slot {row['slot_id']} at {row['at']}")
+
+
+@app.command("delivery-resolve")
+@user_errors
+def delivery_resolve(ctx: typer.Context, slot_id: str, tenant: Annotated[str, typer.Option()],
+                     channel: Annotated[str, typer.Option()],
+                     outcome: Annotated[Literal["published", "not-published"], typer.Option()],
+                     reason: Annotated[str, typer.Option(help="What was seen in the channel; kept in the audit")],
+                     message_id: Annotated[list[int] | None, typer.Option(help="Repeat for every message")] = None,
+                     confirmed: Annotated[bool, typer.Option("--confirm-channel-checked")] = False) -> None:
+    """Close an `unknown` Telegram delivery after a person looked at the channel. Never sends or retries the post."""
+    if not confirmed:
+        raise ValueError("look at the channel first, then repeat with --confirm-channel-checked")
+    try:
+        with Store(ctx.obj.db, existing=True) as store:
+            state = store.resolve_unknown(tenant, slot_id, channel, published=outcome == "published",
+                                          message_ids=message_id or [], reason=reason)
+    except sqlite3.Error as exc:
+        raise ValueError(f"database unavailable, busy or incompatible: {exc}") from exc
+    typer.echo(f"tenant={tenant} channel={channel} slot={slot_id} from=unknown to={state.value}")
+
+
 @app.command("tick")
 @user_errors
 def tick(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
@@ -449,7 +504,11 @@ def tick(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
     config = tenant_config(ctx, tenant)
     with Store(ctx.obj.db) as store:
         store.migrate()
-        report = run_tick(store, config, emit=typer.echo, mirror=mirror)
+        try:
+            report = run_tick(store, config, emit=typer.echo, mirror=mirror)
+        except LockedError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(TICK_BUSY) from None
     typer.echo(f"tick tenant={tenant} {report}")
     if report.mirror is not None and report.mirror.failed:
         raise typer.Exit(1)

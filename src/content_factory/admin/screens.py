@@ -185,7 +185,7 @@ def screen_router() -> APIRouter:
         with Store(request.app.state.admin.db_path) as store:
             slot = get_slot(store, session, slot_id)
             try:
-                asset = store.get_asset(session.tenant_slug, asset_id) if asset_id in slot.media_ids else None
+                asset = store.get_asset(session.tenant_slug, asset_id) if asset_id in slot.all_media_ids else None
             except ValueError:
                 asset = None
         mime = views.preview_type(asset) if asset else None

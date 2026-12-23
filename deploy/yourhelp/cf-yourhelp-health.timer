@@ -1,0 +1,9 @@
+[Unit]
+Description=Content Factory: health watchdog for YourHelp, every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:30
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

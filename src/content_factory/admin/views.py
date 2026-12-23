@@ -261,8 +261,13 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
     # Media that could not be read counts as video: the longer lead is the safe side of an unknown (7.1 fail closed).
     media_kind = "video" if hash_error or any(a.kind == "video" for a in media) else "photo" if media else None
     shown = [asset_row(a) for a in media]
+    # What the approver must not miss: a channel that publishes other words or other files than the shared ones.
+    number = {asset_id: n for n, asset_id in enumerate(slot.all_media_ids, 1)}
+    own = [{"channel_id": channel_id, "caption": content.caption, "media": None if content.media_ids is None
+            else [number[a] for a in slot.for_channel(channel_id).media_ids]}
+           for channel_id, content in sorted(slot.channel_content.items())]
     return {"id": slot.id, "at": slot.at, "kind": slot.kind, "channel_ids": slot.channel_ids,
-            "caption": slot.caption, "media_count": len(slot.media_ids), "version": slot.version,
+            "caption": slot.caption, "own": own, "media_count": len(slot.all_media_ids), "version": slot.version,
             "approved_hash": slot.approved_hash, "approval": approval, "approved": approved, "required": required,
             "cancelled": slot.cancelled, "missed": slot.missed, "delivery": delivery_state,
             "hash": current_hash, "hash_error": hash_error, "preview_ids": preview_ids,
@@ -414,8 +419,10 @@ def library_view(store: Store, slug: str, query: Mapping[str, str], now: datetim
     rows = []
     for asset in assets[(page-1)*PAGE_SIZE:page*PAGE_SIZE]:
         row = asset_row(asset)
-        uses = [moment(r[0]) for r in store.db.execute("""SELECT s.at FROM slot_asset sa JOIN slot s
-            ON s.tenant_slug=sa.tenant_slug AND s.id=sa.slot_id WHERE sa.tenant_slug=? AND sa.asset_id=?""", (slug, asset.id))]
+        uses = [moment(r[0]) for r in store.db.execute("""SELECT at FROM slot WHERE tenant_slug=:tenant AND id IN (
+            SELECT slot_id FROM slot_asset WHERE tenant_slug=:tenant AND asset_id=:asset
+            UNION SELECT slot_id FROM slot_channel_asset WHERE tenant_slug=:tenant AND asset_id=:asset)""",
+                                                        {"tenant": slug, "asset": asset.id})]
         row.update(slot_count=len(uses), next_slot_at=min((at for at in uses if at >= now), default=None),
                    published=asset.id in published)
         rows.append(row)

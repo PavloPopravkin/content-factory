@@ -24,6 +24,7 @@ from content_factory.bot.telegram_io import FakeTelegramIO, Rejected, Uncertain
 from content_factory.cli import app as cli_app
 from content_factory.config import load_tenant
 from content_factory.health import HealthConfig, Status
+from content_factory.models import ActivePublisher, Asset, ChannelContent, Slot
 from content_factory.storage import LockedError, Store
 
 SECRET = "k" * 40
@@ -164,6 +165,37 @@ def test_a_healthy_factory_passes_every_check_and_says_nothing(world):
     second = health.read_status(world.cfg.state_db)
     assert {n: e["since"] for n, e in second.items()} == {n: e["since"] for n, e in first.items()}  # "ok since" is stable
     assert all(second[n]["updated_at"] > first[n]["updated_at"] for n in second)
+
+
+def test_unsendable_media_of_a_yourhelp_slot_alerts_a_day_ahead(tmp_path, tenant, client, respx_mock):
+    channel = tenant.channels[0]
+    tenant.slug, channel.id, channel.publisher = "yourhelp", "yourhelp-tgcamp", "telegram"
+    channel.active_publisher = ActivePublisher.FACTORY
+    world = build(tmp_path, tenant, client, respx_mock)
+    files = {name: tmp_path / f"{name}.mp4" for name in ("soon", "later", "shared")}
+    assets = {name: Asset(tenant_slug="yourhelp", source=str(path), kind="video") for name, path in files.items()}
+    with world.store.db:
+        world.store.db.executemany("INSERT INTO asset VALUES(?,?,?)", [
+            (asset.id, asset.tenant_slug, asset.model_dump_json()) for asset in assets.values()])
+    # The channel's own list replaces the shared one, whose file nobody sends here.
+    slots = {}
+    for name, hours in (("soon", 24), ("later", 25)):
+        slots[name] = Slot(tenant_slug="yourhelp", at=WED + timedelta(hours=hours), kind="post",
+                           channel_ids=[channel.id], media_ids=[assets["shared"].id, assets[name].id],
+                           channel_content={channel.id: ChannelContent(media_ids=[assets[name].id])})
+        world.store.add_slot(slots[name])
+    world.beat()
+    media = by_name(world.run())["media"]
+    assert media.status is Status.FAIL and media.detail.endswith(f"{slots['soon'].id}: missing"), media
+    [message] = world.io.sent
+    assert slots["soon"].id in message["text"] and "docs/runbook-guard.md" in message["text"]
+    files["soon"].write_bytes(b"synthetic")
+    assert statuses(world.run())["media"] == "ok" and len(world.io.sent) == 2
+    files["soon"].unlink()
+    with world.store.db:  # legacy prepares its own files
+        world.store.db.execute("UPDATE channel SET active_publisher='legacy_yourhelp'")
+    assert statuses(world.run())["media"] == "ok"
+    world.store.db.close()
 
 
 def test_the_probe_leaves_no_guard_event_and_is_never_an_allow(world):

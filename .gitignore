@@ -13,3 +13,4 @@ tenants/yourhelp/*
 !tenants/yourhelp/policy.md
 *.log
 internal/
+/legacy-rehearsal-input/

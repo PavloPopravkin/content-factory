@@ -12,7 +12,8 @@
 <div class="slot-top"><a href="/cf/plan/{{ slot.id|urlencode }}" hx-get="/cf/plan/{{ slot.id|urlencode }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{{ slot.at|local }}</a>{{ badge(slot.kind) }}</div>
 {{ thumbs(slot.thumbs) }}
 <p class="slot-text">{{ slot.caption|excerpt(90) }}</p>
-<div class="slot-meta">{% for channel in slot.channel_ids %}<span class="badge">{{ channel }}</span>{% endfor %}{% if slot.media_count and not slot.thumbs.tiles %}<span class="muted">{{ slot.media_count }} media</span>{% endif %}</div>
+{% for own in slot.own if own.caption is not none %}<p class="slot-text"><span class="muted">{{ own.channel_id }}</span> {{ (own.caption or 'No text')|excerpt(90) }}</p>
+{% endfor %}<div class="slot-meta">{% for channel in slot.channel_ids %}<span class="badge">{{ channel }}</span>{% endfor %}{% if slot.media_count and not slot.thumbs.tiles %}<span class="muted">{{ slot.media_count }} media</span>{% endif %}</div>
 <div class="slot-meta" data-cf="slot-status">{% for state, label in slot.chips %}{{ badge(state, label) }}{% endfor %}</div>
 {% if not slot.shabbat.allowed %}<p class="slot-meta">{{ badge('deny', 'Shabbat not allowed') }}{% if slot.shabbat.resume_at %}<span class="muted">until {{ slot.shabbat.resume_at|local }}</span>{% endif %}</p>{% endif %}
 {% if slot.hash_error and not source %}<p class="alert alert-bad" role="alert">{{ slot.hash_error }}</p>{% endif %}

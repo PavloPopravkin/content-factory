@@ -18,7 +18,7 @@ import pytest
 
 from content_factory.admission import link_post, postiz_wire_settings
 from content_factory.api.policy import create_app, sign_request, sign_response
-from content_factory.models import ActivePublisher, Asset, Result, Slot, State
+from content_factory.models import Asset, Result, Slot, State
 from content_factory.publishers.postiz import PROVIDERS
 from content_factory.scheduler import tick
 from content_factory.shabbat import check as shabbat_check
@@ -550,8 +550,10 @@ def test_a_window_that_cannot_be_computed_is_a_deny(world, break_it, code):
 
 
 def test_a_channel_owned_by_a_legacy_engine_is_denied(world):
-    world.store.set_active_publisher(world.tenant.slug, world.slot.channel_ids[0], ActivePublisher.LEGACY_AUTOPOST,
-                                     expected=ActivePublisher.FACTORY)
+    # Written directly: the handoff itself refuses a channel whose delivery is still open, as in this world.
+    with world.store.db:
+        world.store.db.execute("UPDATE channel SET active_publisher='legacy_autopost' WHERE tenant_slug=? AND id=?",
+                               (world.tenant.slug, world.slot.channel_ids[0]))
     assert "channel_owner:legacy_autopost" in world.reasons()
 
 

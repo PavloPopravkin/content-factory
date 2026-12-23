@@ -1,0 +1,14 @@
+[Unit]
+Description=Content Factory: alert that %i failed
+# The timers fire every minute: one message per hour and unit is enough.
+StartLimitIntervalSec=3600
+StartLimitBurst=1
+
+[Service]
+Type=oneshot
+User=pavel
+Group=pavel
+# notify.py lives in ~/www, a bind mount of the same LUKS volume as /secure. If the whole volume is locked after a
+# boot, this unit is silent too; boot-alert.service of server-root reports that case.
+ExecStart=/usr/bin/python3 /Users/pavlopopravkin/www/server-root/scripts/steward/notify.py --now content-factory "YourHelp: юнит %i не отработал. Проверить: systemctl status %i, mountpoint /secure"
+TimeoutStartSec=60s

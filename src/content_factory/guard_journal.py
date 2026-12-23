@@ -143,6 +143,30 @@ def continues(row: sqlite3.Row) -> bool:
     return row["step"] == "finalize" and row["state"] == "published" and row["continuation"] in ("pending", "ready")
 
 
+def publisher_handoff_blocker(store: Store, tenant: str, channel_id: str) -> str | None:
+    """Unresolved journal evidence for this channel, read under the owner's writer lock."""
+    row = store.db.execute("""SELECT state FROM guard_attempt
+        WHERE tenant_slug=? AND channel_id=? AND state IN ('in_flight','unknown','partial') LIMIT 1""",
+                           (tenant, channel_id)).fetchone()
+    if row is not None:
+        return f"guard_attempt {row['state']}"
+    pending = store.db.execute("""SELECT 1 FROM guard_attempt a
+        WHERE a.tenant_slug=? AND a.channel_id=? AND a.state='published'
+          AND ((a.step='finalize' AND a.continuation IN ('pending','ready'))
+               OR (a.step='send' AND a.method='postPending'))
+          AND NOT EXISTS (SELECT 1 FROM guard_attempt f WHERE f.tenant_slug=a.tenant_slug
+              AND f.channel_id=a.channel_id AND f.slot_id=a.slot_id AND f.postiz_post_id=a.postiz_post_id
+              AND f.integration_id IS a.integration_id AND f.slot_version=a.slot_version AND f.rowid>a.rowid
+              AND f.step='finalize' AND f.state='published' AND f.continuation IS NULL) LIMIT 1""",
+                               (tenant, channel_id)).fetchone()
+    if pending is not None:
+        return "guard_attempt unfinished finalize"
+    old = store.db.execute("""SELECT state FROM attempt
+        WHERE tenant_slug=? AND channel_id=? AND state IN ('reserved','sent','unknown') LIMIT 1""",
+                           (tenant, channel_id)).fetchone()
+    return f"legacy attempt {old['state']}" if old is not None else None
+
+
 _LATE_EFFECT = """a.state='unknown' AND a.reported_at IS NOT NULL
     AND (a.superseded_by IS NOT NULL OR a.reported_at >= a.lease_until)"""
 

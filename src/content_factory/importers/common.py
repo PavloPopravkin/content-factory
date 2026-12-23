@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from ..config import Tenant
-from ..models import (ActivePublisher, Asset, AssetOrigin, Delivery, Kind, Part, Slot, State, TenantKind,
+from ..models import (ActivePublisher, Asset, AssetOrigin, ChannelContent, Delivery, Kind, Part, Slot, State, TenantKind,
                       imported_delivery_key)
 from ..storage import LegacyOwnershipError, Store, require_legacy_publishers
 
@@ -46,6 +46,8 @@ class Entry:
     media: list[str]
     receipts: dict[str, Receipt] = field(default_factory=dict)
     variants: dict[str, Any] = field(default_factory=dict)
+    # Channel token -> (own caption, own media sources, each a subset of `media`); None inherits. Planned entries only.
+    contents: dict[str, tuple[str | None, list[str] | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -55,6 +57,8 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     added: int = 0
     existing: int = 0
+    refreshed: int = 0
+    kept: dict[str, str] = field(default_factory=dict)  # slot ID -> why a refresh left it, or a part of it, as it was
 
     @property
     def published(self) -> int:
@@ -256,8 +260,12 @@ def legacy_slot(tenant: Tenant, importer: str, entry: Entry, channel_ids: dict[s
               meta={"legacy_id": entry.legacy_id, "legacy_importer": importer})
         for source in entry.media
     ]
+    by_source = {a.source: a.id for a in assets}
+    content = {channel_ids[token]: ChannelContent(
+        caption=caption, media_ids=None if media is None else [by_source[source] for source in media])
+        for token, (caption, media) in entry.contents.items()}
     slot = Slot(id=slot_id, tenant_slug=slug, at=entry.at, kind=entry.kind, caption=entry.caption,
-                channel_ids=list(channel_ids.values()), media_ids=[a.id for a in assets])
+                channel_ids=list(channel_ids.values()), media_ids=[a.id for a in assets], channel_content=content)
     return slot, assets
 
 
@@ -280,7 +288,8 @@ def read_channel_owners(path: Path, tenant: str) -> dict[str, ActivePublisher]:
 
 
 def process_report(tenant: Tenant, importer: str, report: Report, *, store: Store | None = None,
-                   owners: dict[str, ActivePublisher] | None = None) -> None:
+                   owners: dict[str, ActivePublisher] | None = None, refresh: bool = False) -> None:
+    """`refresh` also brings the text and media of already imported pending slots up to the plan."""
     preview_owners = {channel.id: channel.active_publisher for channel in tenant.channels}
     if owners is not None:
         preview_owners.update(owners)
@@ -307,6 +316,16 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
             continue
         slug = tenant.slug
         slot, assets = legacy_slot(tenant, importer, entry, channel_ids)
+        if refresh and not entry.receipts:
+            outcome = store.refresh_legacy_slot(slot, assets, importer=importer)
+            if outcome is not None:
+                changed, reason = outcome
+                report.existing += 1
+                report.refreshed += changed
+                if reason:
+                    report.kept[slot.id] = reason
+                accepted.append(entry)
+                continue
         deliveries = []
         for token, receipt in entry.receipts.items():
             channel_id = channel_ids[token]
@@ -332,9 +351,10 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
     # A run that wrote slots is recorded; re-applying the same snapshot leaves the database unchanged. A run that wrote
     # nothing is recorded only when no run of this importer is on record yet: an earlier run that saved its slots and
     # failed before this event must not leave the plan without a snapshot time forever.
-    if store is not None and (report.added or not store.db.execute(
+    if store is not None and (report.added or report.refreshed or not store.db.execute(
             "SELECT 1 FROM event_log WHERE tenant_slug=? AND event=? AND json_extract(details,'$.importer')=? LIMIT 1",
             (tenant.slug, IMPORT_RUN_EVENT, importer)).fetchone()):
         store.event(tenant.slug, IMPORT_RUN_EVENT, slot_id=None, details={
             "importer": importer, "total": report.total, "published": report.published, "planned": report.planned,
-            "skipped": sum(report.skipped.values()), "added": report.added, "existing": report.existing})
+            "skipped": sum(report.skipped.values()), "added": report.added, "existing": report.existing,
+            **({"refreshed": report.refreshed, "kept": len(report.kept)} if refresh else {})})
