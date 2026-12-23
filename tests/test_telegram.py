@@ -58,6 +58,7 @@ def test_caption_1024_stays_in_media(respx_mock, client, delivery, slot, tenant,
     route = respx_mock.post(BASE + "/sendPhoto").respond(200, json={"ok": True, "result": {"message_id": 1}})
     TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
     assert len(json.loads(route.calls[0].request.content)["caption"]) == 1024
+    assert set(route.calls[0].request.extensions["timeout"].values()) == {30}  # no file in the request
 
 
 def test_video_local_ffprobe_multipart(respx_mock, client, delivery, slot, tenant, tmp_path, video, monkeypatch):
@@ -76,6 +77,7 @@ def test_video_local_ffprobe_multipart(respx_mock, client, delivery, slot, tenan
     assert b'name="height"\r\n\r\n480' in body
     assert b'name="duration"\r\n\r\n4' in body
     assert b"fake-mp4" in body and result.parts[0].external_id == "7"
+    assert set(route.calls[0].request.extensions["timeout"].values()) == {300}
 
 
 def test_video_without_ffprobe(respx_mock, client, delivery, slot, tenant, tmp_path, video, monkeypatch):

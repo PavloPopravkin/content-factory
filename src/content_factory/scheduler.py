@@ -463,6 +463,11 @@ def _repair_terminal_postiz_deliveries(store: Store, tenant_slug: str) -> None:
 def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: Factory,
           client: httpx.Client, emit: Callable[[str], None], wire: Callable[[Publisher], None]) -> TickReport:
     report = TickReport()
+    slug, managed = YOURHELP_TGCAMP
+    if (slug == tenant.slug and any(c.id == managed and c.publisher == "dry" for c in tenant.channels)
+            and store.active_publisher(slug, managed) == ActivePublisher.FACTORY):
+        # The dry publisher records "published" without sending, and legacy would then skip the post too.
+        raise ValueError(f"channel {managed} is owned by the factory but its publisher is dry: nothing would be sent")
     # A process may have died at any point after its committed submitting fence.
     for delivery in store.deliveries(tenant.slug):
         if delivery.state == State.SUBMITTING:

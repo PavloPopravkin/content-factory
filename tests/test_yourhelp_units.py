@@ -6,7 +6,9 @@ import re
 
 import pytest
 
+from content_factory import cli
 from content_factory.health import HealthConfig
+from content_factory.publishers import telegram
 
 UNITS = Path(__file__).resolve().parents[1] / "deploy/yourhelp"
 COMMANDS = {"cf-yourhelp-tick": "tick --tenant yourhelp", "cf-yourhelp-health": "health run"}
@@ -39,6 +41,18 @@ def test_service_and_timer_templates(name, command):
     assert "Install" not in service  # only the timer is enabled
     assert re.fullmatch(r"\*-\*-\* \*:\*:\d\d", timer["Timer"]["OnCalendar"])
     assert timer["Install"]["WantedBy"] == "timers.target"
+
+
+def test_a_busy_tick_lock_is_the_only_failure_without_an_alert():
+    assert unit("cf-yourhelp-tick.service")["Service"].get("SuccessExitStatus") == str(getattr(cli, "TICK_BUSY", None))
+    assert "SuccessExitStatus" not in unit("cf-yourhelp-health.service")["Service"]
+
+
+def test_one_upload_fits_the_limit_of_the_tick_unit():
+    """A long text before the album, ffprobe, the wait for Telegram's answer. The rest is left for sending the bytes."""
+    limit = int(unit("cf-yourhelp-tick.service")["Service"]["TimeoutStartSec"].removesuffix("s"))
+    text_message, ffprobe = 30, 10
+    assert limit - (text_message + ffprobe + telegram.UPLOAD_TIMEOUT) >= 120
 
 
 def test_alert_unit_does_not_depend_on_the_factory_environment():

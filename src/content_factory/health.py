@@ -2,11 +2,13 @@
 
 The guard in the Postiz fork is fail-closed: when the factory is down, nothing is published, and nothing says so.
 This module is the "something says so". It runs once a minute from outside the factory process (`cf health run`,
-cron or a systemd timer) and checks four things:
+cron or a systemd timer) and checks five things:
 
 * `db`        the factory database opens read-only and holds the tables the factory needs;
 * `ticks`     every tenant's publish tick (`scheduler.tick`, table `service_beat`) started or ended in the last
               `max_tick_lag` (2 minutes, the plan's "silent for more than 2 minutes"), is not stuck, did not crash;
+* `media`     only for `yourhelp-tgcamp` owned by the factory: the local files of its slots of the next 24 hours exist, can
+              be read and are not over the 50 MB Telegram takes;
 * `guard_api` a fully signed probe of `POST /policy/admit` (`{"phase":"probe"}` under the `platform` key) is answered,
               signed back with the platform secret, and denied
               (an `allow` answer to the probe is a failure too: that would be a fail-open bug);
@@ -56,8 +58,9 @@ from .bot.dbutil import immediate, parse_stamp, stamp
 from .bot.outbox import FlushReport, Outbox
 from .bot.telegram_io import TelegramIO
 from .config import ShabbatLocation, Tenant
-from .models import SECRET_REF
-from .storage import LockedError, Store, lock_is_held, migration_files, utc_text
+from .models import SECRET_REF, ActivePublisher
+from .storage import LockedError, Store, YOURHELP_TGCAMP, lock_is_held, migration_files, utc_text
+from .yourhelp_handoff import media_problems
 
 log = logging.getLogger(__name__)
 
@@ -73,12 +76,14 @@ DENIAL_WINDOW = timedelta(hours=24)
 FUTURE_SKEW = timedelta(seconds=60)  # the policy API refuses calls that are further off than this, too
 # Failed runs in a row before a check opens an incident. Everything that means "nothing publishes" opens at once (the
 # plan wants the alert inside 2 minutes); a plain reachability probe of Postiz waits out a blip.
-FAIL_AFTER = {"db": 1, "ticks": 1, "guard_api": 1, "postiz": 3}
+FAIL_AFTER = {"db": 1, "ticks": 1, "media": 1, "guard_api": 1, "postiz": 3}
+MEDIA_AHEAD = timedelta(hours=24)  # time for a person to replace a file before its slot
 # What a person reads. Russian on purpose: the reader is Pavel. Details after it are short English facts from the check.
-LABEL = {"db": "база фабрики", "ticks": "tick планировщика", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
+LABEL = {"db": "база фабрики", "ticks": "tick планировщика", "media": "файлы постов канала табора", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
 CONSEQUENCE = {
     "db": "Пока база недоступна, guard Postiz отклоняет все посты.",
     "ticks": "Новые посты не уходят.",
+    "media": "Telegram не примет эти посты.",
     "guard_api": "Пока он не отвечает, guard Postiz отклоняет все посты.",
     "postiz": "Публикация через Postiz не пройдёт.",
 }
@@ -264,6 +269,19 @@ def check_ticks(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
     return CheckResult("ticks", Status.OK, f"{len(tenants)} tenant(s) ticking")
 
 
+def check_media(db: sqlite3.Connection | None, now: datetime) -> CheckResult:
+    """The same file check the handoff makes. While legacy owns the channel its own sender prepares the files."""
+    if db is None:
+        return CheckResult("media", Status.SKIPPED, "factory database unreadable, see db")
+    owner = db.execute("SELECT active_publisher FROM channel WHERE tenant_slug=? AND id=?", YOURHELP_TGCAMP).fetchone()
+    if owner is None or owner[0] != ActivePublisher.FACTORY:
+        return CheckResult("media", Status.OK, f"{YOURHELP_TGCAMP[1]} is not owned by the factory")
+    problems = media_problems(db, now, now + MEDIA_AHEAD)
+    if problems:
+        return CheckResult("media", Status.FAIL, f"slots of the next 24 h, {'; '.join(problems)}")
+    return CheckResult("media", Status.OK, "local files of the next 24 h can be sent")
+
+
 def check_guard_api(client: httpx.Client, url: str, secret: str, now: datetime, timeout: float) -> CheckResult:
     """The probe is a real signed admit call under the platform key (docs/guard-contract.md "Probe"), so it covers
     what the guard needs: network, the platform secret in both directions, clock skew under 60 s, a writable migrated
@@ -346,6 +364,8 @@ def evaluate(config: HealthConfig, *, client: httpx.Client, clock: Callable[[], 
         results.append(guarded("ticks", lambda: check_ticks(
             db, config.tenants, now, max_lag=config.max_tick_lag, stuck_after=config.stuck_tick,
             lock_held=lambda: lock_is_held(config.factory_db))))
+        if any((t.slug, c.id) == YOURHELP_TGCAMP for t in config.tenants for c in t.channels):
+            results.append(guarded("media", lambda: check_media(db, now)))
         if config.uses_postiz:
             results.append(guarded("guard_api", lambda: check_guard_api(
                 client, config.policy_url or "", config.policy_secret or "", now, config.probe_timeout_s)))

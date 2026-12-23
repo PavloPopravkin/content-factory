@@ -286,15 +286,19 @@ def test_upgrade_001_keeps_journal_and_foreign_keys(tmp_path, tenant, slot):
             db.db.execute('INSERT INTO slot VALUES(?,?,?,?,?,?,?,?)',
                           (slot.id, tenant.slug, slot.at.isoformat(), 'post', slot.caption, 1, 1, 0))
             db.db.execute('INSERT INTO slot_channel VALUES(?,?,?)', (tenant.slug, slot.id, slot.channel_ids[0]))
-        delivery = db.begin_delivery(slot, slot.channel_ids[0], at=slot.at)
-        from content_factory.models import Part
-        db.checkpoint(delivery, Result(state=State.PUBLISHED, parts=[Part(
-            tenant_slug=tenant.slug, delivery_id=delivery.id, kind='message', external_id='42')]))
+            # The delivery is written as the 001 release wrote it: today's code reads tables of later migrations.
+            key = (tenant.slug, slot.id, slot.channel_ids[0])
+            db.db.execute('INSERT INTO delivery VALUES(?,?,?,?,?,?,?,?,?,?)',
+                          ('old-delivery', *key, 'published', 1, '{}', None, ':'.join(key), slot.at.isoformat()))
+            db.db.execute('INSERT INTO part VALUES(?,?,?,?,?,?)',
+                          ('old-part', tenant.slug, 'old-delivery', 'message', '42', None))
+            db.db.execute('INSERT INTO event_log VALUES(?,?,?,?,?,?,?)',
+                          ('old-event', tenant.slug, slot.id, 'old-delivery', slot.at.isoformat(), 'delivery_started', '{}'))
         events = db.db.execute('SELECT * FROM event_log').fetchall()
         db.migrate()
         db.migrate()
         assert db.deliveries(tenant.slug)[0].state == State.PUBLISHED
-        assert db.parts(tenant.slug, delivery.id)[0].external_id == '42'
+        assert db.parts(tenant.slug, 'old-delivery')[0].external_id == '42'
         assert db.db.execute('SELECT * FROM event_log').fetchall() == events
         assert db.get_slot(tenant.slug, slot.id).approved_version is None
         assert not db.db.execute('PRAGMA foreign_key_check').fetchall()

@@ -37,7 +37,7 @@
 
 1. Подготовить рабочую SQLite с миграциями 018, 019 и 020 и каналом `yourhelp-tgcamp`. Проверить, что есть `.slots.lock`, `.queue.lock` и замок тика рядом с базой.
 2. Положить `/root/compute/yourhelp-autopost/.tgcamp-handoff.json`: `{"cf_db": "<абсолютный путь базы>", "legacy_root": "/root/compute/yourhelp-autopost"}`. Владелец root, режим 0644 или 0640 с группой фабрики. Запись группе и остальным запрещена. Симлинк не принимается. Старый код этот файл не читает.
-3. Права пользователя команды: проход по всем родительским каталогам (включая `/root`), чтение конфига, `slots.json`, `slots-state.json`, `queue.json`, `posted.jsonl` и обоих замков legacy, запись в базу и её каталог. Крон и загрузчик читают базу от root. В рабочей оболочке оператора закрепить путь конфига в `CF_YOURHELP_HANDOFF_CONFIG`.
+3. Права пользователя команды: проход по всем родительским каталогам (включая `/root`), чтение конфига, `slots.json`, `slots-state.json`, `queue.json`, `posted.jsonl` и обоих замков legacy, запись в базу и её каталог. Крон и загрузчик читают базу от root. В рабочей оболочке оператора закрепить путь конфига в `CF_YOURHELP_HANDOFF_CONFIG`, а `CF_DB` и `CF_TENANTS_ROOT` задать теми же, что в `tick.env`. Без `CF_TENANTS_ROOT` импорт возьмёт `tenants` из текущего каталога, где у канала стоит `dry`, и запишет `dry` в рабочую базу.
 4. Preflight до патча: права и inode, `stat -Lc '%U %a %d:%i %n'` для конфига, базы и трёх замков из всех трёх контекстов запуска. Значения device и inode совпадают.
 5. Под `flock` на `.slots.lock` положить `delivery.py`, `autopost.py`, `slots.py`. Потом `intake/push-slots.sh` в каноне. Sudoers разрешает `sudo -n env ... python3`.
 6. Preflight после патча, только чтение: `sudo -n python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import delivery; print(delivery.tgcamp_database(sys.argv[1] + "/.slots.lock"))' /root/compute/yourhelp-autopost` печатает путь рабочей базы. Команда проверяет конфиг. Канал и миграции проверяет пункт 1.
@@ -46,8 +46,11 @@
    - `cf tenant validate "$CF_TENANTS_ROOT/yourhelp/tenant.yaml"`, затем один тик через юнит из `deploy/yourhelp/README.md`: он переносит настройку в базу.
    - Сверка: `sqlite3 "file:$CF_DB?mode=ro" "SELECT json_extract(config,'$.publisher'), json_extract(config,'$.external_id'), json_extract(config,'$.secret_ref'), active_publisher FROM channel WHERE id='yourhelp-tgcamp'"`.
    - Передача на `factory` отказывает до записи, если в базе `dry`, пустой `external_id` или пустой `secret_ref`. Сам токен и ID канала она не проверяет. Откат на legacy этой проверки не делает.
-8. Команду передачи запускать только после патча: старый legacy не читает владельца.
-9. Выпуск фабрики откатывать лишь после передачи канала на `legacy_yourhelp` новым кодом: старый тик не читает границу и исключения и при владельце `factory` повторно отправит слот, который уже отправил legacy.
+8. Команду передачи запускать только после патча: старый legacy не читает владельца. В день передачи, прямо перед ней, пока каналы у legacy, взять свежий план: `cf --db "$CF_DB" import yourhelp --tenant yourhelp --source /root/compute/yourhelp-autopost/slots.json --media-root /root/compute/yourhelp-autopost --apply --refresh-pending`.
+   - Ключ добавляет новые слоты и обновляет текст и медиа у слотов без доставок. Строка `kept slot <id>: <причина>` значит, что слот или его время не изменились. Время меняет `cf slot move`. При другом виде или каналах слот отменить в фабрике или вернуть прежнюю строку плана.
+   - Передача на `factory` сама сверяет каждый общий слот с планом: время, вид, текст, медиа, удержание `ask`. При расхождении она отказывает и печатает ID слотов и поля без текста.
+   - Она отказывает и при непригодном локальном файле: нет файла, не читается, больше 50 МБ. Legacy сжимает такой рилс сам, фабрика нет. Файл сжать до 50 МБ под тем же именем.
+9. Выпуск фабрики откатывать лишь после передачи канала на `legacy_yourhelp` новым кодом: старый тик не читает границу и исключения и при владельце `factory` повторно отправит слот, который уже отправил legacy. На старом выпуске `cf import yourhelp` не запускать: он добавит слоты без текста и медиа каналов. После возврата нового выпуска их исправит только `--refresh-pending`.
 
 Пока записи передачи в SQLite нет, загрузчик ставит любой план верной формы под замком.
 
@@ -61,12 +64,12 @@ cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost
 
 ### Новые слоты после передачи
 
-Команды `cf import-autopost` нет. ID слотов legacy совпадают с ID из `cf import yourhelp`. Этот импорт при владельце legacy добавляет новые записи и не обновляет существующий ID. Автоматической синхронизации нет: пока строку не импортировали, tgcamp по ней не выйдет. Через 3 часа после времени слота окно закрывается.
+Команды `cf import-autopost` нет. ID слотов legacy совпадают с ID из `cf import yourhelp`. Этот импорт при владельце legacy добавляет новые записи. Существующий ID он обновляет только с ключом `--refresh-pending`. Автоматической синхронизации нет: пока строку не импортировали, tgcamp по ней не выйдет. Через 3 часа после времени слота окно закрывается.
 
 Порядок первой недели, когда в плане появились новые строки tgcamp:
 
 1. Откат командой выше. `NEXT_SLOT` - ближайший ожидающий слот A, который есть в обоих планах. Строка раньше A или в то же время, которой нет в SQLite, откат остановит: её убрать из плана или ждать 3 часа после её времени.
-2. Импорт: `cf import yourhelp --tenant yourhelp --source <канон>/slots.json --media-root /root/compute/yourhelp-autopost --apply --db "$CF_DB"`. При владельце `factory` он новые строки tgcamp пропускает.
+2. Импорт: `cf import yourhelp --tenant yourhelp --source <канон>/slots.json --media-root /root/compute/yourhelp-autopost --apply --refresh-pending --db "$CF_DB"`. При владельце `factory` он новые строки tgcamp пропускает.
 3. Дождаться, пока legacy отправит слот A. Граница идёт только вперёд, поэтому передать обратно с самим A нельзя.
 4. Передача со следующим ожидающим слотом B: та же команда, `--next-slot <B> --expected legacy_yourhelp --to factory`. Строк `pending only in legacy` в выводе быть не должно.
 
@@ -80,7 +83,7 @@ cf --db "$CF_DB" delivery-resolve "$SLOT" --tenant yourhelp --channel yourhelp-t
 ```
 
 - `--message-id` повторить для каждого сообщения альбома. ID - последнее число в ссылке на сообщение.
-- Команда только записывает исход и аудит `delivery_resolved`. Она работает для `unknown` прямого Telegram-издателя. При занятом замке тика повторить.
+- Команда только записывает исход и аудит `delivery_resolved`. Она работает для `unknown` прямого Telegram-издателя. Импортированную доставку legacy она не закрывает. При занятом замке тика повторить.
 - Если Telegram уже вернул часть ID, "не опубликовано" не принимается: закрыть как `published` и перечислить все ID.
 - После `not-published` доставка становится `failed`: ни фабрика, ни legacy этот пост сами не отправят. Нужен пост - публиковать вручную.
 

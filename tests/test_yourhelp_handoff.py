@@ -31,7 +31,8 @@ from content_factory.admission import ReserveRequest, StepRequest, decide, decid
 from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.importers.common import process_report
 from content_factory.importers.yourhelp import read_yourhelp
-from content_factory.models import ActivePublisher, Part, Result, Slot, State, TenantKind
+from content_factory.models import (ActivePublisher, Part, Result, Slot, State, TenantKind,
+                                    imported_delivery_key)
 from content_factory.scheduler import tick
 from content_factory.storage import Store, lock_file, utc_text
 from guardkit import KEYS, ORG, ORG_KEY, SECRET, build_world
@@ -1884,6 +1885,149 @@ def test_after_not_published_neither_side_sends_the_post(rehearsal, legacy_modul
     slots.main()
     assert not [key for key in transport if key[1] == lost.caption]
     assert transport["legacy", next_slot.caption] == 1  # legacy does send, it only leaves the closed post alone
+
+
+@pytest.fixture
+def legacy_owned(rehearsal):
+    """Legacy owns the channel and has sent its slot; the returned call gives the next slot to the factory."""
+    clock, tenant, root, target, _, _, next_slot, final = rehearsal
+    tenant.kind = TenantKind.CHARITY
+    assert run_handoff(target, root, next_slot).exit_code == 0
+    write_json(root / "slots-state.json", {next_slot.caption: {"result": {"tgcamp": "receipt"}}})
+    clock.at = next_slot.at
+    (root / "reels").mkdir()
+    (root / "reels/r1.mp4").write_bytes(b"synthetic reel")
+    return lambda: run_handoff(target, root, final, expected=LEGACY, owner=FACTORY)
+
+
+def plan_row(root, ident, row):
+    """Put this tgcamp row into the legacy plan instead of the one with the same ID."""
+    plan = [item for item in json.loads((root / "slots.json").read_text()) if item["id"] != ident]
+    write_json(root / "slots.json", [*plan, {"id": ident, "channels": ["tgcamp"], **row}])
+
+
+def import_plan(rehearsal, **options):
+    clock, tenant, root, target, *_ = rehearsal
+    report = read_yourhelp(root / "slots.json", now=clock.at)
+    with Store(target) as store:
+        process_report(tenant, "yourhelp", report, store=store, **options)
+    return report
+
+
+PHOTOS = {"at": "2026-12-21T16:00:00", "kind": "photos", "urls": [CDN + "1.jpg", CDN + "2.jpg"], "caption": "Shared words"}
+REEL = {"at": "2026-12-21T16:00:00", "kind": "reel", "file": "reels/r1.mp4", "urls": [CDN + "r1.mp4"],
+        "caption": "Shared words", "tg_caption": "Telegram words"}
+
+
+@pytest.mark.parametrize(("row", "change", "field"), [
+    (PHOTOS, {"caption": "Changed words"}, "text"), (PHOTOS, {"tg_caption": "Changed words"}, "text"),
+    (REEL, {"tg_caption": "Changed words"}, "text"), (REEL, {"file": "reels/r2.mp4"}, "media"),
+    (PHOTOS, {"urls": PHOTOS["urls"][::-1]}, "media"), (PHOTOS, {"tg_urls": [CDN + "3.jpg"]}, "media"),
+    (PHOTOS, {"kind": "story"}, "kind"), (PHOTOS, {"at": "2026-12-21T16:05:00"}, "time"),
+    (PHOTOS, {"ask": True}, "held for approval"), (PHOTOS, {"kind": "poll"}, "unreadable plan row"),
+])
+def test_factory_takes_the_channel_only_with_the_content_of_the_legacy_plan(rehearsal, legacy_owned, row, change, field):
+    _, _, root, target, *_ = rehearsal
+    plan_row(root, "later", row)
+    assert import_plan(rehearsal).added == 1
+    later, _ = scheduled("later", AT)
+    plan_row(root, "later", row | change)
+    before = db_dump(target)
+    result = legacy_owned()
+    assert result.exit_code == 1 and f"{later.id}: {field}" in result.output, result.output
+    assert "words" not in result.output and "media.test" not in result.output
+    assert db_dump(target) == before
+    plan_row(root, "later", row)
+    result = legacy_owned()
+    assert result.exit_code == 0, result.output
+
+
+def test_the_boundary_slot_is_compared_and_a_refresh_lets_the_handoff_through(rehearsal, legacy_owned):
+    _, _, root, target, _, _, _, final = rehearsal
+    [row] = [item for item in json.loads((root / "slots.json").read_text()) if item["id"] == final.caption]
+    plan_row(root, final.caption, row | {"caption": "Changed words", "urls": [CDN + "1.jpg"]})
+    result = legacy_owned()
+    assert result.exit_code == 1 and f"{final.id}: text, media" in result.output, result.output
+    assert "--refresh-pending" in result.output
+    report = import_plan(rehearsal, refresh=True)
+    assert (report.added, report.refreshed) == (0, 1), report
+    result = legacy_owned()
+    assert result.exit_code == 0, result.output
+    with Store(target) as store:
+        assert store.get_slot("yourhelp", final.id).caption == "Changed words"
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("missing", "missing"), ("directory", "not a file"), ("unreadable", "unreadable"), ("too big", "over 50 MB"),
+    (None, None)])
+def test_factory_takes_the_channel_only_with_sendable_files(rehearsal, legacy_owned, fault, reason):
+    _, _, root, target, *_ = rehearsal
+    plan_row(root, "later", REEL)
+    assert import_plan(rehearsal).added == 1
+    later, _ = scheduled("later", AT)
+    file = root / "reels/r1.mp4"
+    if fault in ("missing", "directory"):
+        file.unlink()
+        if fault == "directory":
+            file.mkdir()
+    elif fault == "unreadable":
+        file.chmod(0)
+    else:
+        with file.open("wb") as sparse:
+            sparse.truncate(50 * 1024 * 1024 + (fault == "too big"))
+    before = db_dump(target)
+    result = legacy_owned()
+    if fault is None:
+        assert result.exit_code == 0, result.output
+        return
+    assert result.exit_code == 1 and f"{later.id}: {reason}" in result.output, result.output
+    assert db_dump(target) == before
+
+
+def test_a_file_this_channel_does_not_send_does_not_block(rehearsal, legacy_owned):
+    _, _, root, *_ = rehearsal
+    plan_row(root, "later", PHOTOS | {"file": "reels/absent.mp4"})
+    assert import_plan(rehearsal).added == 1
+    result = legacy_owned()
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("state", [None, "submitting", "accepted", "unknown", "deferred"])
+def test_tick_refuses_a_factory_channel_with_a_dry_publisher(rehearsal, state):
+    clock, tenant, root, target, first, _, next_slot, _ = rehearsal
+    clock.at = first.at
+    with Store(target) as store:
+        if state:
+            set_delivery(store, first, state)
+            with store.db:  # the dry publisher would call such a delivery published
+                store.db.execute("UPDATE delivery SET external_ids=?", (json.dumps({"dry_id": "synthetic"}),))
+        before = store.deliveries("yourhelp")
+        tenant.channel(TARGET).publisher = "dry"
+        with pytest.raises(ValueError, match="yourhelp-tgcamp.*factory.*dry"):
+            tick(store, tenant, clock=clock.now, decision_clock=clock.now)
+        assert store.deliveries("yourhelp") == before
+        assert store.db.execute("SELECT error FROM service_beat").fetchone()[0] == "ValueError"
+    if state:
+        return
+    clock.at = AT
+    assert run_handoff(target, root, next_slot).exit_code == 0
+    with Store(target) as store:  # a rehearsal or a shadow run: legacy owns the channel
+        tick(store, tenant, clock=clock.now, decision_clock=clock.now)
+        assert not store.deliveries("yourhelp")
+
+
+@pytest.mark.parametrize("outcome", [PUBLISHED, NOT_PUBLISHED])
+def test_an_imported_legacy_delivery_is_not_closed_by_hand(rehearsal, outcome):
+    _, _, _, target, first, *_ = rehearsal
+    with Store(target) as store:
+        set_delivery(store, first, "unknown")
+        with store.db:
+            store.db.execute("UPDATE delivery SET delivery_key=?",
+                             (imported_delivery_key("yourhelp", first.id, TARGET),))
+    before = db_dump(target)
+    result = resolve(target, first, *outcome)
+    assert result.exit_code == 1 and "imported from legacy" in result.output, result.output
+    assert db_dump(target) == before
 
 
 def test_default_run_keeps_its_temporary_files_inside_the_checkout(pytestconfig):

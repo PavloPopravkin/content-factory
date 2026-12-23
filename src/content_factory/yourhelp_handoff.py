@@ -1,20 +1,23 @@
 """Read the legacy plan and receipts while the operator holds both legacy flocks."""
+from collections.abc import Collection
 from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from .config import Schedule
 from .models import Slot
-from .storage import Store, utc_text
+from .storage import Store, YOURHELP_TGCAMP, utc_text
 
 KYIV = ZoneInfo("Europe/Kyiv")
 LEGACY_LATENESS = timedelta(hours=3)
 CONFIG_NAME = ".tgcamp-handoff.json"
+TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024  # Bot API limit for a sent file, the same number as in the legacy slots.py
 MANUAL_ID = re.compile(r"(?:^|[-_ ])ND[-_ ]?0?(?:8|9|15)(?!\d)", re.IGNORECASE)
 
 
@@ -203,8 +206,9 @@ def check_legacy(root: Path, slot: Slot, *, require_plan: bool) -> tuple[
 
 def check_pending_slots(store: Store, slot: Slot, channel: str,
                         legacy: dict[str, tuple[datetime, str | None]], legacy_closed: set[str],
-                        now: datetime) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Reject disputed work, then return the rows held back and the later pending rows only one plan knows."""
+                        now: datetime) -> tuple[list[dict[str, str]], list[dict[str, str]], list[str]]:
+    """Reject disputed work, then return the rows held back, the later pending rows only one plan knows and the IDs,
+    the boundary slot included, that both plans hold for sending."""
     tenant = slot.tenant_slug
     config = store.db.execute("SELECT config FROM tenant WHERE tenant_slug=?", (tenant,)).fetchone()[0]
     lateness = timedelta(minutes=Schedule.model_validate(json.loads(config)["schedule"]).max_lateness_minutes)
@@ -232,9 +236,11 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
             reason = "terminal"
         factory[ident] = (datetime.fromisoformat(row["at"]), reason)
 
-    held, unmatched = [], []
+    held, unmatched, shared = [], [], []
     for ident in sorted(factory.keys() | legacy.keys()):
         if ident == slot.id:
+            if ident in legacy:
+                shared.append(ident)
             continue
         candidates = []
         factory_row, legacy_row = factory.get(ident), legacy.get(ident)
@@ -249,6 +255,8 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
             source, at, reason, _ = candidates[0]
             if len(candidates) == 1 and not reason and ident not in excluded:
                 unmatched.append({"slot_id": ident, "source": source, "at": utc_text(at)})
+            elif len(candidates) == 2 and not factory_reason and ident not in excluded:
+                shared.append(ident)
             continue
         for source, at, reason, limit in candidates:
             timestamp = utc_text(at)
@@ -267,4 +275,85 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
                 state = "due" if at <= now else "future"
                 raise ValueError(f"{source} tgcamp pending {state} slot {ident} at {timestamp} must be resolved first")
             held.append({"slot_id": ident, "source": source, "at": timestamp, "reason": reason})
-    return held, unmatched
+    return held, unmatched, shared
+
+
+def check_shared_content(store: Store, root: Path, channel: str, shared: list[str],
+                         legacy: dict[str, tuple[datetime, str | None]]) -> None:
+    """Refuse when the factory would send a slot of both plans otherwise than the plan says. Names no content."""
+    from .importers.yourhelp import planned_entry  # the importers read this package's storage
+
+    plan = {_slot_id(row["id"]): row for row in _read(root / "slots.json", list) if "tgcamp" in row["channels"]}
+    problems = []
+    for ident in shared:
+        slot = store.get_slot(YOURHELP_TGCAMP[0], ident).for_channel(channel)
+        try:
+            entry = planned_entry(plan[ident], root)
+        except (ValueError, TypeError, AttributeError):
+            problems.append(f"{ident}: unreadable plan row")
+            continue
+        text, media = entry.contents.get("tgcamp", (None, None))
+        text, media = entry.caption if text is None else text, entry.media if media is None else media
+        differs = {"time": slot.at != entry.at, "kind": slot.kind != entry.kind, "text": slot.caption != text,
+                   "media": [_location(asset.source) for asset in store.media(slot)] != [_location(m) for m in media],
+                   "held for approval": legacy[ident][1] == "manual"}
+        if any(differs.values()):
+            problems.append(f"{ident}: {', '.join(name for name, differ in differs.items() if differ)}")
+    if problems:
+        raise ValueError(f"tgcamp slots differ from the legacy plan: {'; '.join(problems)}. For text and media run "
+                         "`cf import yourhelp --apply --refresh-pending`, then repeat the handoff")
+
+
+def _location(source: str) -> str:
+    return source if source.startswith(("http://", "https://")) else os.path.realpath(source)
+
+
+def _file_problem(source: str) -> str | None:
+    try:
+        info = os.stat(source)
+        if not stat.S_ISREG(info.st_mode):
+            return "not a file"
+        if info.st_size > TELEGRAM_UPLOAD_LIMIT:
+            return "over 50 MB"
+        with open(source, "rb") as file:
+            file.read(1)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return None
+
+
+def media_problems(db: sqlite3.Connection, start: datetime, end: datetime | None = None, *,
+                   skip: Collection[str] = ()) -> list[str]:
+    """Local files Telegram would not get for the pending tgcamp slots of this time: "slot ID: reasons"."""
+    problems: dict[str, list[str]] = {}
+    for ident, source in db.execute("""SELECT s.id, json_extract(a.data,'$.source')
+            FROM slot_channel sc JOIN slot s ON s.tenant_slug=sc.tenant_slug AND s.id=sc.slot_id
+            LEFT JOIN slot_channel_content c ON c.tenant_slug=sc.tenant_slug AND c.slot_id=sc.slot_id
+                AND c.channel_id=sc.channel_id
+            JOIN (SELECT tenant_slug,slot_id,NULL AS channel_id,asset_id,position FROM slot_asset
+                  UNION ALL SELECT tenant_slug,slot_id,channel_id,asset_id,position FROM slot_channel_asset) m
+                ON m.tenant_slug=sc.tenant_slug AND m.slot_id=sc.slot_id
+                AND m.channel_id IS CASE WHEN c.own_media THEN sc.channel_id END
+            JOIN asset a ON a.tenant_slug=m.tenant_slug AND a.id=m.asset_id
+            WHERE sc.tenant_slug=? AND sc.channel_id=? AND s.at>=? AND (? IS NULL OR s.at<=?)
+                AND NOT s.cancelled AND NOT s.missed
+                AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=sc.tenant_slug AND d.slot_id=sc.slot_id
+                    AND d.channel_id=sc.channel_id AND d.state<>'deferred')
+                AND NOT EXISTS (SELECT 1 FROM publisher_handoff_excluded e WHERE e.tenant_slug=sc.tenant_slug
+                    AND e.slot_id=sc.slot_id AND e.channel_id=sc.channel_id)
+            ORDER BY s.at, s.id, m.position""",
+                                    (*YOURHELP_TGCAMP, utc_text(start), *[end and utc_text(end)] * 2)):
+        if ident in skip or source.startswith(("http://", "https://")):
+            continue
+        reason = _file_problem(source)
+        if reason and reason not in problems.setdefault(ident, []):
+            problems[ident].append(reason)
+    return [f"{ident}: {', '.join(reasons)}" for ident, reasons in problems.items() if reasons]
+
+
+def check_media(db: sqlite3.Connection, start: datetime, *, skip: Collection[str]) -> None:
+    problems = media_problems(db, start, skip=skip)
+    if problems:
+        raise ValueError(f"Telegram would not get the media files of tgcamp slots: {'; '.join(problems)}")

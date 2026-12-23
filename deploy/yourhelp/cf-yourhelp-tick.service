@@ -15,6 +15,8 @@ ExecStart=/usr/bin/env ${CF_BIN} tick --tenant yourhelp
 # A killed send becomes `unknown` on the next tick and is never repeated.
 TimeoutStartSec=480s
 TimeoutStopSec=20s
+# Another process holds the database lock; the next minute tries again. The watchdog reports a lock that stays busy.
+SuccessExitStatus=75
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

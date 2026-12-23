@@ -171,6 +171,13 @@ def _contents(row: dict, entry: Entry, parent: Path) -> dict[str, tuple[str | No
     return contents
 
 
+def planned_entry(row: dict, parent: Path) -> Entry:
+    """What the import makes of a plan row nobody has sent yet."""
+    entry = entry_from_plan(row, parent, KYIV, _media(row, {}), {})
+    entry.contents = _contents(row, entry, parent)
+    return entry
+
+
 def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path: Path | None = None,
                   now: datetime | None = None, media_root: Path | None = None,
                   for_match: bool = False) -> YourHelpReport:
@@ -262,9 +269,9 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
                 if time_at(row.get("at"), KYIV) <= now:
                     report.skipped["past plan entry without a publication receipt"] += 1
                     continue
-            entry = entry_from_plan(row, media_root or source.parent, KYIV, _media(row, receipts), receipts)
-            if not receipts:
-                entry.contents = _contents(row, entry, media_root or source.parent)
+            parent = media_root or source.parent
+            entry = (entry_from_plan(row, parent, KYIV, _media(row, receipts), receipts) if receipts
+                     else planned_entry(row, parent))
             entry.variants = {key: row[key] for key in ("tg_caption", "fb_feed_video") if key in row}
             if "tg_urls" in row and (not receipts or "tgcamp" in receipts or "tg" in receipts):
                 entry.variants["tg_urls"] = row["tg_urls"]

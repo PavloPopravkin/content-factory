@@ -167,6 +167,70 @@ def test_yourhelp_reel_gives_every_channel_what_legacy_would_send(tmp_path, monk
         assert store.slots("yourhelp") == [slot]
 
 
+def test_yourhelp_refresh_pending_takes_text_and_media_from_the_plan(tmp_path, monkeypatch):
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    make_tenant(tmp_path / "tenants", "yourhelp", "yourhelp")
+    one, two, three = (f"https://example.test/{n}.jpg" for n in range(3))
+    row = {"at": "2026-12-15T12:00", "kind": "photos", "channels": ["fb", "tgcamp"], "urls": [one],
+           "caption": "Shared words", "tg_caption": "Telegram words"}
+    names = ("changed", "same", "delivered", "cancelled", "other kind", "moved")
+    source = write_json(tmp_path / "slots.json", [row | {"id": name} for name in names])
+    assert "added=6" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    db = tmp_path / "db/factory.sqlite3"
+    with Store(db) as store:
+        ids = {json.loads(details)["legacy_id"]: slot_id for slot_id, details in store.db.execute(
+            "SELECT slot_id, details FROM event_log WHERE event='legacy_slot_imported'")}
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='factory'")
+            store.db.execute("UPDATE slot SET approved_version=1, approved_hash='synthetic'")
+        store.begin_delivery(store.get_slot("yourhelp", ids["delivered"]), "yourhelp-fb")
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='legacy_yourhelp'")
+        store.cancel("yourhelp", ids["cancelled"])
+        before = {name: store.get_slot("yourhelp", ident) for name, ident in ids.items()}
+        assert before["changed"].approved_version == 1
+    new = row | {"caption": "Later shared", "tg_caption": "Later telegram", "urls": [two, one], "tg_urls": [three]}
+    write_json(source, [new | {"id": "changed"}, row | {"id": "same"}, new | {"id": "delivered"},
+                        new | {"id": "cancelled"}, new | {"id": "other kind", "kind": "story"},
+                        new | {"id": "moved", "at": "2026-12-15T13:00"}, row | {"id": "new"}])
+    refused = RUNNER.invoke(app, ["--tenants-root", str(tmp_path / "tenants"), "import", "yourhelp", "--tenant",
+                                  "yourhelp", "--source", str(source), "--db", str(db), "--refresh-pending"])
+    assert refused.exit_code == 1 and "--apply" in refused.output, refused.output
+
+    output = invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply", "--refresh-pending")
+    assert "added=1 existing=6 refreshed=2" in output, output
+    for name, reason in (("delivered", "delivery"), ("cancelled", "cancelled"), ("other kind", "kind"),
+                         ("moved", "time")):
+        assert any(ids[name] in line and reason in line for line in output.splitlines()), (name, output)
+    assert ids["changed"] not in output and ids["same"] not in output and "Later" not in output
+    with Store(db) as store:
+        after = {name: store.get_slot("yourhelp", ident) for name, ident in ids.items()}
+        for name in ("same", "delivered", "cancelled", "other kind"):
+            assert after[name] == before[name], name
+        for name in ("changed", "moved"):
+            slot = after[name]
+            assert (slot.version, slot.approved_version, slot.at) == (2, None, before[name].at)
+            sent = {}
+            for channel in slot.channel_ids:
+                own = slot.for_channel(channel)
+                sent[channel] = (own.caption, [asset.source for asset in store.media(own)])
+            assert sent == {"yourhelp-fb": ("Later shared", [two, one]), "yourhelp-tgcamp": ("Later telegram", [three])}
+        events = store.db.execute(
+            "SELECT slot_id, details FROM event_log WHERE event='legacy_slot_refreshed'").fetchall()
+        assert {event[0] for event in events} == {ids["changed"], ids["moved"]}
+        assert not any("Later" in event[1] for event in events)
+        assert not list(store.db.execute("PRAGMA foreign_key_check"))
+        # A slot with a channel the factory owns belongs to the factory: the plan no longer changes it.
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='factory' WHERE id='yourhelp-tgcamp'")
+    write_json(source, [row | {"id": "changed"}])
+    output = invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply", "--refresh-pending")
+    assert "refreshed=0" in output, output
+    assert any(ids["changed"] in line and "owned by factory" in line for line in output.splitlines()), output
+    with Store(db) as store:
+        assert store.get_slot("yourhelp", ids["changed"]) == after["changed"]
+
+
 def test_yourhelp_history_keeps_one_shared_content(tmp_path):
     """A row with a receipt records what went out: no channel content, the same slot as before migration 020."""
     source = write_json(tmp_path / "slots.json", [

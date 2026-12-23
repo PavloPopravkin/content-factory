@@ -18,7 +18,7 @@ from pydantic import AwareDatetime
 
 from .config import Tenant
 from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, ChannelContent, Delivery, Member, Model, Part, Result,
-                     Role, Slot, State, new_id)
+                     Role, Slot, State, is_imported_delivery_key, new_id)
 
 HASH_VERSION = 2
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}")
@@ -403,7 +403,7 @@ class Store:
 
     def _handoff_slot(self, tenant: str, channel_id: str, slot_id: str, owner: ActivePublisher,
                       root: Path) -> dict[str, Any]:
-        from .yourhelp_handoff import check_legacy, check_pending_slots
+        from .yourhelp_handoff import check_legacy, check_media, check_pending_slots, check_shared_content
 
         slot = self.get_slot(tenant, slot_id)
         at = utc_text(slot.at)
@@ -422,7 +422,10 @@ class Store:
         if slot.at <= now:
             raise ValueError("next slot must be in the future at handoff")
         legacy, legacy_closed = check_legacy(root, slot, require_plan=owner == ActivePublisher.LEGACY_YOURHELP)
-        held, unmatched = check_pending_slots(self, slot, channel_id, legacy, legacy_closed, now)
+        held, unmatched, shared = check_pending_slots(self, slot, channel_id, legacy, legacy_closed, now)
+        if owner == ActivePublisher.FACTORY:
+            check_shared_content(self, root, channel_id, shared, legacy)
+            check_media(self.db, slot.at, skip={item["slot_id"] for item in held})
         self.db.execute("""INSERT INTO publisher_handoff VALUES(?,?,?,?)
             ON CONFLICT(tenant_slug,channel_id) DO UPDATE SET next_slot_id=excluded.next_slot_id,
                 starts_at=excluded.starts_at""", (tenant, channel_id, slot_id, at))
@@ -646,6 +649,43 @@ class Store:
                 self._event(tenant, "legacy_approval_imported", slot_id=slot.id,
                             details={"actor": actor, "via": Via.IMPORT, "reason": "legacy approval"})
         return True
+
+    def refresh_legacy_slot(self, slot: Slot, assets: list[Asset], *, importer: str) -> tuple[bool, str | None] | None:
+        """Give an imported pending slot the text and media of the current legacy plan: a new version, no approval.
+
+        Returns None for a slot that is not imported yet, else whether it changed and what kept it as it was."""
+        tenant = slot.tenant_slug
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute("SELECT 1 FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot.id)).fetchone():
+                return None
+            saved = self.get_slot(tenant, slot.id)
+            if self.deliveries(tenant, slot.id):
+                return False, "it has a delivery"
+            for channel in saved.channel_ids:
+                owner = self.active_publisher(tenant, channel)
+                if owner != ActivePublisher(f"legacy_{importer}"):
+                    return False, f"channel {channel} is owned by {owner.value}"
+            if saved.cancelled or saved.missed:
+                return False, "cancelled" if saved.cancelled else "missed"
+            if saved.kind != slot.kind or set(saved.channel_ids) != set(slot.channel_ids):
+                return False, "the plan gives it another kind or other channels"
+            note = None if saved.at == slot.at else "its time only, the plan gives another one (`cf slot move`)"
+            if (saved.caption, saved.media_ids, saved.channel_content) == (slot.caption, slot.media_ids, slot.channel_content):
+                return False, note
+            self.db.executemany("INSERT INTO asset VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                                [(asset.id, tenant, asset.model_dump_json()) for asset in assets])
+            self.db.execute("""UPDATE slot SET caption=?,version=version+1,approved_version=NULL,approved_hash=NULL
+                WHERE tenant_slug=? AND id=?""", (slot.caption, tenant, slot.id))
+            for table in ("slot_asset", "slot_channel_asset", "slot_channel_content"):
+                self.db.execute(f"DELETE FROM {table} WHERE tenant_slug=? AND slot_id=?", (tenant, slot.id))
+            self.db.executemany("INSERT INTO slot_asset VALUES(?,?,?,?)",
+                                [(tenant, slot.id, asset_id, i) for i, asset_id in enumerate(slot.media_ids)])
+            self._insert_channel_content(slot)
+            self._reset_postiz_mirror_backoff(tenant, slot.id)
+            self._event(tenant, "legacy_slot_refreshed", slot_id=slot.id,
+                        details={"importer": importer, "version": saved.version + 1})
+        return True, note
 
     def get_slot(self, tenant: str, slot_id: str) -> Slot:
         row = self.db.execute("SELECT * FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot_id)).fetchone()
@@ -1081,6 +1121,9 @@ class Store:
             if delivery is None or delivery.state != State.UNKNOWN:
                 raise ValueError(f"only an unknown delivery can be closed; slot {slot_id} in {channel_id} has "
                                  f"{delivery.state.value if delivery else 'no delivery'}")
+            if is_imported_delivery_key(delivery.delivery_key):
+                raise ValueError(f"the delivery of slot {slot_id} was imported from legacy: its outcome belongs to the "
+                                 "legacy receipts, not to the factory")
             known = {str(i) for i in delivery.external_ids.get("message_ids", [])}
             known |= {part.external_id for part in self.parts(tenant, delivery.id)}
             if known - set(ids):

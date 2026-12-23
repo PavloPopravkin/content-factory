@@ -57,8 +57,9 @@ class HttpPublisher:
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         self.gate()
+        kwargs.setdefault("timeout", 30.0)
         try:
-            response = self.client.request(method, url, timeout=30.0, **kwargs)
+            response = self.client.request(method, url, **kwargs)
         except httpx.RequestError as exc:
             # Deliberately omit request URLs and bodies: Telegram URLs contain the bot token.
             raise UnknownResult(f"transport {type(exc).__name__}; verify externally before retry") from None

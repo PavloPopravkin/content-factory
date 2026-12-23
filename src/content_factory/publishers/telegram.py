@@ -9,6 +9,8 @@ from ..config import Channel
 from ..models import Asset, Delivery, Part, Result, Slot, State
 from .base import HttpPublisher, PublishRejected, UnknownResult, media_file, validate_context, video_metadata
 
+UPLOAD_TIMEOUT = 300.0  # seconds; Telegram answers after it has processed the file. The tick unit allows 480 s in all
+
 
 class TelegramPublisher(HttpPublisher):
     def __init__(self, client: httpx.Client, token: str, chat_id: str, *, base_url: str = "https://api.telegram.org", **kwargs: Any) -> None:
@@ -88,7 +90,7 @@ class TelegramPublisher(HttpPublisher):
                     del payload[kind]
             if attachments:
                 data = {k: json.dumps(v) if isinstance(v, (dict, list, bool)) else str(v) for k, v in payload.items()}
-                result = self._call(method, data=data, files=attachments)
+                result = self._call(method, data=data, files=attachments, timeout=UPLOAD_TIMEOUT)
             else:
                 result = self._call(method, json=payload)
             media_parts = self._messages(delivery, result, "media")

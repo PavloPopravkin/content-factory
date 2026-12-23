@@ -56,6 +56,8 @@ app.add_typer(member_app, name="member")
 app.add_typer(admin_app, name="admin")
 app.add_typer(curator_app, name="curator")
 
+TICK_BUSY = 75  # EX_TEMPFAIL, as in the YourHelp loader: nothing was done, the next tick tries again
+
 
 @dataclass
 class Settings:
@@ -153,7 +155,8 @@ def _library_problems(problems: list[str]) -> None:
 
 
 def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Report, *,
-                   apply: bool, db: Path | None, inputs: list[Path], capture: Capture | None = None) -> None:
+                   apply: bool, db: Path | None, inputs: list[Path], capture: Capture | None = None,
+                   refresh: bool = False) -> None:
     _validate_tenant_slug(tenant)
     target = (db if db is not None else ctx.obj.db).resolve()
     owners_source = ""
@@ -168,7 +171,7 @@ def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Repor
             with Store(target) as store:
                 store.migrate()
                 store.register(config)
-                process_report(config, importer, report, store=store)
+                process_report(config, importer, report, store=store, refresh=refresh)
                 if capture is not None:
                     if report.warnings or report.skipped.keys() - EXPECTED_SKIPS:
                         raise ValueError("YourHelp snapshot has unreadable or unsupported records")
@@ -187,12 +190,15 @@ def _legacy_import(ctx: typer.Context, importer: str, tenant: str, report: Repor
         report.warnings.append("tenant.yaml unavailable; --apply will refuse")
     mode = "applied" if apply else "dry-run"
     changes = f" added={report.added} existing={report.existing}" if apply else ""
+    changes += f" refreshed={report.refreshed}" if refresh else ""
     typer.echo(f"{mode} importer={importer} tenant={tenant} total={report.total} published={report.published} "
                f"planned={report.planned} skipped={sum(report.skipped.values())}{changes}")
     if owners_source:
         typer.echo(owners_source)
     for reason, count in sorted(report.skipped.items()):
         typer.echo(f"  skipped {count}: {reason}")
+    for slot_id, reason in report.kept.items():
+        typer.echo(f"  kept slot {slot_id}: {reason}")
     for warning in dict.fromkeys(report.warnings):
         typer.echo(f"  warning: {warning}")
 
@@ -205,14 +211,19 @@ def import_yourhelp(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
                     state: Annotated[Path | None, typer.Option()] = None,
                     journal: Annotated[Path | None, typer.Option()] = None,
                     media_root: Annotated[Path | None, typer.Option(
-                        help="Absolute directory for relative media files (default: beside slots.json)")] = None) -> None:
+                        help="Absolute directory for relative media files (default: beside slots.json)")] = None,
+                    refresh_pending: Annotated[bool, typer.Option("--refresh-pending", help=(
+                        "Also give imported slots without deliveries the text and media of the plan, while legacy "
+                        "owns their channels"))] = False) -> None:
     """Import a YourHelp plan and its available publication receipts."""
     if media_root is not None and not media_root.is_absolute():
         raise ValueError("media root must be an absolute path")
+    if refresh_pending and not apply:
+        raise ValueError("--refresh-pending changes imported slots, so it needs --apply")
     _, default_state, default_journal = snapshot_paths(source)
     inputs = [source, state or default_state, journal or default_journal]
     report = read_yourhelp(source, state_path=state, journal_path=journal, media_root=media_root)
-    _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db, inputs=inputs)
+    _legacy_import(ctx, "yourhelp", tenant, report, apply=apply, db=db, inputs=inputs, refresh=refresh_pending)
 
 
 @shadow_app.command("capture-yourhelp", hidden=True)
@@ -493,7 +504,11 @@ def tick(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
     config = tenant_config(ctx, tenant)
     with Store(ctx.obj.db) as store:
         store.migrate()
-        report = run_tick(store, config, emit=typer.echo, mirror=mirror)
+        try:
+            report = run_tick(store, config, emit=typer.echo, mirror=mirror)
+        except LockedError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(TICK_BUSY) from None
     typer.echo(f"tick tenant={tenant} {report}")
     if report.mirror is not None and report.mirror.failed:
         raise typer.Exit(1)
