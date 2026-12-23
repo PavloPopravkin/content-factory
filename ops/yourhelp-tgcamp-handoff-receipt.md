@@ -1,0 +1,162 @@
+# Репетиция отката YourHelp, 21-22.12.2026
+
+## Круг 4, 22.12: фиксированный конфиг, смешанный план, заморозка пограничного слота
+
+**Статус: pytest круга 4 не запускался.** Здесь нет pytest, typer и httpx. Приёмка открыта до команд S3 ниже.
+
+### Что изменено
+
+- Отметки `.tgcamp-handoff` больше нет. Отказ команды не меняет режим загрузчика.
+- Режим включает один файл `<legacy_root>/.tgcamp-handoff.json` с ключами `cf_db` и `legacy_root`. Его читают команда, загрузчик и крон. Оболочка команды заранее задаёт `CF_YOURHELP_HANDOFF_CONFIG` из рабочей конфигурации. Загрузчик и крон находят файл в своём каталоге.
+- Без пригодного файла загрузчик отказывает (код 2), крон удерживает tgcamp, команда отказывает.
+- Сверка байтов `slots.json` стоит последней перед коммитом, под `.slots.lock`.
+- Новая строка tgcamp, в том числе смешанная, сохраняется в плане. FB и IG выходят. tgcamp ждёт, пока строка с тем же временем появится в SQLite.
+- Загрузчик не даёт снять, перенести или удержать ждущий слот, по которому план и SQLite согласны.
+- `Store.revise` и `cf slot move` не меняют время выбранного пограничного слота до следующей передачи. Текст и отмена работают как раньше.
+
+### Контракт `push-slots.sh`
+
+| Код | Значение | План в рабочем каталоге |
+| ---: | --- | --- |
+| 0 | установлен или уже такой же; сбой показа статуса даёт только строку в stderr | новый |
+| 2 | отказ проверки, конфига, SQLite или замка | прежний |
+| 75 | `.slots.lock` занят, повторить позже | прежний |
+| 74 | замена прошла, fsync каталога не подтверждён, повторить | новый |
+| 1 | `delivery.py` без `install_plan` или сбой запуска | прежний |
+
+### Порядок ввода (на живом ничего не выполнялось)
+
+1. Подготовить рабочую SQLite с миграциями 018 и 019 и каналом `yourhelp-tgcamp`. Проверить, что есть `.slots.lock`, `.queue.lock` и замок тика рядом с базой.
+2. Положить `/root/compute/yourhelp-autopost/.tgcamp-handoff.json`: `{"cf_db": "<абсолютный путь базы>", "legacy_root": "/root/compute/yourhelp-autopost"}`. Владелец root, режим 0644 или 0640 с группой фабрики. Запись группе и остальным запрещена. Симлинк не принимается. Старый код этот файл не читает.
+3. Права пользователя команды: проход по всем родительским каталогам (включая `/root`), чтение конфига, `slots.json`, `slots-state.json`, `queue.json`, `posted.jsonl` и обоих замков legacy, запись в базу и её каталог. Крон и загрузчик читают базу от root. В рабочей оболочке оператора закрепить путь конфига в `CF_YOURHELP_HANDOFF_CONFIG`.
+4. Preflight до патча: права и inode, `stat -Lc '%U %a %d:%i %n'` для конфига, базы и трёх замков из всех трёх контекстов запуска. Значения device и inode совпадают.
+5. Под `flock` на `.slots.lock` положить `delivery.py`, `autopost.py`, `slots.py`. Потом `intake/push-slots.sh` в каноне. Sudoers разрешает `sudo -n env ... python3`.
+6. Preflight после патча, только чтение: `sudo -n python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import delivery; print(delivery.tgcamp_database(sys.argv[1] + "/.slots.lock"))' /root/compute/yourhelp-autopost` печатает путь рабочей базы. Команда проверяет конфиг. Канал и миграции проверяет пункт 1.
+7. Команду передачи запускать только после патча: старый legacy не читает владельца.
+
+Пока записи передачи в SQLite нет, загрузчик ставит любой план верной формы под замком.
+
+### Однокомандный откат
+
+```bash
+cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost --next-slot "$NEXT_SLOT" --expected factory --to legacy_yourhelp
+```
+
+Выполнять только после приёмки, серии 7/7 и 27.12 после шабата.
+
+### Новые слоты после передачи
+
+Команды `cf import-autopost` нет. ID слотов legacy совпадают с ID из `cf import yourhelp`. Этот импорт при владельце legacy добавляет новые записи и не обновляет существующий ID. Автоматической синхронизации нет: пока строку не импортировали, tgcamp по ней не выйдет. Через 3 часа после времени слота окно закрывается.
+
+### Границы
+
+- Конфиг есть корень доверия. Кто может переписать его, может назвать другую базу. Защита: владелец и режим файла.
+- Неимпортированная строка раньше выбранного слота останавливает следующую передачу, пока её не импортируют или она не просрочится.
+- Пограничный слот заморожен по времени до следующей передачи, даже если legacy его уже отправил.
+- Ручной `cp` в рабочий каталог обходит загрузчик.
+- **`social.py` не проверен.** Его нет среди копий. Не подтверждено, что `social.push` вызывает shell и что участник узнаёт об отказе. Смотрителю: `grep -n -A10 'def push' intake/social.py` в каноне и проверка, что код возврата не теряется.
+
+### Команды приёмки для смотрителя (S3, здесь не запускались)
+
+```bash
+export PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
+pytest -q -rs -p no:cacheprovider --basetemp=.cf/w-profile tests/test_yourhelp_handoff.py --yourhelp-legacy-input legacy-rehearsal-input
+pytest -q -p no:cacheprovider --basetemp=.cf/w-neighbors tests/test_platform.py tests/test_storage.py tests/test_bridge_legacy.py tests/test_scheduler.py tests/test_telegram.py tests/test_postiz.py
+cp /var/tmp/cf-p11-cutover-20261221.4NITFOHM/test_independent_legacy_plan_change.py tests/
+pytest -q -rP -p no:cacheprovider --basetemp=.cf/w-independent tests/test_independent_legacy_plan_change.py --yourhelp-legacy-input legacy-rehearsal-input
+```
+
+После прогона удалить скопированный тест из `tests/`. Отдельно повторить `independent-marker.out`: отметка не должна появиться.
+
+### Что проверено здесь
+
+- GNU patch `--dry-run --batch --fuzz=0` и применение по копиям входов без смещений.
+- Смоук на stdlib с настоящими `Store`, `push-slots.sh`, пропатченным `slots.py`, заглушкой sudo и транспорта: все сценарии из списка изменений прошли, коды 0, 2 и 74 получены.
+- `cf publisher-handoff` через CLI, издатели фабрики и подписанный маршрут Postiz в этом круге не запускались.
+- SHA-256 исходного `push-slots.sh`: `afd113df6604f0a2e8dd1e640db740d600b37483ed8258eeb77f50dc45a067ce`.
+
+## Круг 2, 21.12 (до писателя плана)
+
+**Синтетическая репетиция пройдена.** SQLite получена через `Connection.backup` при открытом исходном соединении. Команда `publisher-handoff` и оба издателя работали на копиях с управляемым временем и заглушкой транспорта.
+
+| Путь фабрики | Команд передачи | Первый слот factory | Переданный слот legacy | Переданный слот factory | Владельцы и квитанции соседей | Старые, повторы, внешняя сеть |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cf tick` → `TelegramPublisher` | 2 | 1 | 1 | 1 | 2 и 2 | 0 |
+| `cf tick` → `PostizPublisher` | 2 | 1 | 1 | 1 | 2 и 2 | 0 |
+
+Оба прогона запустили `slots.main()` и штатный автомат доставки YourHelp на копиях исходников. Каждый сохранил две записи смены владельца. Отдельная репетиция legacy-повтора подтвердила 0 отправок при недоступной SQLite и 1 после восстановления доступа. Очередь, ручной сценарий, удержанный повтор и уведомление в управляемый канал дали 0 отправок.
+
+## Границы передачи
+
+- Под `.slots.lock`, `.queue.lock`, замком тика и `BEGIN IMMEDIATE` сверяются оба плана. A и B дают отказ, если ранее выбранного или одновременно с ним остаётся допустимый слот, включая уже наступивший и ещё не импортированный слот. Проверены оба направления, оба плана и включительная граница окна обоих движков. При отказе владелец, граница, аудит и исключения остаются прежними.
+- Закрытые, явно удержанные и просроченные записи до передачи учитываются отдельно. Аудит `held_slots` содержит только ID, источник, время и причину. Исключение действует и после импорта или переноса старого слота. Миграция 019 сохраняет прежние исключения и позволяет удержать ID, отсутствующий в SQLite.
+- C даёт отказ на точной копии каталога при удерживаемом штатном `.slots.lock`. Отказ подтверждён также для второй SQLite и конфликтующего `CF_DB`. Проверки inode замков сохранены. С активной или неизвестной попыткой, незавершённым finalize, незакрытой доставкой или занятым замком команда отказывает без записи аудита.
+
+## Postiz
+
+Основной тест `test_signed_postiz_http_reserve_and_step_share_the_handoff_fence` вызывает штатный `POST /policy/admit` через `httpx.ASGITransport`. Подпись ответа проверена для 2 ответов 200, 2 ответов 503 при занятой записи, 2 отказов 403 по владельцу после передачи legacy и 2 отказов 403 по границе слота после возврата фабрике. Каждая пара включает `reserve` и `step`. В песочнице диспетчеризация обработчика выполнялась в потоке теста вместо зависающего AnyIO worker. При проверке занятой записи использовалось соединение с нулевым таймаутом ожидания. Маршрут, проверка HMAC, обработчик и SQLite штатные.
+
+В прогоне издателей `PostizPublisher` работает через заглушку API и симулированный воркер. Воркер вызывает `decide`, `decide_step` и запись отчёта напрямую перед отправкой в заглушку. Этот прогон подтверждает счётчики доставки и сохранность квитанций. Подписанный ASGI-прогон проверяет границу HTTP отдельно.
+
+## Команды и результаты
+
+Использовался локальный venv со штатными зависимостями из кэша. Из чистой копии запускался основной файл без каталога legacy-входов. Из рабочей копии запускался явный профиль.
+
+```bash
+export PYTHONPATH="$PWD/src"
+export PYTHONDONTWRITEBYTECODE=1
+
+# Из чистой копии с временными файлами внутри неё
+TMPDIR="$PWD" pytest -q -rs -p no:cacheprovider tests/test_yourhelp_handoff.py
+TMPDIR="$PWD" pytest -q -rs -p no:cacheprovider tests/test_yourhelp_handoff.py \
+  tests/test_platform.py tests/test_storage.py tests/test_bridge_legacy.py \
+  tests/test_scheduler.py tests/test_telegram.py tests/test_postiz.py
+
+# Из рабочей копии
+pytest -q -rP -p no:cacheprovider --basetemp=.cf/handoff-profile-v4 \
+  tests/test_yourhelp_handoff.py --yourhelp-legacy-input legacy-rehearsal-input
+pytest -q -p no:cacheprovider --basetemp=.cf/handoff-neighbors-final \
+  tests/test_platform.py tests/test_storage.py tests/test_bridge_legacy.py \
+  tests/test_scheduler.py tests/test_telegram.py tests/test_postiz.py
+patch --dry-run --batch --fuzz=0 -p1 -d legacy-rehearsal-input -i "$PWD/ops/yourhelp-tgcamp-handoff.patch"
+git diff --no-index --check /dev/null ops/yourhelp-tgcamp-handoff.patch
+
+# Каждый испорченный набор входов должен вернуть код 1
+pytest -xq --tb=short -p no:cacheprovider --basetemp=.cf/handoff-missing-proof \
+  --yourhelp-legacy-input .cf/handoff-missing-input -k expected_owner tests/test_yourhelp_handoff.py
+pytest -xq --tb=short -p no:cacheprovider --basetemp=.cf/handoff-badhash-proof \
+  --yourhelp-legacy-input .cf/handoff-badhash-input -k expected_owner tests/test_yourhelp_handoff.py
+```
+
+Основной набор дал 53 passed и 3 пропуска для явного профиля. Профиль дал 56 passed. Смежный набор дал 376 passed и 1 пропуск. Объединённый прогон в чистой копии дал 429 passed и 4 пропуска. GNU patch проверил и применил три файла на временных копиях без смещений. Вход с отсутствующим `post-adhoc.py` и вход с изменённым хешем этого файла оба завершились кодом 1 до применения патча. Отдельный запуск установленного `cf publisher-handoff` на синтетической базе подтвердил два перехода, владельца `factory` после возврата, двух соседних владельцев, две неизменные соседние квитанции, две записи аудита, `integrity_check=ok` и сохранение исключения миграции 018.
+
+Передача после подготовки синтетической копии выполняется одной командой в каждом направлении.
+
+```bash
+cf publisher-handoff --legacy-root "$FIXTURE_LEGACY_ROOT" --next-slot "$SLOT_FOR_LEGACY" --expected factory --to legacy_yourhelp
+cf publisher-handoff --legacy-root "$FIXTURE_LEGACY_ROOT" --next-slot "$SLOT_FOR_FACTORY" --expected legacy_yourhelp --to factory
+```
+
+Ожидающий слот закрывается между командами. `CF_DB` и `CF_YOURHELP_HANDOFF_CONFIG` наследуются из окружения запуска.
+
+## Подтверждённые сухие прогоны круга 1
+
+В каждом прогоне было 2 отправки фабрики и 1 отправка legacy. Старые, повторы, просроченные, ручные отправки и внешняя сеть дали 0. Сохранились оба владельца и обе контрольные квитанции FB и IG. Прогоны платформы, handoff, импортов со storage и издателей дали соответственно 85, 35, 137 и 176 прошедших тестов. В наборе импортов был один пропуск. Исходный Store пропускал `in_flight`, `unknown` и `partial`. Установленный `cf` вернул итогового владельца `factory`, двух неизменных соседей, две записи аудита и `integrity_check=ok`. Первый TestClient остановился в AnyIO. Зелёная репетиция Postiz первого круга вызывала решения напрямую. Независимые проверки выявили A, B и C, поэтому первый круг сохранился как сухая репетиция с итогом BLOCK.
+
+## Вход профиля и выпуск
+
+`--yourhelp-legacy-input DIR` требует оригинальные локальные копии `autopost.py`, `delivery.py`, `slots.py`, `post-adhoc.py` и `intake/push-slots.sh`. Профиль сверяет SHA-256 всех пяти с `LEGACY_INPUT_SHA256` в тесте до копирования и запуска. Отсутствие файла или несовпадение хеша завершает прогон ошибкой. Исходники остаются вне Git. При обновлении входов владелец legacy сверяет версию и хеши, обновляет закреплённые хеши вместе с патчем и повторяет профиль. Тест сначала выполняет `patch --dry-run --batch --fuzz=0`, затем применяет патч с теми же ограничениями к временной копии.
+
+Расположение и права общего конфига заданы в круге 4, "Порядок ввода".
+
+Перед выпуском из контекстов запуска legacy, фабрики и команды сравнить `stat -Lc '%d:%i'` для общего JSON, рабочей SQLite, обеих legacy-блокировок и файла замка тика. Для legacy эти имена должны разрешаться в каталог работающих скриптов, для тика замок вычисляется из фактического `CF_DB` функцией `lock_file`. При штатном удержании замка сравнить с `fstat` открытого дескриптора или с `stat -Lc '%d:%i' /proc/<pid>/fd/<fd>` в том же пространстве монтирования. До допуска значения device и inode для каждого файла должны совпасть в соответствующих процессах. Репетиция проверила общий inode под flock и отказ при его подмене.
+
+Перед copy-back проверен whitespace патча через `git diff --no-index --check`. В этой копии отсутствуют метаданные Git и линтер смотрителя. Стандартные `git diff --check` и `factory lint` выполняются смотрителем после copy-back. Живой допуск ждёт его приёмку, серию 7/7 и 27.12 после шабата.
+
+## Файлы круга 2
+
+- `src/content_factory/storage.py`, `src/content_factory/yourhelp_handoff.py`
+- `migrations/019_handoff_legacy_exclusions.sql`
+- `tests/conftest.py`, `tests/test_yourhelp_handoff.py`
+- `.gitignore`, `pyproject.toml`
+- `ops/yourhelp-tgcamp-handoff.patch`, `ops/yourhelp-tgcamp-handoff-receipt.md`

@@ -266,9 +266,11 @@ def entry_path(post: PostFacts | None) -> str:
     return method if method in ENTRY_PATHS else "unknown"
 
 
-def _owner_reasons(store: Store, tenant: str, channel_id: str) -> list[str]:
-    owner = store.active_publisher(tenant, channel_id)
-    return [] if owner == ActivePublisher.FACTORY else [f"channel_owner:{owner.value}"]
+def _owner_reasons(store: Store, slot: Slot, channel_id: str) -> list[str]:
+    owner = store.active_publisher(slot.tenant_slug, channel_id)
+    if owner != ActivePublisher.FACTORY:
+        return [f"channel_owner:{owner.value}"]
+    return [] if store.slot_in_publisher_window(slot, channel_id) else ["slot_outside_publisher_handoff"]
 
 
 def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, post_id: str, step: str,
@@ -289,7 +291,7 @@ def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, post_
         if (not isinstance(ids, dict) or ids.get("post_id") != post_id or ids.get("stage") not in PROMOTION_STAGES
                 or ids.get(PROMOTION_REJECTED, False) is not False):
             reasons.append("promotion_unproven")
-    owner = _owner_reasons(store, tenant.slug, channel_id)
+    owner = _owner_reasons(store, slot, channel_id)
     candidate = slot.model_copy(update={"at": now, "channel_ids": [channel_id]})
     policy = [f"policy:{v}" for v in plan_admit(candidate, tenant, store.history(tenant.slug),
                                                 channel_attempts=store.channel_attempts(tenant.slug))]

@@ -15,7 +15,7 @@ from .planner import admit, blackout_violations, shabbat_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError, PublishRejected
 from .publishers.postiz import DraftRef, PROMOTION_REJECTED, PROMOTION_STAGES, STAGE_VERIFIED, guard_doubt_error, minute
-from .storage import Store, utc_text
+from .storage import Store, YOURHELP_TGCAMP, utc_text
 
 log = logging.getLogger(__name__)
 BEAT_SERVICE = "tick"  # service_beat.service of this loop; health.py reads it (PLAN 7.5 item 6, T5.3)
@@ -502,7 +502,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
         if slot.cancelled or slot.missed or slot.at > clock():
             continue
         # A channel owned by a legacy engine is never sent, fenced or marked missed by the factory.
-        owned = [c for c in slot.channel_ids if store.active_publisher(tenant.slug, c) == ActivePublisher.FACTORY]
+        owned = [c for c in slot.channel_ids if store.active_publisher(tenant.slug, c) == ActivePublisher.FACTORY
+                 and store.slot_in_publisher_window(slot, c)]
         deliveries = {d.channel_id: d for d in store.deliveries(tenant.slug, slot.id)}
         pending = [c for c in owned if c not in deliveries or deliveries[c].state == State.DEFERRED]
         if pending and clock() - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
@@ -524,6 +525,10 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         or fresh.media_ids != slot.media_ids or set(fresh.channel_ids) != set(slot.channel_ids)
                         or (fingerprint is not None and store.content_hash(fresh) != fingerprint)):
                     raise PolicyBlocked("slot content changed during submission")
+                if (tenant.slug, channel_id) == YOURHELP_TGCAMP and (
+                        store.active_publisher(tenant.slug, channel_id) != ActivePublisher.FACTORY
+                        or not store.slot_in_publisher_window(fresh, channel_id)):
+                    raise PolicyBlocked("publisher handoff no longer allows this delivery")
                 # The platform window is not a tenant blackout: it holds with `schedule.blackout: []`, and a window
                 # that cannot be computed denies. Every request of every adapter passes here (MANIFEST: Shabbat,
                 # approval and limits before every publishing HTTP request), and so does the selection before the

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 from typing import Annotated, Any, Callable
 from urllib.parse import urlparse
 
@@ -22,12 +23,12 @@ from .importers.yourhelp import KYIV, read_yourhelp
 from .library.catalog import ensure_digests, stats as library_stats
 from .library.history import import_history
 from .library.import_manifest import import_manifest
-from .models import Asset, BotBinding, BotMode, Kind, Member, Role, Slot
+from .models import ActivePublisher, Asset, BotBinding, BotMode, Kind, Member, Role, Slot
 from .receipt_view import safe_receipt
 from .scheduler import mirror_drafts as run_mirror_drafts, tick as run_tick
 from .shadow_evidence import EXPECTED_SKIPS, Capture, SNAPSHOT_NAMES, capture_yourhelp, covered_days, snapshot_paths
 from .shadow_match import match_days
-from .storage import LockedError, Store, Via
+from .storage import LockedError, Store, Via, YOURHELP_TGCAMP
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 tenant_app = typer.Typer(no_args_is_help=True)
@@ -440,6 +441,23 @@ def slot_cancel(ctx: typer.Context, slot_id: str, tenant: Annotated[str | None, 
         store.migrate()
         store.cancel(slot_tenant(store, slot_id, tenant), slot_id)
     typer.echo(f"cancelled {slot_id}; existing publications are retained")
+
+
+@app.command("publisher-handoff")
+@user_errors
+def publisher_handoff(ctx: typer.Context, legacy_root: Annotated[Path, typer.Option()],
+                      next_slot: Annotated[str, typer.Option()],
+                      expected: Annotated[ActivePublisher, typer.Option()],
+                      owner: Annotated[ActivePublisher, typer.Option("--to")]) -> None:
+    """Transfer YourHelp tgcamp and its next slot in an existing, migrated database."""
+    tenant, channel = YOURHELP_TGCAMP
+    try:
+        with Store(ctx.obj.db, existing=True) as store:
+            store.set_active_publisher(tenant, channel, owner, expected=expected,
+                                       legacy_root=legacy_root, next_slot_id=next_slot)
+    except sqlite3.Error as exc:
+        raise ValueError(f"handoff database unavailable, busy or incompatible: {exc}") from exc
+    typer.echo(f"tenant={tenant} channel={channel} from={expected.value} to={owner.value} next_slot={next_slot}")
 
 
 @app.command("tick")

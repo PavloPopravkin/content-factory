@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
 import fcntl
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 from typing import Any, Iterator
 
 from pydantic import AwareDatetime
@@ -21,6 +22,7 @@ from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, Delivery, 
 
 HASH_VERSION = 2
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}")
+YOURHELP_TGCAMP = ("yourhelp", "yourhelp-tgcamp")
 
 
 def utc_text(at: datetime) -> str:
@@ -116,6 +118,31 @@ def lock_file(db_path: str | Path) -> Path:
     return path.with_suffix(path.suffix + ".lock")
 
 
+@contextmanager
+def existing_lock(path: Path) -> Iterator[Callable[[], None]]:
+    """Lock the live inode and let the caller recheck it before committing."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise LockedError(f"not a regular lock file: {path.name}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+
+        def verify() -> None:
+            if not os.path.samestat(before, opened) or not os.path.samestat(opened, path.lstat()):
+                raise LockedError(f"lock file changed: {path.name}")
+
+        verify()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockedError(f"lock is busy: {path.name}") from exc
+        verify()
+        yield verify
+    finally:
+        os.close(fd)
+
+
 def lock_is_held(db_path: str | Path) -> bool | None:
     """Whether a live process holds the database lock (a tick or a migration): True held, False free, None cannot be
     told (no lock file yet, no permission). Used by the health watchdog to tell a long tick from a dead one: the
@@ -153,7 +180,7 @@ def migration_files(directory: Path | None = None) -> list[tuple[int, str, str, 
 
 
 class Store:
-    def __init__(self, path: str | Path, *, read_only: bool = False):
+    def __init__(self, path: str | Path, *, read_only: bool = False, existing: bool = False):
         self.path = Path(path).resolve()
         if read_only:
             uri = self.path.as_uri() + "?mode=ro"
@@ -161,12 +188,15 @@ class Store:
             if not any(self.path.with_name(self.path.name + suffix).exists() for suffix in ("-wal", "-journal")):
                 uri += "&immutable=1"
             self.db = sqlite3.connect(uri, uri=True, timeout=10)
+        elif existing:
+            # Operator handoff must neither create a database nor wait for a busy writer.
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=0)
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(self.path, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
-        if not read_only:
+        if not read_only and not existing:
             self.db.execute("PRAGMA journal_mode=WAL")
 
     def __enter__(self) -> "Store":
@@ -252,35 +282,125 @@ class Store:
             raise ValueError(f"unknown channel {channel_id!r} for tenant {tenant}")
         return ActivePublisher(row[0])
 
+    def slot_in_publisher_window(self, slot: Slot, channel_id: str) -> bool:
+        if (slot.tenant_slug, channel_id) != YOURHELP_TGCAMP:
+            return True
+        h = self.db.execute("""SELECT starts_at, next_slot_id FROM publisher_handoff
+            WHERE tenant_slug=? AND channel_id=?""", (slot.tenant_slug, channel_id)).fetchone()
+        excluded = self.db.execute("""SELECT 1 FROM publisher_handoff_excluded
+            WHERE tenant_slug=? AND slot_id=? AND channel_id=?""", (slot.tenant_slug, slot.id, channel_id)).fetchone()
+        if excluded or h is None:
+            return not excluded
+        at = utc_text(slot.at)
+        return at == h["starts_at"] if slot.id == h["next_slot_id"] else at > h["starts_at"]
+
     def set_active_publisher(self, tenant: str, channel_id: str, owner: ActivePublisher, *,
-                             expected: ActivePublisher) -> None:
-        """Cutover step: the only way to change who publishes a channel. Compare-and-swap, journaled,
-        and refused while a tick holds the database lock so ownership cannot flip mid-send."""
-        with self.lock(), self.db:
+                             expected: ActivePublisher, legacy_root: Path | None = None,
+                             next_slot_id: str | None = None) -> None:
+        """Drain and compare-and-swap under the same writer lock used for Postiz admission."""
+        from .guard_journal import publisher_handoff_blocker
+
+        managed = (tenant, channel_id) == YOURHELP_TGCAMP
+        if managed:
+            if legacy_root is None or next_slot_id is None:
+                raise ValueError("YourHelp tgcamp requires the legacy root and next slot for handoff")
+            allowed = {ActivePublisher.FACTORY, ActivePublisher.LEGACY_YOURHELP}
+            if expected not in allowed or owner not in allowed:
+                raise ValueError("YourHelp tgcamp can move only between factory and legacy_yourhelp")
+        elif legacy_root is not None or next_slot_id is not None:
+            raise ValueError("a coordinated legacy handoff is available only for YourHelp tgcamp")
+
+        with ExitStack() as stack:
+            checks = []
+            if managed:
+                from .yourhelp_handoff import configured_root, plan_bytes
+
+                root = configured_root(self.path, legacy_root)
+                for path in (root / ".slots.lock", root / ".queue.lock", lock_file(self.path)):
+                    checks.append(stack.enter_context(existing_lock(path)))
+                plan = plan_bytes(root)
+            else:
+                stack.enter_context(self.lock())
+            timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+            self.db.execute("PRAGMA busy_timeout=0")
+            stack.callback(self.db.execute, f"PRAGMA busy_timeout={timeout}")
+            stack.enter_context(self.db)
             self.db.execute("BEGIN IMMEDIATE")
             current = self.active_publisher(tenant, channel_id)
             if current != expected:
                 raise ValueError(f"channel {channel_id} is owned by {current.value}, expected {expected.value}")
             if owner == current:
                 raise ValueError(f"channel {channel_id} is already owned by {owner.value}")
-            if owner == ActivePublisher.FACTORY:
+            blocker = publisher_handoff_blocker(self, tenant, channel_id)
+            if blocker:
+                raise ValueError(f"channel {channel_id} is not drained: {blocker}")
+            delivery = self.db.execute("""SELECT state FROM delivery
+                WHERE tenant_slug=? AND channel_id=? AND state NOT IN ('published','failed') LIMIT 1""",
+                                       (tenant, channel_id)).fetchone()
+            if delivery is not None:
+                raise ValueError(f"channel {channel_id} is not drained: delivery {delivery['state']}")
+            details = {"channel_id": channel_id, "from": current.value, "to": owner.value}
+            if managed:
+                details.update(self._handoff_slot(tenant, channel_id, next_slot_id, owner, root))
+                details["expected"] = expected.value
+            elif owner == ActivePublisher.FACTORY:
                 # Imported planned slots carry no approval audit (auto tenants): the legacy engine still holds them,
                 # so flipping the channel would publish them twice. Cancel or let them pass first.
                 pending = self.db.execute(
                     """SELECT COUNT(*) FROM slot s JOIN slot_channel sc
                          ON sc.tenant_slug=s.tenant_slug AND sc.slot_id=s.id
                        WHERE s.tenant_slug=? AND sc.channel_id=? AND s.at>? AND NOT s.cancelled
-                         AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=s.tenant_slug AND d.slot_id=s.id)
+                         AND NOT EXISTS (SELECT 1 FROM delivery d
+                                         WHERE d.tenant_slug=s.tenant_slug AND d.slot_id=s.id AND d.channel_id=sc.channel_id)
                          AND EXISTS (SELECT 1 FROM event_log e WHERE e.tenant_slug=s.tenant_slug AND e.slot_id=s.id
                                      AND e.event='legacy_slot_imported')""",
                     (tenant, channel_id, utc_text(datetime.now(timezone.utc)))).fetchone()[0]
                 if pending:
                     raise ValueError(f"channel {channel_id} cannot move to factory: {pending} imported planned "
                                      "slots (legacy_slot_imported, no deliveries, in the future) still reference it")
-            self.db.execute("UPDATE channel SET active_publisher=? WHERE tenant_slug=? AND id=?",
-                            (owner, tenant, channel_id))
-            self._event(tenant, "active_publisher_changed",
-                        details={"channel_id": channel_id, "from": current.value, "to": owner.value})
+            changed = self.db.execute("""UPDATE channel SET active_publisher=?
+                WHERE tenant_slug=? AND id=? AND active_publisher=?""",
+                                      (owner, tenant, channel_id, expected)).rowcount
+            if changed != 1:
+                raise ValueError(f"channel {channel_id} owner changed")
+            self._event(tenant, "active_publisher_changed", slot_id=next_slot_id, details=details)
+            for verify in checks:
+                verify()
+            if managed:
+                if details["starts_at"] <= utc_text(datetime.now(timezone.utc)):
+                    raise ValueError("next slot became due before handoff could commit")
+                # Last check before the commit, under .slots.lock: catches a writer that ignores the lock.
+                if plan_bytes(root) != plan:
+                    raise ValueError("legacy plan changed during handoff")
+
+    def _handoff_slot(self, tenant: str, channel_id: str, slot_id: str, owner: ActivePublisher,
+                      root: Path) -> dict[str, Any]:
+        from .yourhelp_handoff import check_legacy, check_pending_slots
+
+        slot = self.get_slot(tenant, slot_id)
+        at = utc_text(slot.at)
+        previous = self.db.execute("""SELECT starts_at FROM publisher_handoff
+            WHERE tenant_slug=? AND channel_id=?""", (tenant, channel_id)).fetchone()
+        if (channel_id not in slot.channel_ids or slot.cancelled or slot.missed
+                or not self.slot_in_publisher_window(slot, channel_id)
+                or (previous is not None and at <= previous["starts_at"])):
+            raise ValueError("next slot does not advance the selected channel's handoff")
+        for table in ("delivery", "guard_attempt", "attempt"):
+            if self.db.execute(f"""SELECT 1 FROM {table}
+                WHERE tenant_slug=? AND slot_id=? AND channel_id=? LIMIT 1""",
+                               (tenant, slot_id, channel_id)).fetchone():
+                raise ValueError(f"next slot already has a {table} record for the selected channel")
+        now = datetime.now(timezone.utc)
+        if slot.at <= now:
+            raise ValueError("next slot must be in the future at handoff")
+        legacy, legacy_closed = check_legacy(root, slot, require_plan=owner == ActivePublisher.LEGACY_YOURHELP)
+        held = check_pending_slots(self, slot, channel_id, legacy, legacy_closed, now)
+        self.db.execute("""INSERT INTO publisher_handoff VALUES(?,?,?,?)
+            ON CONFLICT(tenant_slug,channel_id) DO UPDATE SET next_slot_id=excluded.next_slot_id,
+                starts_at=excluded.starts_at""", (tenant, channel_id, slot_id, at))
+        self.db.executemany("INSERT OR IGNORE INTO publisher_handoff_excluded VALUES(?,?,?)",
+                            ((tenant, item["slot_id"], channel_id) for item in held))
+        return {"next_slot_id": slot_id, "starts_at": at, "held_slots": held}
 
     def add_member(self, member: Member, *, if_same: bool = False) -> str:
         conflict = " ON CONFLICT(tenant_slug,tg_user_id) DO NOTHING" if if_same else ""
@@ -793,6 +913,12 @@ class Store:
             candidate = Slot.model_validate({**slot.model_dump(), "caption": slot.caption if caption is None else caption,
                                             "at": at, "version": slot.version + 1,
                                             "approved_version": None, "approved_hash": None})
+            # The legacy loader may not move the promised boundary slot, so the factory may not either.
+            if (tenant == YOURHELP_TGCAMP[0] and utc_text(candidate.at) != utc_text(slot.at)
+                    and not slot.cancelled and not slot.missed and self.db.execute(
+                        """SELECT 1 FROM publisher_handoff WHERE tenant_slug=? AND channel_id=? AND next_slot_id=?""",
+                        (*YOURHELP_TGCAMP, slot_id)).fetchone()):
+                raise ValueError("cannot move the selected handoff slot before the next publisher handoff")
             changed = self.db.execute("""UPDATE slot SET caption=?,at=?,version=version+1,approved_version=NULL,
                 approved_hash=NULL WHERE tenant_slug=? AND id=? AND version=?""",
                 (candidate.caption, utc_text(candidate.at), tenant, slot_id, slot.version)).rowcount
@@ -825,6 +951,10 @@ class Store:
             persisted = self.get_slot(slot.tenant_slug, slot.id)
             if persisted.version != slot.version or channel_id not in persisted.channel_ids:
                 raise ValueError("stale slot or channel outside slot")
+            if (slot.tenant_slug, channel_id) == YOURHELP_TGCAMP and (
+                    self.active_publisher(slot.tenant_slug, channel_id) != ActivePublisher.FACTORY
+                    or not self.slot_in_publisher_window(persisted, channel_id)):
+                raise ValueError("publisher handoff no longer allows this delivery")
             self._insert_delivery(delivery)
             self._event(slot.tenant_slug, "submitting", slot_id=slot.id, delivery_id=delivery.id)
         return delivery

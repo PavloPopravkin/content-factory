@@ -214,9 +214,10 @@ def test_cutover_to_factory_is_refused_while_imported_planned_slots_wait(tmp_pat
             store.set_active_publisher("yourhelp", "yourhelp-fb", ActivePublisher.FACTORY,
                                        expected=ActivePublisher.LEGACY_YOURHELP)
         assert store.active_publisher("yourhelp", "yourhelp-fb") == ActivePublisher.LEGACY_YOURHELP
-        # A channel with no imported planned slot still flips.
-        store.set_active_publisher("yourhelp", "yourhelp-tgcamp", ActivePublisher.FACTORY,
-                                   expected=ActivePublisher.LEGACY_YOURHELP)
+        # A tgcamp transfer also requires the coordinated legacy locks and a next slot.
+        with pytest.raises(ValueError, match="requires the legacy root and next slot"):
+            store.set_active_publisher("yourhelp", "yourhelp-tgcamp", ActivePublisher.FACTORY,
+                                       expected=ActivePublisher.LEGACY_YOURHELP)
         # A cancelled imported slot no longer holds the channel.
         for slot in store.slots("yourhelp"):
             store.cancel("yourhelp", slot.id)

@@ -24,4 +24,3 @@ packages = ["src/content_factory"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--basetemp=.cf/pytest"

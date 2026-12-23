@@ -9,6 +9,11 @@ from content_factory.models import Asset, Delivery, Slot
 from content_factory.storage import Store
 
 
+def pytest_addoption(parser):
+    parser.addoption("--yourhelp-legacy-input", metavar="DIR",
+                     help="run the offline handoff profile on five SHA-256-pinned YourHelp source copies")
+
+
 @pytest.fixture(autouse=True)
 def offline_http(respx_mock):
     # respx rejects every unregistered HTTP request, even in tests that forgot to opt in.
