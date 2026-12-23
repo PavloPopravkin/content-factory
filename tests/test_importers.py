@@ -140,6 +140,19 @@ def test_yourhelp_import_is_read_only_until_apply_and_idempotent(tmp_path, monke
     assert not (tmp_path / ".slots.lock").exists()
 
 
+def test_yourhelp_media_root_replaces_the_directory_of_a_copied_plan(tmp_path):
+    shutil.copytree(ROOT / "tenants/yourhelp", tmp_path / "tenants/yourhelp")
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "next", "at": "2099-01-01T12:00", "kind": "reel", "channels": ["tgcamp"], "file": "reels/new.mp4"}])
+    refused = RUNNER.invoke(app, ["--tenants-root", str(tmp_path / "tenants"), "import", "yourhelp", "--tenant",
+                                  "yourhelp", "--source", str(source), "--media-root", "legacy"])
+    assert refused.exit_code == 1 and "media root must be an absolute path" in refused.output
+    assert "added=1" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--media-root", "/legacy/plan", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        slot, = store.slots("yourhelp")
+        assert [asset.source for asset in store.media(slot)] == ["/legacy/plan/reels/new.mp4"]
+
+
 def test_yourhelp_auto_planned_import_has_no_approval_audit(tmp_path, monkeypatch):
     monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
     shutil.copytree(ROOT / "tenants/yourhelp", tmp_path / "tenants/yourhelp")
