@@ -47,7 +47,7 @@ class TelegramPublisher(HttpPublisher):
                 if not Path(asset.source).is_file():
                     raise PublishRejected("Telegram media file does not exist")
         parts = []
-        caption = slot.caption
+        caption = slot.for_channel(channel.id).caption
         if not media or len(caption) > 1024:
             # Plain text avoids entity parsing ambiguity; Telegram limits messages to 4096 characters.
             for start in range(0, len(caption), 4096):

@@ -98,7 +98,8 @@ def admit(slot: Slot, tenant: Tenant, existing: list[Slot], *,
             violations.append(f"daily cap: channel {channel_id}")
         try:
             channel = tenant.channel(channel_id)
-            capability = "carousel" if slot.kind == Kind.POST and len(slot.media_ids) > 1 else slot.kind.value
+            several = len(slot.for_channel(channel_id).media_ids) > 1
+            capability = "carousel" if slot.kind == Kind.POST and several else slot.kind.value
             if capability not in channel.capabilities:
                 violations.append(f"channel {channel_id} lacks capability {capability}")
         except ValueError:

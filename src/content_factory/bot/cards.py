@@ -256,6 +256,7 @@ def _card(row: Any) -> Card:
 TEXTS: dict[str, dict[str, str]] = {
     "en": {
         "head": "{tenant} · {kind} · {when}", "channels": "Channels: {names}", "media": "Media: {count}",
+        "media_for": "Media {names}: {numbers}",
         "text": "Text:", "text_for": "Text {names}:", "no_text": "(no text)",
         "text_above": "(too long for this card, the whole text is in the messages above, {count} characters)",
         "deadline": "#{id} · answer needed before {when}",
@@ -277,6 +278,7 @@ TEXTS: dict[str, dict[str, str]] = {
     },
     "ru": {
         "head": "{tenant} · {kind} · {when}", "channels": "Каналы: {names}", "media": "Медиа: {count}",
+        "media_for": "Медиа {names}: {numbers}",
         "text": "Текст:", "text_for": "Текст {names}:", "no_text": "(без текста)",
         "text_above": "(не влезает в карточку, весь текст в сообщениях выше, {count} знаков)",
         "deadline": "#{id} · ответ нужен до {when}",
@@ -298,6 +300,7 @@ TEXTS: dict[str, dict[str, str]] = {
     },
     "uk": {
         "head": "{tenant} · {kind} · {when}", "channels": "Канали: {names}", "media": "Медіа: {count}",
+        "media_for": "Медіа {names}: {numbers}",
         "text": "Текст:", "text_for": "Текст {names}:", "no_text": "(без тексту)",
         "text_above": "(не вміщується в картку, весь текст у повідомленнях вище, {count} знаків)",
         "deadline": "#{id} · відповідь потрібна до {when}",
@@ -339,7 +342,8 @@ def _when(moment: datetime, tenant: Tenant, language: str) -> str:
 
 
 def _kind(slot: Slot) -> str:
-    return "carousel" if slot.kind == "post" and len(slot.media_ids) > 1 else slot.kind.value
+    several = any(len(slot.for_channel(c).media_ids) > 1 for c in slot.channel_ids)
+    return "carousel" if slot.kind == "post" and several else slot.kind.value
 
 
 def _keyboard(nonce: str, language: str) -> Keyboard:
@@ -351,8 +355,9 @@ def _keyboard(nonce: str, language: str) -> Keyboard:
 
 
 def layout(tenant: Tenant, slot: Slot, assets: Sequence[Any], card_id_short: str, language: str) -> tuple[str, list[str]]:
-    """(card text, messages to send before the card). One block per distinct channel text (today all channels
-    share the slot caption), so the approver sees which channel carries which words. A text that does not fit the
+    """(card text, messages to send before the card). One block per distinct channel text, so the approver sees which
+    channel carries which words, and one media line per distinct channel list when they differ: the numbers are the
+    order of the previews (every file of the slot, as `Slot.all_media_ids`). A text that does not fit the
     4096 limit is sent whole in the messages before the card and the card points to them: the approval covers the
     whole text and the approver must be able to read all of it."""
     networks = {c.id: NETWORKS.get(c.type, c.id) for c in tenant.channels}
@@ -367,8 +372,15 @@ def layout(tenant: Tenant, slot: Slot, assets: Sequence[Any], card_id_short: str
         head.append(_t(language, "media", count=len(assets)))
     foot = _t(language, "deadline", id=card_id_short, when=_when(slot.at, tenant, language))
     groups: dict[str, list[str]] = {}
+    lists: dict[tuple[str, ...], list[str]] = {}
     for channel_id in slot.channel_ids:
-        groups.setdefault(slot.caption, []).append(by_channel[channel_id])
+        own = slot.for_channel(channel_id)
+        groups.setdefault(own.caption, []).append(by_channel[channel_id])
+        lists.setdefault(tuple(own.media_ids), []).append(by_channel[channel_id])
+    if len(lists) > 1:
+        number = {asset_id: n for n, asset_id in enumerate(slot.all_media_ids, 1)}
+        head += [_t(language, "media_for", names=", ".join(names),
+                    numbers=", ".join(f"№{number[a]}" for a in media_ids) or "0") for media_ids, names in lists.items()]
     overhead = len("\n".join([*head, foot])) + 80 * len(groups)
     budget = max(200, (TELEGRAM_TEXT_LIMIT - overhead) // len(groups))
     body, before = [], []

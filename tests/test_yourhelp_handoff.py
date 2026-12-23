@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import email
 import fcntl
 import hashlib
 import importlib
@@ -28,7 +29,10 @@ from typer.testing import CliRunner
 from content_factory import cli, guard_journal, storage
 from content_factory.admission import ReserveRequest, StepRequest, decide, decide_step
 from content_factory.api.policy import create_app, sign_request, sign_response
-from content_factory.models import ActivePublisher, Result, Slot, State
+from content_factory.importers.common import process_report
+from content_factory.importers.yourhelp import read_yourhelp
+from content_factory.models import ActivePublisher, Result, Slot, State, TenantKind
+from content_factory.scheduler import tick
 from content_factory.storage import Store, lock_file, utc_text
 from guardkit import KEYS, ORG, ORG_KEY, SECRET, build_world
 from postiz_fake import FakePostiz
@@ -674,6 +678,152 @@ def transport(rehearsal, legacy_modules, monkeypatch, offline_http):
     offline_http.post("https://api.telegram.org/botsynthetic-transport/sendMessage").mock(side_effect=factory)
     monkeypatch.setattr(urllib.request, "urlopen", legacy)
     return counters
+
+
+CDN = "https://media.test/"
+LONG = "Synthetic paragraph. " * 60  # over the 1024-character caption limit, with a trailing space legacy strips
+CONTENT_ROWS = {
+    "reel": {"kind": "reel", "file": "reels/r1.mp4", "urls": [CDN + "r1.mp4"], "caption": "Shared words",
+             "tg_caption": "Telegram words"},
+    "reel, long text": {"kind": "reel", "file": "reels/r1.mp4", "urls": [CDN + "r1.mp4"], "caption": "Shared words",
+                        "tg_caption": LONG},
+    "one photo": {"kind": "photos", "urls": [CDN + "1.jpg"], "caption": "Shared words"},
+    "photos": {"kind": "photos", "urls": [CDN + "2.jpg", CDN + "1.jpg", CDN + "3.mp4"], "caption": "Shared words",
+               "tg_caption": " Telegram words\n"},
+    "tg_urls": {"kind": "photos", "urls": [CDN + "1.jpg", CDN + "2.jpg"], "caption": "Shared words",
+                "tg_urls": [CDN + "tg2.jpg", CDN + "tg1.jpg"]},
+    "photos, long text": {"kind": "photos", "urls": [CDN + "1.jpg", CDN + "2.jpg"], "caption": LONG},
+    "twelve photos": {"kind": "photos", "urls": [f"{CDN}{n}.jpg" for n in range(12)], "caption": "Shared words"},
+    "text": {"kind": "photos", "urls": [], "caption": "Shared words", "tg_caption": ""},
+}
+
+
+def import_row(rehearsal, tmp_path, row):
+    """One row through the real importer, with every channel still owned by legacy."""
+    clock, tenant, root, *_ = rehearsal
+    tenant.kind = TenantKind.CHARITY
+    tenant.channel(TARGET).active_publisher = LEGACY
+    for channel, channel_type in zip(tenant.channels, ("tg_channel", "fb_page", "ig"), strict=True):
+        channel.type, channel.capabilities = channel_type, ["post", "carousel", "story", "reel"]
+    tenant.schedule.daily_caps.update(reel=20, story=20)
+    (root / "reels").mkdir(exist_ok=True)
+    (root / "reels/r1.mp4").write_bytes(b"synthetic reel")
+    item = {"id": "row", "at": (AT + timedelta(hours=1)).astimezone(KYIV).replace(tzinfo=None).isoformat(),
+            "channels": ["fb", "ig", "tgcamp"], **row}
+    write_json(root / "slots.json", [item])
+    store = Store(tmp_path / "content.sqlite3")
+    store.migrate()
+    store.register(tenant)
+    report = read_yourhelp(root / "slots.json", now=AT)
+    process_report(tenant, "yourhelp", report, store=store)
+    assert report.added == 1, report
+    return store, item
+
+
+def telegram_call(method, fields, files):
+    """(method, text, [(type, URL or uploaded bytes)]) whichever wire format the sender chose."""
+    def ref(value):
+        return files[value.removeprefix("attach://")] if value.startswith("attach://") else value
+
+    if method == "sendMediaGroup":
+        media = fields["media"] if isinstance(fields["media"], list) else json.loads(fields["media"])
+        assert not any("caption" in entry for entry in media[1:])
+        return method, media[0].get("caption", ""), [(entry["type"], ref(entry["media"])) for entry in media]
+    kind = {"sendPhoto": "photo", "sendVideo": "video"}.get(method)
+    text = fields.get("caption", "") if kind else fields["text"]
+    return method, text, [(kind, files[kind] if kind in files else fields[kind])] if kind else []
+
+
+def telegram_wire(url, content_type, body):
+    method = urlparse(url).path.rsplit("/", 1)[1]
+    if content_type.startswith("application/json"):
+        fields, files = json.loads(body), {}
+    else:
+        fields, files = {}, {}
+        message = email.message_from_bytes(f"Content-Type: {content_type}\r\n\r\n".encode() + body)
+        for part in message.get_payload():
+            name = part.get_param("name", header="content-disposition")
+            content = part.get_payload(decode=True)
+            if part.get_filename():
+                files[name] = content
+            else:
+                fields[name] = content.decode()
+    assert str(fields["chat_id"]) == "-1000000000001"
+    call = telegram_call(method, fields, files)
+    messages = [{"message_id": n + 1} for n in range(max(1, len(call[2])))]
+    return call, {"ok": True, "result": messages if method == "sendMediaGroup" else messages[0]}
+
+
+@pytest.mark.parametrize("name", CONTENT_ROWS)
+def test_telegram_gets_from_the_factory_what_legacy_would_send(rehearsal, legacy_modules, monkeypatch, tmp_path,
+                                                               offline_http, name):
+    clock, tenant, _, *_ = rehearsal
+    slots, _ = legacy_modules
+    sent = {"legacy": [], "factory": []}
+
+    def legacy(request, **kwargs):
+        call, reply = telegram_wire(request.full_url, request.get_header("Content-type"), request.data)
+        sent["legacy"].append(call)
+        return BytesIO(json.dumps(reply).encode())
+
+    def factory(request):
+        call, reply = telegram_wire(str(request.url), request.headers["content-type"], request.content)
+        sent["factory"].append(call)
+        return httpx.Response(200, json=reply)
+
+    monkeypatch.setattr(urllib.request, "urlopen", legacy)
+    monkeypatch.setattr(slots, "video_meta", lambda path: {})
+
+    def open_gate():  # the ownership gate of the handoff patch has its own tests
+        pass
+
+    open_gate.tgcamp_delivery = True
+    monkeypatch.setattr(slots.A, "GUARD", open_gate)
+    offline_http.post(url__startswith="https://api.telegram.org/botsynthetic-transport/").mock(side_effect=factory)
+    store, item = import_row(rehearsal, tmp_path, CONTENT_ROWS[name])
+    with store:
+        slots.publish_channel(item, "tgcamp", slots.media_path(item), {}, None)
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='factory' WHERE id=?", (TARGET,))
+        clock.at = AT + timedelta(hours=1)
+        report = tick(store, tenant, clock=clock.now, decision_clock=clock.now)
+        assert (report.blocked, report.failed) == (0, 0), store.deliveries(tenant.slug)
+        delivery, = store.deliveries(tenant.slug)
+        assert (delivery.channel_id, delivery.state) == (TARGET, State.PUBLISHED), delivery
+    if name == "one photo":  # the one accepted difference: a one-item album is the same post as sendPhoto
+        assert [call[0] for call in sent["legacy"]] == ["sendMediaGroup"]
+        sent["legacy"] = [("sendPhoto", *call[1:]) for call in sent["legacy"]]
+    assert sent["factory"] == sent["legacy"]
+
+
+@pytest.mark.parametrize("row", [
+    *CONTENT_ROWS.values(),
+    {"kind": "story", "urls": [CDN + "s1.jpg", CDN + "s2.jpg"], "caption": "Not shown"},
+    {"kind": "story", "file": "reels/r1.mp4", "urls": [CDN + "s1.mp4"], "caption": "Not shown"},
+    {"kind": "photos", "fb_feed_video": True, "urls": [CDN + "v.mp4", CDN + "v2.mp4"], "caption": "Shared words"},
+])
+def test_facebook_and_instagram_content_matches_the_legacy_senders(rehearsal, legacy_modules, monkeypatch, tmp_path, row):
+    slots, _ = legacy_modules
+    sent = {}
+
+    def record(channel, text, media):
+        sent[channel] = (text, [str(source) for source in media])
+        return {}
+
+    monkeypatch.setattr(slots.A, "fb_reel", lambda path, text: record("fb", text, [path]))
+    monkeypatch.setattr(slots.A, "fb_photos", lambda urls, text: record("fb", text, urls))
+    monkeypatch.setattr(slots, "fb_feed_video", lambda url, text: record("fb", text, [url]))
+    monkeypatch.setattr(slots, "fb_story", lambda url, path: record("fb", "", [path if slots.is_video(url) else url]))
+    monkeypatch.setattr(slots, "ig_story", lambda url, **kw: record("ig", "", [url]))
+    monkeypatch.setattr(slots.A, "ig_post", lambda kind, urls, text, **kw: record(
+        "ig", text, urls[:1] if kind == "reel" else urls))
+    store, item = import_row(rehearsal, tmp_path, row)
+    with store:
+        slot, = store.slots("yourhelp")
+        for channel in ("fb", "ig"):
+            slots.publish_channel(item, channel, slots.media_path(item), {}, None)
+            own = slot.for_channel(f"yourhelp-{channel}")
+            assert (own.caption, [asset.source for asset in store.media(own)]) == sent[channel]
 
 
 @pytest.mark.parametrize("factory_publisher", ["telegram", "postiz"])

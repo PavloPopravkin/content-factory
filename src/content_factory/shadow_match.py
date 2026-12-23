@@ -90,11 +90,13 @@ def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, 
             continue
         channels = legacy_channels(tenant, entry)
         slot, assets = legacy_slot(tenant, "yourhelp", entry, channels)
-        fingerprint = _content_hash(slot, assets)
+        by_id = {asset.id: asset for asset in assets}
         for token, at in times.items():
             receipt = entry.receipts.get(token)
-            timeline.append((Publication(slot.id, channels[token], at, fingerprint, receipt.state if receipt else None,
-                                         entry.legacy_id), slot, assets))
+            own = slot.for_channel(channels[token])
+            sent = [by_id[asset_id] for asset_id in own.media_ids]
+            timeline.append((Publication(slot.id, channels[token], at, _content_hash(own, sent),
+                                         receipt.state if receipt else None, entry.legacy_id), own, sent))
     timeline.sort(key=lambda item: (item[0].at, item[0].slot_id, item[0].channel_id))
 
     expected: dict[str, list[Publication]] = defaultdict(list)
@@ -104,7 +106,7 @@ def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, 
     for post, slot, assets in timeline:
         if post.at >= start:
             expected[post.channel_id].append(post)
-        candidate = slot.model_copy(update={"at": post.at, "channel_ids": [post.channel_id]})
+        candidate = slot.model_copy(update={"at": post.at})
         if post.at >= start:
             reasons = (shabbat_violations(post.at, tenant, "send", assets)
                        + admit(candidate, tenant, list(history.values()), channel_attempts=attempts))
@@ -154,16 +156,16 @@ def _factory_posts(tenant: Tenant, store: Store, start: datetime, end: datetime)
         )
         SELECT id, channel_id, at, receipt, external_ids FROM channel_times WHERE at>=? AND at<? ORDER BY at,id,channel_id
         """, (IMPORTED_DELIVERY_PREFIX, tenant.slug, utc_text(start), utc_text(end)))
-    fingerprints = {}
+    slots: dict[str, Slot] = {}
     types = {channel.id: channel.type for channel in tenant.channels}
     for slot_id, channel_id, at, receipt, external_ids in rows:
         if receipt == State.PUBLISHED and not has_public_receipt(json.loads(external_ids), types.get(channel_id, "")):
             receipt = State.UNKNOWN
-        if slot_id not in fingerprints:
-            slot = store.get_slot(tenant.slug, slot_id)
-            fingerprints[slot_id] = _content_hash(slot, store.media(slot))
-        found[channel_id].append(Publication(slot_id, channel_id, datetime.fromisoformat(at), fingerprints[slot_id],
-                                             receipt))
+        if slot_id not in slots:
+            slots[slot_id] = store.get_slot(tenant.slug, slot_id)
+        own = slots[slot_id].for_channel(channel_id)
+        found[channel_id].append(Publication(slot_id, channel_id, datetime.fromisoformat(at),
+                                             _content_hash(own, store.media(own)), receipt))
     return found
 
 

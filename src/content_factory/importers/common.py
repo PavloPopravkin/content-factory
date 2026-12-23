@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from ..config import Tenant
-from ..models import (ActivePublisher, Asset, AssetOrigin, Delivery, Kind, Part, Slot, State, TenantKind,
+from ..models import (ActivePublisher, Asset, AssetOrigin, ChannelContent, Delivery, Kind, Part, Slot, State, TenantKind,
                       imported_delivery_key)
 from ..storage import LegacyOwnershipError, Store, require_legacy_publishers
 
@@ -46,6 +46,8 @@ class Entry:
     media: list[str]
     receipts: dict[str, Receipt] = field(default_factory=dict)
     variants: dict[str, Any] = field(default_factory=dict)
+    # Channel token -> (own caption, own media sources, each a subset of `media`); None inherits. Planned entries only.
+    contents: dict[str, tuple[str | None, list[str] | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -256,8 +258,12 @@ def legacy_slot(tenant: Tenant, importer: str, entry: Entry, channel_ids: dict[s
               meta={"legacy_id": entry.legacy_id, "legacy_importer": importer})
         for source in entry.media
     ]
+    by_source = {a.source: a.id for a in assets}
+    content = {channel_ids[token]: ChannelContent(
+        caption=caption, media_ids=None if media is None else [by_source[source] for source in media])
+        for token, (caption, media) in entry.contents.items()}
     slot = Slot(id=slot_id, tenant_slug=slug, at=entry.at, kind=entry.kind, caption=entry.caption,
-                channel_ids=list(channel_ids.values()), media_ids=[a.id for a in assets])
+                channel_ids=list(channel_ids.values()), media_ids=[a.id for a in assets], channel_content=content)
     return slot, assets
 
 

@@ -43,7 +43,7 @@ SECURE = Path("/secure")
 SYS_DEV_BLOCK = Path("/sys/dev/block")
 TENANT = "yourhelp"
 CHANNELS = {"yourhelp-fb": "fb_page", "yourhelp-ig": "ig", "yourhelp-tgcamp": "tg_channel"}
-HANDOFF_MIGRATIONS = {18, 19}
+HANDOFF_MIGRATIONS = {18, 19, 20}
 SIDECARS = ("-wal", "-shm", "-journal")
 RECEIPT = ".receipt.json"
 RECEIPT_VERSION = 1
@@ -394,7 +394,9 @@ def inspect(image: bytes, *, fresh: bool = True) -> dict:
             raise Refused("planned_slot_due_since_import")
 
         # Without --media-root an import from a copied plan resolves relative files against that copy.
-        media = db.execute("""SELECT json_extract(a.data,'$.source') FROM slot_asset sa
+        media = db.execute("""SELECT json_extract(a.data,'$.source') FROM
+                (SELECT tenant_slug, slot_id, asset_id FROM slot_asset
+                 UNION SELECT tenant_slug, slot_id, asset_id FROM slot_channel_asset) sa
             JOIN asset a ON a.tenant_slug=sa.tenant_slug AND a.id=sa.asset_id
             WHERE NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=sa.tenant_slug AND d.slot_id=sa.slot_id)""")
         if not all(source.startswith(("http://", "https://", f"{LEGACY_DIRECTORY}/")) for source, in media):

@@ -117,6 +117,20 @@ class Asset(Model):
         return data
 
 
+class ChannelContent(Model):
+    """What one channel of a slot has of its own. None inherits the slot's shared value; "" and [] are explicit."""
+    caption: str | None = None
+    media_ids: list[str] | None = None
+
+    @model_validator(mode="after")
+    def says_something(self) -> "ChannelContent":
+        if self.caption is None and self.media_ids is None:
+            raise ValueError("channel content needs its own caption or media")
+        if self.media_ids is not None and len(set(self.media_ids)) != len(self.media_ids):
+            raise ValueError("media_ids must be unique")
+        return self
+
+
 class Slot(Model):
     id: str = Field(default_factory=new_id)
     tenant_slug: str
@@ -130,9 +144,30 @@ class Slot(Model):
     cancelled: bool = False
     approved_hash: str | None = None
     missed: bool = False
+    channel_content: dict[str, ChannelContent] = Field(default_factory=dict)
+
+    def for_channel(self, channel_id: str) -> "Slot":
+        """The slot as this channel publishes it: the only reader of `channel_content`. Hash, publishers, the legacy
+        bridge, the draft mirror, cards, admin and shadow comparison all take a channel's text and media from here."""
+        if channel_id not in self.channel_ids:
+            raise ValueError(f"slot {self.id} has no channel {channel_id}")
+        own = self.channel_content.get(channel_id)
+        return self.model_copy(update={
+            "channel_ids": [channel_id], "channel_content": {},
+            "caption": self.caption if own is None or own.caption is None else own.caption,
+            "media_ids": self.media_ids if own is None or own.media_ids is None else own.media_ids})
+
+    @property
+    def all_media_ids(self) -> list[str]:
+        """Every asset that some channel of the slot publishes, once."""
+        if not self.channel_content:
+            return self.media_ids
+        return list(dict.fromkeys(a for c in self.channel_ids for a in self.for_channel(c).media_ids))
 
     @model_validator(mode="after")
     def unique_references(self) -> "Slot":
+        if not self.channel_content.keys() <= set(self.channel_ids):
+            raise ValueError("channel_content names a channel outside channel_ids")
         if self.approved_version is not None and self.approved_version > self.version:
             raise ValueError("approved_version cannot exceed version")
         if len(set(self.channel_ids)) != len(self.channel_ids):

@@ -312,8 +312,8 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
         reserved = False
         try:
             if not remove:
-                media = store.media(slot)
-                slot_hash = store.content_hash(slot, media=media)
+                media = store.media(slot.for_channel(channel_id))
+                slot_hash = store.content_hash(slot, media=store.media(slot))
             gate()
             adapter = factory(channel, client, gate, lambda _: None)
             if not isinstance(adapter, PostizPublisher):
@@ -522,7 +522,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             def send_gate() -> None:
                 fresh = store.check_approval(store.get_slot(tenant.slug, slot.id))
                 if (fresh.version != slot.version or fresh.caption != slot.caption
-                        or fresh.media_ids != slot.media_ids or set(fresh.channel_ids) != set(slot.channel_ids)
+                        or fresh.media_ids != slot.media_ids or fresh.channel_content != slot.channel_content
+                        or set(fresh.channel_ids) != set(slot.channel_ids)
                         or (fingerprint is not None and store.content_hash(fresh) != fingerprint)):
                     raise PolicyBlocked("slot content changed during submission")
                 if (tenant.slug, channel_id) == YOURHELP_TGCAMP and (
@@ -534,7 +535,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 # approval and limits before every publishing HTTP request), and so does the selection before the
                 # delivery fence. The media of the fresh slot set the send lead (a transfer may end after the
                 # window opens).
-                media = store.media(fresh)
+                media = store.media(fresh.for_channel(channel_id))
                 history = store.history(tenant.slug)
                 attempts = store.channel_attempts(tenant.slug)
                 late = clock() - fresh.at > timedelta(minutes=tenant.schedule.max_lateness_minutes)
@@ -557,7 +558,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
 
             try:
                 channel = tenant.channel(channel_id)
-                media = store.media(slot)
+                media = store.media(slot.for_channel(channel_id))
                 send_gate()  # selection: a deny hashes nothing, builds no adapter and writes no delivery
                 fingerprint = store.content_hash(slot)
                 adapter = factory(channel, client, send_gate, checkpoint)

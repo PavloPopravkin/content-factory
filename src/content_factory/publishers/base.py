@@ -115,7 +115,7 @@ class HttpPublisher:
 def validate_slot_context(slot: Slot, channel: Channel, media: list[Asset]) -> None:
     """The slot, its channel and its media belong together; checked before any byte leaves the process."""
     if (channel.id not in slot.channel_ids or any(a.tenant_slug != slot.tenant_slug for a in media)
-            or [a.id for a in media] != slot.media_ids):
+            or [a.id for a in media] != slot.for_channel(channel.id).media_ids):
         raise PublishRejected("tenant, slot, channel or media context mismatch")
 
 

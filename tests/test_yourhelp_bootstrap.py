@@ -27,7 +27,7 @@ finally:
     sys.path.pop(0)
 
 COUNTS = {"slots": 5, "planned": 2, "history": 3, "receipts_public": 1, "receipts_sparse": 1, "receipts_unknown": 1,
-          "skipped": 2, "migration": 19}
+          "skipped": 2, "migration": 20}
 
 
 def write_plan(directory):

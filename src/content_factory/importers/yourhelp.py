@@ -8,9 +8,9 @@ import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from ..models import State
-from .common import (CHANNEL_TYPES, VIDEO, Receipt, Report, entry_from_plan, has_public_receipt, identifier, journal_rows,
-                     merge_receipts, read_json, read_receipts, strings, time_at)
+from ..models import Kind, State
+from .common import (CHANNEL_TYPES, VIDEO, Entry, Receipt, Report, entry_from_plan, has_public_receipt, identifier,
+                     journal_rows, merge_receipts, read_json, read_receipts, reference, strings, time_at)
 
 KYIV = ZoneInfo("Europe/Kyiv")
 PROTECTED_DONOR = re.compile(r"(?:^|[-_ ])ND[-_ ]?0?(?:8|9|15)(?!\d)", re.IGNORECASE)
@@ -121,7 +121,7 @@ def _media(row: dict, receipts: dict[str, Receipt]) -> list[str]:
     media = []
     if "fb" in receipts:
         if kind == "story":
-            video_story = urls and Path(urlsplit(urls[0]).path).suffix.lower() in VIDEO
+            video_story = urls and _is_video(urls[0])
             media.extend(file if video_story else urls[:1])
         elif row.get("fb_feed_video"):
             media.extend(urls[:1])
@@ -132,6 +132,43 @@ def _media(row: dict, receipts: dict[str, Receipt]) -> list[str]:
     if telegram:
         media.extend(file if kind == "reel" else tg_urls or urls)
     return media
+
+
+def _is_video(url: str) -> bool:
+    return Path(urlsplit(url).path).suffix.lower() in VIDEO
+
+
+def _legacy_content(row: dict, token: str) -> tuple[str, list[str]]:
+    """Text and ordered media `slots.publish_channel` sends to this channel; an empty list where it needs a source."""
+    kind, urls = row.get("kind"), row.get("urls") or []
+    file = [row["file"]] if row.get("file") else []
+    if token in ("tgcamp", "tg"):
+        text = row.get("tg_caption") or row.get("caption") or ""
+        if not isinstance(text, str):
+            raise ValueError("invalid caption")
+        return text.strip(), file if kind == "reel" else (row.get("tg_urls") or urls)[:10]
+    text = row.get("caption", row.get("tg_caption", ""))
+    if kind == "story":  # the story senders take no caption
+        return "", file if token == "fb" and urls and _is_video(urls[0]) else urls[:1]
+    if token == "fb":
+        return text, urls[:1] if row.get("fb_feed_video") else file if kind == "reel" else urls
+    return text, urls[:1] if kind == "reel" else urls
+
+
+def _contents(row: dict, entry: Entry, parent: Path) -> dict[str, tuple[str | None, list[str] | None]]:
+    """Per channel, only what differs from the shared content of a planned entry."""
+    contents = {}
+    for token in entry.channels:
+        if token not in ("fb", "ig", "tgcamp", "tg"):
+            continue  # slots.py sends nothing else
+        text, sources = _legacy_content(row, token)
+        media = list(dict.fromkeys(reference(value, parent) for value in sources))
+        # Legacy fails on a reel, a story or a feed video without its source. Keep the shared media visible instead.
+        broken = not media and (entry.kind != Kind.POST or row.get("fb_feed_video"))
+        own = (None if text == entry.caption else text, None if broken or media == entry.media else media)
+        if own != (None, None):
+            contents[token] = own
+    return contents
 
 
 def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path: Path | None = None,
@@ -226,6 +263,8 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
                     report.skipped["past plan entry without a publication receipt"] += 1
                     continue
             entry = entry_from_plan(row, media_root or source.parent, KYIV, _media(row, receipts), receipts)
+            if not receipts:
+                entry.contents = _contents(row, entry, media_root or source.parent)
             entry.variants = {key: row[key] for key in ("tg_caption", "fb_feed_video") if key in row}
             if "tg_urls" in row and (not receipts or "tgcamp" in receipts or "tg" in receipts):
                 entry.variants["tg_urls"] = row["tg_urls"]

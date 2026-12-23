@@ -17,8 +17,8 @@ from typing import Any, Iterator
 from pydantic import AwareDatetime
 
 from .config import Tenant
-from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, Delivery, Member, Model, Part, Result, Role, Slot, State,
-                     new_id)
+from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, ChannelContent, Delivery, Member, Model, Part, Result,
+                     Role, Slot, State, new_id)
 
 HASH_VERSION = 2
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}")
@@ -99,8 +99,16 @@ def execution_payload(slot: Slot, channels: list[dict[str, Any]], media: list[As
     """Canonical per-channel publish payload (PLAN-PLATFORM 4 п.1). Every part of it gates the approval."""
     when = slot.at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     digests = [media_digest(a) for a in media]
+    by_id = {a.id: digest for a, digest in zip(media, digests)}
+
+    def content(channel_id: str) -> dict[str, Any]:
+        if not slot.channel_content:  # byte-identical to the payload approved before channels had their own content
+            return {"text": slot.caption, "media": digests}
+        own = slot.for_channel(channel_id)
+        return {"text": own.caption, "media": [by_id[a] for a in own.media_ids]}
+
     return {"v": HASH_VERSION, "tenant": slot.tenant_slug, "kind": str(slot.kind), "when_utc": when,
-            "channels": [{"config": config, "text": slot.caption, "media": digests}
+            "channels": [{"config": config, **content(config["id"])}
                          for config in sorted(channels, key=lambda c: c["id"])]}
 
 
@@ -524,16 +532,21 @@ class Store:
 
     def delivered_asset_ids(self, tenant: str) -> set[str]:
         """Assets of slots with a delivery that may be public: already-published frames. A failed delivery still
-        counts when it keeps a saved part (e.g. one story of a sequence went out before the next one failed)."""
-        return {r[0] for r in self.db.execute("""SELECT DISTINCT sa.asset_id FROM slot_asset sa
+        counts when it keeps a saved part (e.g. one story of a sequence went out before the next one failed).
+        The shared list counts whichever channel was delivered, a channel's own list only with its own delivery."""
+        return {r[0] for r in self.db.execute("""SELECT sa.asset_id FROM
+                (SELECT tenant_slug,slot_id,NULL AS channel_id,asset_id FROM slot_asset
+                 UNION ALL SELECT tenant_slug,slot_id,channel_id,asset_id FROM slot_channel_asset) sa
             JOIN delivery d ON d.tenant_slug=sa.tenant_slug AND d.slot_id=sa.slot_id
+                AND (sa.channel_id IS NULL OR d.channel_id=sa.channel_id)
             WHERE sa.tenant_slug=? AND (d.state IN ('submitting','accepted','published','unknown')
                 OR EXISTS (SELECT 1 FROM part p WHERE p.tenant_slug=d.tenant_slug AND p.delivery_id=d.id))""",
                                                   (tenant,))}
 
     def media(self, slot: Slot) -> list[Asset]:
+        """Every asset the slot publishes; for one channel pass `slot.for_channel(channel_id)`."""
         assets = []
-        for asset_id in slot.media_ids:
+        for asset_id in slot.all_media_ids:
             row = self.db.execute("SELECT data FROM asset WHERE tenant_slug=? AND id=?",
                                   (slot.tenant_slug, asset_id)).fetchone()
             if row is None:
@@ -564,7 +577,26 @@ class Store:
                             [(slot.tenant_slug, slot.id, c) for c in slot.channel_ids])
         self.db.executemany("INSERT INTO slot_asset VALUES(?,?,?,?)",
                             [(slot.tenant_slug, slot.id, a, i) for i, a in enumerate(slot.media_ids)])
+        self._insert_channel_content(slot)
         self._event(slot.tenant_slug, "slot_added", slot_id=slot.id)
+
+    def _insert_channel_content(self, slot: Slot) -> None:
+        for channel_id, own in slot.channel_content.items():
+            key = (slot.tenant_slug, slot.id, channel_id)
+            self.db.execute("INSERT INTO slot_channel_content VALUES(?,?,?,?,?)",
+                            (*key, own.caption, own.media_ids is not None))
+            self.db.executemany("INSERT INTO slot_channel_asset VALUES(?,?,?,?,?)",
+                                [(*key, a, i) for i, a in enumerate(own.media_ids or [])])
+
+    def _channel_content(self, tenant: str, slot_id: str) -> dict[str, dict[str, Any]]:
+        content = {}
+        for channel_id, caption, own_media in self.db.execute("""SELECT channel_id,caption,own_media
+                FROM slot_channel_content WHERE tenant_slug=? AND slot_id=? ORDER BY channel_id""",
+                                                              (tenant, slot_id)).fetchall():
+            content[channel_id] = {"caption": caption, "media_ids": [r[0] for r in self.db.execute(
+                """SELECT asset_id FROM slot_channel_asset WHERE tenant_slug=? AND slot_id=? AND channel_id=?
+                    ORDER BY position""", (tenant, slot_id, channel_id))] if own_media else None}
+        return content
 
     def import_legacy_slot(self, slot: Slot, assets: list[Asset], deliveries: list[tuple[Delivery, list[Part]]],
                            *, importer: str, details: dict[str, Any], audit_approval: bool) -> bool:
@@ -610,6 +642,7 @@ class Store:
             "SELECT channel_id FROM slot_channel WHERE tenant_slug=? AND slot_id=? ORDER BY channel_id", (tenant, slot_id))]
         data["media_ids"] = [r[0] for r in self.db.execute(
             "SELECT asset_id FROM slot_asset WHERE tenant_slug=? AND slot_id=? ORDER BY position", (tenant, slot_id))]
+        data["channel_content"] = self._channel_content(tenant, slot_id)
         return Slot.model_validate(data)
 
     def slots(self, tenant: str) -> list[Slot]:
@@ -904,13 +937,17 @@ class Store:
             self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_cancelled", slot_id=slot_id)
 
-    def revise(self, tenant: str, slot_id: str, *, caption: str | None, at: datetime) -> Slot:
+    def revise(self, tenant: str, slot_id: str, *, caption: str | None, at: datetime,
+               channel_content: dict[str, ChannelContent] | None = None) -> Slot:
         """Edit the slot: a new version, with the approval cleared and any open card stale.
 
         The delivery check and the version bump share one write transaction, and the bump names the version it
         read. A delivery cannot begin between them, and two revisions get two versions (a card issued for the
         older one stays invalid). `caption=None` keeps the caption as the transaction reads it, so a move does
-        not overwrite a caption edited a moment earlier."""
+        not overwrite a caption edited a moment earlier.
+
+        `caption` is the shared text: a channel with its own text keeps it. `channel_content=None` keeps every
+        channel's own content; a dict replaces all of it ({} returns every channel to the shared content)."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             slot = self.get_slot(tenant, slot_id)
@@ -918,7 +955,8 @@ class Store:
                 raise ValueError("cannot revise a slot after delivery started; create a new slot")
             candidate = Slot.model_validate({**slot.model_dump(), "caption": slot.caption if caption is None else caption,
                                             "at": at, "version": slot.version + 1,
-                                            "approved_version": None, "approved_hash": None})
+                                            "approved_version": None, "approved_hash": None,
+                                            **({} if channel_content is None else {"channel_content": channel_content})})
             # The legacy loader may not move the promised boundary slot, so the factory may not either.
             if (tenant == YOURHELP_TGCAMP[0] and utc_text(candidate.at) != utc_text(slot.at)
                     and not slot.cancelled and not slot.missed and self.db.execute(
@@ -930,6 +968,12 @@ class Store:
                 (candidate.caption, utc_text(candidate.at), tenant, slot_id, slot.version)).rowcount
             if not changed:
                 raise ValueError("slot changed during the revision; read it again")
+            if channel_content is not None:
+                if any(a.origin == AssetOrigin.HISTORY for a in self.media(candidate)):
+                    raise ValueError("history assets record past posts and cannot be published")
+                for table in ("slot_channel_asset", "slot_channel_content"):
+                    self.db.execute(f"DELETE FROM {table} WHERE tenant_slug=? AND slot_id=?", (tenant, slot_id))
+                self._insert_channel_content(candidate)
             self._reset_postiz_mirror_backoff(tenant, slot_id)
             self._event(tenant, "slot_revised", slot_id=slot_id)
         return candidate

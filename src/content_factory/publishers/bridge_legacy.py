@@ -317,7 +317,12 @@ def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], targ
     instant = datetime.fromisoformat(at).replace(tzinfo=ZoneInfo(tenant.timezone)).astimezone(timezone.utc)
     if instant != slot.at.astimezone(timezone.utc).replace(second=0, microsecond=0):
         raise ValueError("DST fold cannot round-trip through legacy local time")
-    assets = store.media(slot)
+    exported = [slot.for_channel(c) for c in slot.channel_ids
+                if store.active_publisher(tenant.slug, c) == ActivePublisher.LEGACY_AUTOPOST]
+    own = exported[0]
+    if any((other.caption, other.media_ids) != (own.caption, own.media_ids) for other in exported):
+        raise ValueError("legacy publishes one text and one file list for all its channels, this slot has several")
+    assets = store.media(own)
     kind = {Kind.POST: "photos", Kind.REEL: "reel", Kind.STORY: "story"}.get(slot.kind)
     if kind is None:
         raise ValueError("invalid legacy kind")
@@ -329,11 +334,11 @@ def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], targ
         raise ValueError("reel requires exactly one video")
     if kind == "story" and len(assets) != 1:
         raise ValueError("story requires exactly one asset")
-    if not slot.caption.strip():
+    if not own.caption.strip():
         raise ValueError("caption must not be blank")
     if not set(channels) <= TOKENS or (legacy and not set(channels) <= set(legacy.channels)):
         raise ValueError("channels outside legacy allowed set")
-    if "gbp" in channels and (kind != "photos" or not 0 < len(slot.caption.replace("{link}", "").strip()) <= 1500):
+    if "gbp" in channels and (kind != "photos" or not 0 < len(own.caption.replace("{link}", "").strip()) <= 1500):
         raise ValueError("gbp needs photos and a summary of 1-1500 chars")
     if legacy and not legacy.hours[0] <= local.hour + local.minute / 60 <= legacy.hours[1]:
         raise ValueError("outside legacy hours")
@@ -360,7 +365,7 @@ def _entry(store: Store, tenant: Tenant, slot: Slot, competing: list[Slot], targ
             raise ValueError("immutable media path holds other bytes")
         media.append(MediaCopy(source, relative, asset.sha256))
     return {"id": slot.id, "at": at, "kind": kind, "channels": channels,
-            "files": [m.relative for m in media], "caption": slot.caption,
+            "files": [m.relative for m in media], "caption": own.caption,
             "cf": {"tenant": tenant.slug, "slot": slot.id, "version": slot.version, "hash": slot.approved_hash}}, media
 
 

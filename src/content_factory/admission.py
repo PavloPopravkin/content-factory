@@ -295,7 +295,8 @@ def _live_rules(store: Store, tenant: Tenant, slot: Slot, channel_id: str, post_
     candidate = slot.model_copy(update={"at": now, "channel_ids": [channel_id]})
     policy = [f"policy:{v}" for v in plan_admit(candidate, tenant, store.history(tenant.slug),
                                                 channel_attempts=store.channel_attempts(tenant.slug))]
-    return reasons + shabbat_violations(clock(), tenant, step, media) + owner + policy
+    own = slot.for_channel(channel_id).media_ids  # the lead comes from what this channel uploads
+    return reasons + shabbat_violations(clock(), tenant, step, [a for a in media if a.id in own]) + owner + policy
 
 
 def _needs_approval(tenant: Tenant, slot: Slot) -> bool:
@@ -381,13 +382,14 @@ def decide(store: Store, tenants: Mapping[str, Tenant], request: ReserveRequest,
     if step == "send":
         view, problems = guard_view(request)
         reasons += problems
-        observed = observed_payload(expected, view, channel_id, slot.kind, media, [p for _, p in links])
+        own = slot.for_channel(channel_id)
+        observed = observed_payload(expected, view, channel_id, slot.kind, store.media(own), [p for _, p in links])
         content_hash = payload_hash(observed)
         mismatch = [f"content_mismatch:{p}" for p in diff_paths(_keyed(expected), _keyed(observed))]
         if not mismatch and content_hash != payload_hash(expected):
             mismatch.append("content_mismatch")
         reasons += [r for r in mismatch if r not in reasons]
-        if [asset_id for asset_id, _ in links] != slot.media_ids:
+        if [asset_id for asset_id, _ in links] != own.media_ids:
             reasons.append("media_link_stale")
     if needs_approval and slot.approved_version == slot.version and slot.approved_hash != content_hash:
         reasons.append("approval_hash_mismatch")
@@ -588,7 +590,8 @@ def link_post(store: Store, tenant: str, slot_id: str, channel_id: str, postiz_p
             slot = store.get_slot(tenant, slot_id)
             if channel_id not in slot.channel_ids:
                 raise ValueError(f"slot {slot_id} does not target channel {channel_id}")
-            if len(media_paths) != len(slot.media_ids) or any(not p for p in media_paths):
+            media_ids = slot.for_channel(channel_id).media_ids
+            if len(media_paths) != len(media_ids) or any(not p for p in media_paths):
                 raise ValueError("one non-empty Postiz media path per slot asset is required")
             row = store.db.execute("SELECT postiz_post_id FROM postiz_post WHERE tenant_slug=? AND slot_id=? AND channel_id=?",
                                    (tenant, slot_id, channel_id)).fetchone()
@@ -601,7 +604,7 @@ def link_post(store: Store, tenant: str, slot_id: str, channel_id: str, postiz_p
                 store.db.execute("DELETE FROM postiz_post_media WHERE postiz_post_id=?", (postiz_post_id,))
             store.db.executemany("INSERT INTO postiz_post_media VALUES(?,?,?,?,?)",
                                  [(postiz_post_id, i, tenant, asset_id, path)
-                                  for i, (asset_id, path) in enumerate(zip(slot.media_ids, media_paths))])
+                                  for i, (asset_id, path) in enumerate(zip(media_ids, media_paths))])
             store._event(tenant, "postiz_post_linked", slot_id=slot_id,
                          details={"channel_id": channel_id, "postiz_post_id": postiz_post_id})
     except sqlite3.IntegrityError as exc:

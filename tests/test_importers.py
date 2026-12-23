@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -138,6 +139,44 @@ def test_yourhelp_import_is_read_only_until_apply_and_idempotent(tmp_path, monke
         assert fresh.id in {asset.id for asset in available_assets(store, "yourhelp")}
     assert {path: path.read_bytes() for path in originals} == originals
     assert not (tmp_path / ".slots.lock").exists()
+
+
+def test_yourhelp_reel_gives_every_channel_what_legacy_would_send(tmp_path, monkeypatch):
+    """A real plan row: slots.publish_channel uploads `file` to Facebook and Telegram and gives Instagram the URL."""
+    monkeypatch.setattr("content_factory.cli.read_yourhelp", partial(read_yourhelp, now=NOW))
+    make_tenant(tmp_path / "tenants", "yourhelp", "yourhelp")
+    (tmp_path / "reels").mkdir()
+    (tmp_path / "reels/r1.mp4").write_bytes(b"synthetic video")
+    url = "https://example.test/r1.mp4"
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "r1", "at": "2026-12-15T12:00", "kind": "reel", "channels": ["fb", "ig", "tgcamp"],
+         "file": "reels/r1.mp4", "urls": [url], "caption": "Shared words", "tg_caption": "Telegram words"}])
+    invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        slot, = store.slots("yourhelp")
+        sent = {channel["config"]["id"]: (channel["text"], [item.get("source", item["sha256"]) for item in channel["media"]])
+                for channel in store.payload(slot)["channels"]}
+    digest = hashlib.sha256(b"synthetic video").hexdigest()
+    assert sent == {"yourhelp-fb": ("Shared words", [digest]), "yourhelp-ig": ("Shared words", [url]),
+                    "yourhelp-tgcamp": ("Telegram words", [digest])}
+    # A later plan with other words does not touch the imported slot, its channels' content included.
+    row = json.loads(source.read_text())[0]
+    write_json(source, [{**row, "tg_caption": "Later words", "urls": ["https://example.test/later.mp4"]}])
+    assert "added=0 existing=1" in invoke(tmp_path, "yourhelp", source, "yourhelp", "--apply")
+    with Store(tmp_path / "db/factory.sqlite3") as store:
+        assert store.slots("yourhelp") == [slot]
+
+
+def test_yourhelp_history_keeps_one_shared_content(tmp_path):
+    """A row with a receipt records what went out: no channel content, the same slot as before migration 020."""
+    source = write_json(tmp_path / "slots.json", [
+        {"id": "h1", "at": "2026-12-01T12:00", "kind": "reel", "channels": ["fb", "tgcamp"], "file": "reels/r1.mp4",
+         "urls": ["https://example.test/r1.mp4"], "caption": "Shared words", "tg_caption": "Telegram words"}])
+    write_json(tmp_path / "slots-state.json", {"h1": {
+        "status": "posted", "ts": "2026-12-01T12:01:00+02:00", "result": {"fb": {"post_id": "1_2"}, "tgcamp": {"message_id": 7}}}})
+    write_journal(tmp_path / "posted.jsonl", [])
+    entry, = read_yourhelp(source, now=NOW).entries
+    assert set(entry.receipts) == {"fb", "tgcamp"} and entry.contents == {}
 
 
 def test_yourhelp_media_root_replaces_the_directory_of_a_copied_plan(tmp_path):

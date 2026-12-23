@@ -864,7 +864,8 @@ class CuratorRunner:
     def _planned(self, now: datetime) -> list[dict[str, Any]]:
         """Slots already in the plan for the next weeks: their times count against gaps and caps, their media are
         taken. Text is left out: the curator plans around them, it does not rewrite them."""
-        return [{"at": _ts(s.at), "kind": s.kind.value, "channels": s.channel_ids, "media": s.media_ids}
+        return [{"at": _ts(s.at), "kind": s.kind.value, "channels": s.channel_ids,
+                 "media": list(dict.fromkeys([*s.media_ids, *s.all_media_ids]))}
                 for s in self.store.slots(self.tenant.slug)
                 if not s.cancelled and not s.missed and now <= s.at <= now + PLAN_HORIZON]
 
@@ -1050,7 +1051,7 @@ class CuratorRunner:
         for other in existing:
             if other.id in own or other.cancelled or other.missed:
                 continue
-            taken = sorted(set(other.media_ids) & set(slot.media_ids))
+            taken = sorted({*other.media_ids, *other.all_media_ids} & set(slot.media_ids))
             if taken:
                 reasons.append(f"media already planned in slot {other.id}: {taken}")
         return reasons

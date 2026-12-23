@@ -64,7 +64,8 @@ log = logging.getLogger(__name__)
 TICK_SERVICE = "tick"  # same value as scheduler.BEAT_SERVICE; not imported to keep the watchdog off the publish stack
 # The probe answers before `decide()` runs (no GuardEvent per minute), so the tables `decide()` and the tick need are
 # checked here instead; a half-migrated or damaged database must not look healthy because the probe is cheap.
-REQUIRED_TABLES = ("tenant", "channel", "slot", "slot_channel", "slot_asset", "asset", "delivery", "attempt", "attempt_op",
+REQUIRED_TABLES = ("tenant", "channel", "slot", "slot_channel", "slot_asset", "slot_channel_content",
+                   "slot_channel_asset", "asset", "delivery", "attempt", "attempt_op",
                    "postiz_post", "postiz_post_media", "policy_nonce", "guard_event", "guard_attempt", "guard_step",
                    "part", "approval", "approver", "publisher_bucket", "service_beat", "schema_migrations")
 DIGEST_LIMIT = 500          # denials read per digest; the rest wait for the next one

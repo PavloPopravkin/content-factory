@@ -156,6 +156,25 @@ def test_mismatches_have_only_ids_and_reasons(shadow, change, reasons):
         assert row.get("factory_id") in {slot.id, "extra", None}
 
 
+@pytest.mark.parametrize("change", [
+    "UPDATE slot_channel_content SET caption='changed'",
+    "UPDATE slot_channel_asset SET position=position+5 WHERE position=0"], ids=["text", "media order"])
+def test_a_channels_own_content_is_compared_on_that_channel_only(shadow, change):
+    urls = [f"https://media.example.test/{name}.jpg" for name in "ab"]
+    config = yaml.safe_load(shadow[0].read_text())
+    for channel in config["channels"]:
+        channel["capabilities"].append("carousel")
+    shadow[0].write_text(yaml.safe_dump(config))
+    snapshot(shadow, [{**planned("p1", channels=("fb", "tgcamp")), "urls": urls, "tg_urls": urls[::-1],
+                       "tg_caption": "Telegram words"}])
+    slot, = build_factory(shadow)
+    assert set(slot.channel_content) == {"yourhelp-tgcamp"} and run(shadow)["matched"]
+    with Store(shadow[1]) as store, store.db:
+        store.db.execute(change)
+    assert run(shadow)["mismatches"] == [{"channel_id": "yourhelp-tgcamp", "reason": "content_mismatch",
+                                            "legacy_id": "p1", "factory_id": slot.id}]
+
+
 def test_archived_channels_compare_their_own_receipt_times(shadow):
     row = planned("p1", channels=("fb", "ig"))
     snapshot(shadow, [row], journal=[

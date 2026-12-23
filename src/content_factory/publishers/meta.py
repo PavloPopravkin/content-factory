@@ -180,6 +180,7 @@ class MetaPublisher(HttpPublisher):
 
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
         validate_context(delivery, slot, channel, media)
+        slot = slot.for_channel(channel.id)
         if channel.type == "fb_page":
             return self._facebook(delivery, slot, channel, media)
         if channel.type == "ig":

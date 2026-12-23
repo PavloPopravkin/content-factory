@@ -327,6 +327,7 @@ class PostizPublisher(HttpPublisher):
         a mirror that went stale after the slot was edited can never be promoted."""
         self._require_gate()
         validate_slot_context(slot, channel, media)
+        slot = slot.for_channel(channel.id)
         settings = self._check_provider(slot, channel, media)
         if showcase:
             # The fork uses this marker to make the factory's showcase read-only in its native editor.
