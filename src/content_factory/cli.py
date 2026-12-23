@@ -6,7 +6,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-from typing import Annotated, Any, Callable
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -464,6 +464,26 @@ def publisher_handoff(ctx: typer.Context, legacy_root: Annotated[Path, typer.Opt
     typer.echo(f"tenant={tenant} channel={channel} from={expected.value} to={owner.value} next_slot={next_slot}")
     for row in unmatched:
         typer.echo(f"pending only in {row['source']}: slot {row['slot_id']} at {row['at']}")
+
+
+@app.command("delivery-resolve")
+@user_errors
+def delivery_resolve(ctx: typer.Context, slot_id: str, tenant: Annotated[str, typer.Option()],
+                     channel: Annotated[str, typer.Option()],
+                     outcome: Annotated[Literal["published", "not-published"], typer.Option()],
+                     reason: Annotated[str, typer.Option(help="What was seen in the channel; kept in the audit")],
+                     message_id: Annotated[list[int] | None, typer.Option(help="Repeat for every message")] = None,
+                     confirmed: Annotated[bool, typer.Option("--confirm-channel-checked")] = False) -> None:
+    """Close an `unknown` Telegram delivery after a person looked at the channel. Never sends or retries the post."""
+    if not confirmed:
+        raise ValueError("look at the channel first, then repeat with --confirm-channel-checked")
+    try:
+        with Store(ctx.obj.db, existing=True) as store:
+            state = store.resolve_unknown(tenant, slot_id, channel, published=outcome == "published",
+                                          message_ids=message_id or [], reason=reason)
+    except sqlite3.Error as exc:
+        raise ValueError(f"database unavailable, busy or incompatible: {exc}") from exc
+    typer.echo(f"tenant={tenant} channel={channel} slot={slot_id} from=unknown to={state.value}")
 
 
 @app.command("tick")

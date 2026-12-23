@@ -1,0 +1,19 @@
+[Unit]
+Description=Content Factory: health watchdog for YourHelp
+AssertPathIsMountPoint=/secure
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Same user as the tick: SQLite in WAL mode cannot be read without write access to the database directory.
+User=pavel
+Group=pavel
+EnvironmentFile=/secure/automation/content-factory/yourhelp/health.env
+ExecStart=/usr/bin/env ${CF_BIN} health run
+TimeoutStartSec=120s
+TimeoutStopSec=20s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full

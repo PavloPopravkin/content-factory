@@ -282,6 +282,12 @@ class Store:
             raise ValueError(f"unknown channel {channel_id!r} for tenant {tenant}")
         return ActivePublisher(row[0])
 
+    def channel_config(self, tenant: str, channel_id: str) -> dict[str, Any]:
+        row = self.db.execute("SELECT config FROM channel WHERE tenant_slug=? AND id=?", (tenant, channel_id)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown channel {channel_id!r} for tenant {tenant}")
+        return json.loads(row[0])
+
     def slot_in_publisher_window(self, slot: Slot, channel_id: str) -> bool:
         if (slot.tenant_slug, channel_id) != YOURHELP_TGCAMP:
             return True
@@ -333,6 +339,14 @@ class Store:
                 raise ValueError(f"channel {channel_id} is owned by {current.value}, expected {expected.value}")
             if owner == current:
                 raise ValueError(f"channel {channel_id} is already owned by {owner.value}")
+            if managed and owner == ActivePublisher.FACTORY:
+                # A dry publisher records "published" without sending, so both sides would skip the post in silence.
+                config = self.channel_config(tenant, channel_id)
+                if config.get("publisher") in (None, "dry"):
+                    raise ValueError(f"channel {channel_id} cannot move to factory: publisher is {config.get('publisher')}")
+                for name in ("external_id", "secret_ref"):
+                    if not (config.get(name) or "").strip():
+                        raise ValueError(f"channel {channel_id} cannot move to factory: {name} is empty")
             blocker = publisher_handoff_blocker(self, tenant, channel_id)
             if blocker:
                 raise ValueError(f"channel {channel_id} is not drained: {blocker}")
@@ -1004,6 +1018,41 @@ class Store:
         delivery.external_ids = merged
         delivery.state = result.state
         delivery.error = result.error
+
+    def resolve_unknown(self, tenant: str, slot_id: str, channel_id: str, *, published: bool,
+                        message_ids: list[int], reason: str) -> State:
+        """Record what a person saw in a Telegram channel after a lost answer. Sends nothing, retries nothing: the tick
+        and the legacy engine both skip a slot whose delivery is `published` or `failed`."""
+        if not reason.strip():
+            raise ValueError("the reason must not be empty")
+        ids = [str(i) for i in message_ids]
+        if published != bool(ids) or len(set(ids)) != len(ids) or any(i <= 0 for i in message_ids):
+            raise ValueError("give every message ID once, as a positive number, for `published` and none for `not-published`")
+        with self.lock(), self.db:  # the tick reconciles `unknown` under the same lock and would overwrite the answer
+            self.db.execute("BEGIN IMMEDIATE")
+            config = self.channel_config(tenant, channel_id)
+            if config.get("publisher") != "telegram":
+                raise ValueError(f"channel {channel_id} publishes through {config.get('publisher')}, not telegram")
+            delivery = next((d for d in self.deliveries(tenant, slot_id) if d.channel_id == channel_id), None)
+            if delivery is None or delivery.state != State.UNKNOWN:
+                raise ValueError(f"only an unknown delivery can be closed; slot {slot_id} in {channel_id} has "
+                                 f"{delivery.state.value if delivery else 'no delivery'}")
+            known = {str(i) for i in delivery.external_ids.get("message_ids", [])}
+            known |= {part.external_id for part in self.parts(tenant, delivery.id)}
+            if known - set(ids):
+                raise ValueError(f"Telegram already returned message IDs {', '.join(sorted(known))}: "
+                                 "close the delivery as published and list them too")
+            state = State.PUBLISHED if published else State.FAILED
+            external = delivery.external_ids | ({"chat_id": config["external_id"], "message_ids": ids} if ids else {})
+            self.db.execute("UPDATE delivery SET state=?,external_ids=?,error=? WHERE tenant_slug=? AND id=?",
+                            (state, json.dumps(external), None if published else "not published, checked by hand",
+                             tenant, delivery.id))
+            self._insert_parts(delivery, [Part(tenant_slug=tenant, delivery_id=delivery.id, kind="message", external_id=i)
+                                          for i in ids if i not in known])
+            self._event(tenant, "delivery_resolved", slot_id=slot_id, delivery_id=delivery.id,
+                        details={"channel_id": channel_id, "from": State.UNKNOWN, "to": state, "reason": reason,
+                                 "message_ids": ids, "previous_error": delivery.error})
+        return state
 
     def parts(self, tenant: str, delivery_id: str) -> list[Part]:
         return [Part.model_validate(dict(r)) for r in self.db.execute(

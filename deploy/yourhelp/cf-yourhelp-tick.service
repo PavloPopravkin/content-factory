@@ -1,0 +1,19 @@
+[Unit]
+Description=Content Factory: publish tick for YourHelp
+AssertPathIsMountPoint=/secure
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pavel
+Group=pavel
+EnvironmentFile=/secure/automation/content-factory/yourhelp/tick.env
+ExecStart=/usr/bin/env ${CF_BIN} tick --tenant yourhelp
+# A killed send becomes `unknown` on the next tick and is never repeated.
+TimeoutStartSec=480s
+TimeoutStopSec=20s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
