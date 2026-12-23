@@ -17,7 +17,7 @@ from content_factory import shabbat
 from content_factory.admin import screens, views
 from content_factory.admin.app import PLATFORM_SCREENS, TENANT_SCREENS, create_app
 from content_factory.config import load_tenant
-from content_factory.models import ActivePublisher, Asset, Result, Role, Slot
+from content_factory.models import Asset, Result, Role, Slot
 from content_factory.storage import migration_files
 from content_factory.storage import ApprovalDenied, ApprovalError, Store, utc_text
 
@@ -466,7 +466,9 @@ def test_channels_read_runtime_publisher_and_health_counts_tenant_only(kit):
     http, path, clock, _ = kit
     login(http, clock)
     with Store(path) as store:
-        store.set_active_publisher('demo', 'demo-channel', ActivePublisher.LEGACY_AUTOPOST, expected=ActivePublisher.FACTORY)
+        # Written directly: the handoff itself refuses a channel with an open attempt, and this page must show both.
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher='legacy_autopost' WHERE id='demo-channel'")
         data = views.tenant_data(store, 'demo')
         channels = views.channels_view(store, 'demo', data, NOW)['channels']
         assert channels[0]['active_publisher'] == 'legacy_autopost'
