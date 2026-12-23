@@ -1,6 +1,6 @@
 [Unit]
 Description=Content Factory: publish tick for YourHelp
-AssertPathIsMountPoint=/secure
+OnFailure=cf-yourhelp-alert@%n.service
 Wants=network-online.target
 After=network-online.target
 
@@ -9,6 +9,8 @@ Type=oneshot
 User=pavel
 Group=pavel
 EnvironmentFile=/secure/automation/content-factory/yourhelp/tick.env
+# Not AssertPathIsMountPoint: a failed assertion does not trigger OnFailure=.
+ExecStartPre=/usr/bin/mountpoint -q /secure
 ExecStart=/usr/bin/env ${CF_BIN} tick --tenant yourhelp
 # A killed send becomes `unknown` on the next tick and is never repeated.
 TimeoutStartSec=480s

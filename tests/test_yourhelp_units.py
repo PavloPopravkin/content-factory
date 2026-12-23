@@ -24,7 +24,10 @@ def unit(name):
 @pytest.mark.parametrize(("name", "command"), COMMANDS.items())
 def test_service_and_timer_templates(name, command):
     service, timer = unit(f"{name}.service"), unit(f"{name}.timer")
-    assert service["Unit"]["AssertPathIsMountPoint"] == "/secure"
+    # A failed Assert*= or Condition*= skips OnFailure=, so the mount is checked by a command that fails the unit.
+    assert not [key for key in service["Unit"] if key.startswith(("Assert", "Condition"))]
+    assert service["Unit"]["OnFailure"] == "cf-yourhelp-alert@%n.service"
+    assert service["Service"]["ExecStartPre"] == "/usr/bin/mountpoint -q /secure"
     run = service["Service"]
     assert run["Type"] == "oneshot" and run["User"] == "pavel"
     # No leading "-": a missing file stops the unit.
@@ -38,10 +41,16 @@ def test_service_and_timer_templates(name, command):
     assert timer["Install"]["WantedBy"] == "timers.target"
 
 
+def test_alert_unit_does_not_depend_on_the_factory_environment():
+    alert = unit("cf-yourhelp-alert@.service")
+    assert "OnFailure" not in alert["Unit"] and "EnvironmentFile" not in alert["Service"]
+    assert "notify.py --now content-factory" in alert["Service"]["ExecStart"]
+
+
 def test_templates_hold_no_secret_values_and_no_second_shabbat_rule():
     assert SECRET.search("123456789:" + "A" * 35) and SECRET.search("a1" * 16)
     files = sorted(UNITS.iterdir())
-    assert {f.name for f in files} == {"README.md", *(f"{n}.{kind}" for n in COMMANDS for kind in ("service", "timer"))}
+    assert {f.name for f in files} == {"README.md", "cf-yourhelp-alert@.service", *(f"{n}.{kind}" for n in COMMANDS for kind in ("service", "timer"))}
     for file in files:
         text = file.read_text(encoding="utf-8")
         assert not SECRET.search(text), file.name

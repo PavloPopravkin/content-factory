@@ -12,6 +12,8 @@
 - Файлы окружения: `root:root`, 0600, systemd читает их сам. Значения вносит оператор на сервере, в репозитории только имена:
   - `/secure/automation/content-factory/yourhelp/tick.env`: `CF_BIN` (абсолютный путь `cf`), `CF_DB`, `CF_TENANTS_ROOT` и переменная с именем из `secret_ref` канала.
   - `/secure/automation/content-factory/yourhelp/health.env`: `CF_BIN`, `CF_DB`, `CF_TENANTS_ROOT`, `CF_HEALTH_DB`, `CF_ALERT_BOT_ID`, `CF_ALERT_CHAT_ID`, `CF_ALERT_BOT_TOKEN_REF` (имя переменной) и сама эта переменная.
+- `CF_BIN`, `CF_DB` и `CF_TENANTS_ROOT` не держать в `/tmp` и `/var/tmp`: `PrivateTmp` их прячет. Код лежит в неизменяемом каталоге выпуска на `/secure`.
+- `ProtectHome` не добавлять: закроет `/root`. `chmod 700 /root` обнуляет маску ACL, после него проверить чтение медиа.
 
 ## До включения
 
@@ -19,7 +21,7 @@
 2. `ops/yourhelp_bootstrap.py check` прошёл. Первый тик меняет базу, после него `check` не сойдётся.
 3. В `CF_TENANTS_ROOT` лежит только `yourhelp`: на тенанта без тика придёт тревога. `cf tenant validate` проходит.
 4. `pavel` без sudo читает медиа, план и оба замка legacy и пишет в каталог базы.
-5. Скопировать четыре юнита в `/etc/systemd/system`, затем `systemd-analyze verify /etc/systemd/system/cf-yourhelp-*` и `systemctl daemon-reload`.
+5. Скопировать пять юнитов в `/etc/systemd/system`, затем `systemd-analyze verify /etc/systemd/system/cf-yourhelp-*` и `systemctl daemon-reload`.
 6. Один ручной тик: `systemctl start cf-yourhelp-tick.service`, затем `journalctl -u cf-yourhelp-tick.service -n 50`. Потом так же `cf-yourhelp-health.service`.
 7. Включить: `systemctl enable --now cf-yourhelp-tick.timer cf-yourhelp-health.timer`.
 
@@ -28,4 +30,4 @@
 1. Канал у фабрики: сначала вернуть его на `legacy_yourhelp` командой отката из квитанции. Иначе канал не публикует никто.
 2. `systemctl disable --now cf-yourhelp-health.timer cf-yourhelp-tick.timer`. Начатый тик дойдёт до конца, проверить: `systemctl is-active cf-yourhelp-tick.service`.
 
-Если `/secure` отключён, проверка здоровья тоже молчит. Второй канал тревоги (`OnFailure=`) не настроен.
+Сбой юнита, нет файла окружения или `/secure`: `cf-yourhelp-alert@` пишет Pavel'ю не чаще раза в час на юнит. `notify.py` лежит в `~/www` на том же томе LUKS. Том закрыт целиком после загрузки: тревогу даёт `boot-alert.service` из server-root.
