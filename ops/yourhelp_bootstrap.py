@@ -18,7 +18,8 @@ Exit codes:
   0  prepared: the file, its directory entry and its receipt are confirmed
   1  refused: this run published nothing, and CF_DB does not exist
   3  unconfirmed: CF_DB exists and this run did not confirm it, whatever the reason. It is never deleted or replaced.
-     Repeat `prepare` with the same source: it verifies the existing file and only adds the missing receipt.
+     Repeat `prepare` with the same source: it verifies the existing file and only adds the missing receipt,
+     also when a planned slot has come due since the first run.
      After reason=OSError remount the volume before `check` or a repeat: until then reads may come from the page cache
   4  absent: `check` found no database
 After any other exit (a signal, power loss) run `check`. It compares the exact bytes, so it applies before first use.
@@ -341,8 +342,10 @@ def check_schema(db: sqlite3.Connection) -> int:
     return max(row[0] for row in ledger)
 
 
-def inspect(image: bytes) -> dict:
-    """Check the exact bytes to publish and return counters without any post content."""
+def inspect(image: bytes, *, fresh: bool = True) -> dict:
+    """Check the exact bytes to publish and return counters without any post content.
+
+    `fresh=False` is for a repeat: the file was published while its import was fresh, and time went on since."""
     from content_factory.importers.common import IMPORT_RUN_EVENT, has_public_receipt
     from content_factory.models import imported_delivery_key
     from content_factory.shadow_evidence import LEGACY_DIRECTORY
@@ -385,7 +388,7 @@ def inspect(image: bytes) -> dict:
             raise Refused("no_plan_or_no_history")
 
         # The importer skips overdue slots. One that came due since its first event may already be sent by legacy.
-        if db.execute("""SELECT 1 FROM slot s WHERE s.at > (SELECT min(at) FROM event_log) AND s.at <= ?
+        if fresh and db.execute("""SELECT 1 FROM slot s WHERE s.at > (SELECT min(at) FROM event_log) AND s.at <= ?
                 AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=s.tenant_slug AND d.slot_id=s.id)""",
                       (utc_text(datetime.now(timezone.utc)),)).fetchone():
             raise Refused("planned_slot_due_since_import")
@@ -419,13 +422,13 @@ def confirm_receipt(stack: ExitStack, home: int, name: str, fd: int) -> dict:
     return receipt
 
 
-def load_source(stack: ExitStack, home: int, source: Path) -> tuple[bytes, dict]:
+def load_source(stack: ExitStack, home: int, source: Path, *, fresh: bool) -> tuple[bytes, dict]:
     directory = private_directory(stack, source.parent)
     place, target = os.fstat(directory), os.fstat(home)
     if place.st_dev != target.st_dev or place.st_ino == target.st_ino:
         raise Refused("source_needs_its_own_directory_on_the_volume")
     image, digest = snapshot(source, directory, open_file(stack, directory, source.name))
-    facts = inspect(image)
+    facts = inspect(image, fresh=fresh)
     if facts["content_sha256"] != digest:
         raise Refused("snapshot_differs_from_source")
     return image, facts
@@ -453,15 +456,15 @@ def prepare(db: Path, source: Path) -> dict:
         if repeated:
             # An earlier run stopped after publication, or the file is someone else's. Only read and sync it.
             with unconfirmed():
-                _, facts = load_source(stack, home, source)
+                _, facts = load_source(stack, home, source, fresh=False)
                 fd = open_private(stack, home, db.name)
                 require_no_sidecars(home, db.name)
                 image = read_all(fd)
-                if inspect(image) != facts:
+                if inspect(image, fresh=False) != facts:
                     raise Refused("existing_database_differs")
                 os.fsync(fd)
         else:
-            image, facts = load_source(stack, home, source)
+            image, facts = load_source(stack, home, source, fresh=True)
             fd = staged(stack, home, image)
             os.fsync(home)
             require_luks(home)

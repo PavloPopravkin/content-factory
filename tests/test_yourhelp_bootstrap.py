@@ -287,6 +287,22 @@ def test_planned_slot_that_came_due_after_the_import_refuses(site, monkeypatch):
     assert site.prepare()[0] == 0
 
 
+def test_repeat_confirms_the_published_file_after_a_planned_slot_came_due(site, monkeypatch):
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=2)
+
+    with monkeypatch.context() as patch:
+        fail_sync(patch, lambda fd: site.db.exists())
+        assert site.prepare() == (3, "state=unconfirmed reason=OSError")
+    published = identity(site.db)
+    monkeypatch.setattr(bootstrap, "datetime", Later)
+    code, output = site.prepare()
+    assert code == 0, output
+    assert identity(site.db) == published and json.loads(site.receipt.read_text())["completed_on_repeat"] is True
+
+
 def test_planned_slot_overdue_before_the_import_is_accepted(site):
     edit_source(site, """UPDATE slot SET at='2026-01-01T10:00:00+00:00' WHERE id=(
         SELECT slot_id FROM event_log WHERE json_extract(details,'$.legacy_id')='upcoming')""")
@@ -395,8 +411,8 @@ def test_busy_or_replaced_lock_refuses(site, monkeypatch):
     site.lock.touch(0o600)
     with existing_lock(site.lock):
         assert site.prepare() == (1, "state=refused reason=lock_busy")
-    monkeypatch.setattr(bootstrap, "inspect", lambda image, check=bootstrap.inspect: (
-        site.lock.unlink(), site.lock.touch(), check(image))[-1])
+    monkeypatch.setattr(bootstrap, "inspect", lambda image, check=bootstrap.inspect, **kwargs: (
+        site.lock.unlink(), site.lock.touch(), check(image, **kwargs))[-1])
     assert site.prepare() == (1, "state=refused reason=lock_changed")
     assert site.names() == {site.lock.name}
 

@@ -1353,7 +1353,7 @@ def tgcamp_record(root, slot):
     return json.loads((root / "slots-state.json").read_text())[slot.caption]["delivery"]["channels"]["tgcamp"]
 
 
-@pytest.mark.parametrize("cause", ["owner", "no database", "no config", "not in SQLite", "outside the handoff"])
+@pytest.mark.parametrize("cause", ["delivered", "no database", "no config", "not in SQLite", "outside the handoff"])
 def test_legacy_alarm_for_a_held_slot_depends_on_the_cause(rehearsal, legacy_modules, transport, monkeypatch, cause):
     clock, _, root, target, _, _, next_slot, final = rehearsal
     slots, _ = legacy_modules
@@ -1367,6 +1367,8 @@ def test_legacy_alarm_for_a_held_slot_depends_on_the_cause(rehearsal, legacy_mod
         with Store(target) as store:
             for slot in held:
                 store.add_slot(slot)
+                if cause == "delivered":
+                    set_delivery(store, slot, "published")
 
     def refuse(*args, **kwargs):
         raise slots.D.ChannelError("synthetic", slots.D.RETRY)
@@ -1385,9 +1387,9 @@ def test_legacy_alarm_for_a_held_slot_depends_on_the_cause(rehearsal, legacy_mod
     about = {slot.caption: [text for text in sent if slot.caption in text] for slot in held}
     [mixed_alarm] = about[mixed.caption]
     assert "FB: не ушёл" in mixed_alarm and "IG: не ушёл" in mixed_alarm, mixed_alarm
-    assert ("канал табора" not in mixed_alarm) == (cause == "owner"), mixed_alarm
+    assert ("канал табора" not in mixed_alarm) == (cause == "delivered"), mixed_alarm
     for slot, words in ((saved, "канал табора: не ушёл"), (unsaved, "пропущен, опоздание больше 3 часов")):
-        assert [words in text for text in about[slot.caption]] == [True] * (cause != "owner"), sent
+        assert [words in text for text in about[slot.caption]] == [True] * (cause != "delivered"), sent
     # The closed state is on disk, so a later change of owner cannot bring the alarm back.
     assert [tgcamp_record(root, slot)["status"] for slot in (saved, mixed)] == ["exhausted"] * 2
     assert json.loads((root / "slots-state.json").read_text())[unsaved.caption]["status"] == "missed"
@@ -1397,13 +1399,92 @@ def test_legacy_alarm_for_a_held_slot_depends_on_the_cause(rehearsal, legacy_mod
     assert not transport
 
 
-def test_window_closing_inside_a_tick_is_silent_only_under_the_factory(rehearsal, legacy_modules, transport):
+def set_delivery(store, slot, state):
+    store.begin_delivery(slot, TARGET)
+    with store.db:
+        store.db.execute("UPDATE delivery SET state=?,next_attempt_at=? WHERE slot_id=?",
+                         (state, utc_text(AT) if state == "deferred" else None, slot.id))
+
+
+@pytest.mark.parametrize(("state", "words"), [
+    ("published", None), ("accepted", None),
+    ("nothing", "фабрика канал не отправила"), ("missed", "фабрика канал не отправила"),
+    ("failed", "фабрика канал не отправила"), ("deferred", "фабрика канал не отправила"),
+    ("unknown", "исход отправки фабрикой неизвестен"), ("submitting", "исход отправки фабрикой неизвестен"),
+    ("cancelled", "слот отменён в фабрике"), ("cancelled deferred", "слот отменён в фабрике"),
+    ("cancelled unknown", "исход отправки фабрикой неизвестен"),
+    ("cancelled under legacy", "слот отменён в фабрике"),
+])
+def test_legacy_reports_what_the_factory_did_not_deliver(rehearsal, legacy_modules, transport, monkeypatch, state,
+                                                         words):
+    clock, tenant, root, target, _, _, next_slot, _ = rehearsal
+    slots, _ = legacy_modules
+    if state == "cancelled under legacy":
+        assert run_handoff(target, root, next_slot).exit_code == 0
+    saved, mixed, unsaved = held = add_held(root, clock.at)
+    with Store(target) as store:
+        for slot in held:
+            store.add_slot(slot)
+
+    def refuse(*args, **kwargs):
+        raise slots.D.ChannelError("synthetic", slots.D.RETRY)
+
+    monkeypatch.setattr(slots.A, "fb_photos", refuse)
+    monkeypatch.setattr(slots.A, "ig_post", refuse)
+    slots.main()
+    delivery = state.removeprefix("cancelled ")
+    with Store(target) as store:
+        for slot in held:
+            if delivery in {item.value for item in State}:
+                set_delivery(store, slot, delivery)
+            if state.startswith("cancelled"):
+                store.cancel(tenant.slug, slot.id)
+            elif state == "missed":
+                store.miss(slot)
+    sent = []
+    monkeypatch.setattr(slots.A, "tg", sent.append)
+    clock.at = mixed.at + timedelta(hours=3, minutes=1)
+    slots.main()
+    about = {slot.caption: [text for text in sent if slot.caption in text] for slot in held}
+    [mixed_alarm] = about[mixed.caption]
+    assert "FB: не ушёл" in mixed_alarm and "IG: не ушёл" in mixed_alarm, mixed_alarm
+    assert ("канал табора" in mixed_alarm) == (words is not None), mixed_alarm
+    for slot in (saved, unsaved):
+        assert len(about[slot.caption]) == (words is not None), sent
+    if words:
+        for text in (*about[saved.caption], mixed_alarm.partition("канал табора")[2], *about[unsaved.caption]):
+            assert words in text and "вручную" in text and "после проверки канала" in text, text
+            assert "не ушёл" not in text and "пропущен" not in text, text
+    assert not [caption for _, caption in transport if caption in about]
+
+
+@pytest.mark.parametrize("state", ["published", "unknown"])
+def test_late_mixed_slot_keeps_its_alarm_and_adds_the_factory_note(rehearsal, legacy_modules, transport, monkeypatch,
+                                                                   state):
+    clock, _, root, target, *_ = rehearsal
+    slots, _ = legacy_modules
+    _, mixed, _ = add_held(root, clock.at)
+    with Store(target) as store:
+        store.add_slot(mixed)
+        set_delivery(store, mixed, state)
+    sent = []
+    monkeypatch.setattr(slots.A, "tg", sent.append)
+    clock.at = mixed.at + timedelta(hours=3, minutes=1)
+    slots.main()
+    [alarm] = [text for text in sent if mixed.caption in text]
+    assert "пропущен, опоздание больше 3 часов" in alarm
+    assert ("исход отправки фабрикой неизвестен" in alarm) == (state == "unknown"), alarm
+    assert not transport
+
+
+def test_window_closing_inside_a_tick_is_silent_only_after_a_factory_delivery(rehearsal, legacy_modules, transport):
     clock, _, root, target, _, _, _, _ = rehearsal
     slots, _ = legacy_modules
     single, _, _ = add_held(root, clock.at)
     item = next(i for i in json.loads((root / "slots.json").read_text()) if i["id"] == single.caption)
     with Store(target) as store:
         store.add_slot(single)
+        set_delivery(store, single, "published")
     clock.at += timedelta(hours=3, minutes=1)
     for offline in (False, True):
         state = {single.caption: {}}

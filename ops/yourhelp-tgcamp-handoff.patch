@@ -59,7 +59,7 @@
 
  MAX_ATTEMPTS = 4
  DELAYS = (timedelta(minutes=10), timedelta(minutes=30), timedelta(minutes=60))
-@@ -208,15 +212,264 @@
+@@ -208,15 +212,269 @@
 
  def try_lock(path):
      """Non-blocking exclusive lock; returns the open file (keep it alive) or None if busy."""
@@ -123,7 +123,7 @@
 +        path = tgcamp_database(lock_path)
 +        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
 +            row = db.execute("""SELECT c.active_publisher, h.starts_at, h.next_slot_id, s.at, s.cancelled, s.missed,
-+                    e.slot_id IS NOT NULL, d.id IS NOT NULL
++                    e.slot_id IS NOT NULL, d.state
 +                FROM channel c
 +                LEFT JOIN publisher_handoff h ON h.tenant_slug=c.tenant_slug AND h.channel_id=c.id
 +                LEFT JOIN slot_channel sc ON sc.tenant_slug=c.tenant_slug AND sc.channel_id=c.id AND sc.slot_id=?
@@ -157,22 +157,27 @@
 +
 +
 +def tgcamp_at_factory(lock, lock_path, ident):
-+    """True when the factory owns the channel and answers for this slot, so legacy not sending it is no failure.
++    """The factory's answer for a slot legacy did not send: "" once delivered, else a note for the operator.
 +
-+    Unreadable state, a slot SQLite does not know or one outside the factory's handoff keeps the alarm."""
++    None (unreadable state, a slot SQLite does not know or one outside the factory's handoff) keeps legacy's alarm."""
 +    try:
 +        slot_id = slot_uuid(ident)
 +        row = _tgcamp_slot(lock, lock_path, slot_id)
-+        if row is None or row[0] != "factory":
-+            return False
-+        _, starts, next_id, saved_at, _, _, excluded, delivered = row
-+        if delivered:
-+            return True
-+        if saved_at is None or excluded:
-+            return False
-+        return starts is None or (saved_at == starts if slot_id == next_id else saved_at > starts)
++        if row is None or (row[0] != "factory" and not row[4]):  # a cancelled slot is nobody's failure
++            return None
++        _, starts, next_id, saved_at, cancelled, _, excluded, state = row
++        if state in ("published", "accepted"):
++            return ""
++        check = "повторять вручную можно только после проверки канала"
++        if state in ("unknown", "submitting"):
++            return f"исход отправки фабрикой неизвестен, {check}"
++        if cancelled:
++            return f"слот отменён в фабрике, фабрика канал не отправила, {check}"
++        inside = saved_at and not excluded and (
++            starts is None or (saved_at == starts if slot_id == next_id else saved_at > starts))
++        return f"фабрика канал не отправила, {check}" if state or inside else None
 +    except (KeyError, OSError, sqlite3.Error, ValueError):
-+        return False
++        return None
 +
 +
 +def _tgcamp_done(entry):
@@ -326,16 +331,16 @@
  def iso(dt):
      return dt.isoformat(timespec="seconds")
 
-@@ -302,6 +555,8 @@
+@@ -302,6 +560,8 @@
      journal: Callable   # (dict) -> append one durable line
      publish: Callable   # (channel, progress, checkpoint, guard) -> receipt dict; raises on failure
      late: timedelta = LATE
 +    admit: Callable = lambda channel, anchor: True  # checked before spending an attempt and before requests
-+    elsewhere: Callable = lambda channel: False     # another engine answers for the channel: closing it is no failure
++    elsewhere: Callable = lambda channel: None      # another engine's note on closing ("" is silence), None: our own
 
 
  def _save(entry, env):
-@@ -356,12 +611,14 @@
+@@ -356,12 +616,14 @@
 
 
  def _may_be_live(ch, c):
@@ -351,7 +356,7 @@
      return ch == "ig" and p.get("stage") == "publishing" and not p.get("media_id")
 
 
-@@ -379,13 +636,17 @@
+@@ -379,13 +641,20 @@
      return f"{name}: не ушёл, {why}"
 
 
@@ -360,31 +365,34 @@
 +def _close_late(d, now, late, elsewhere):
 +    """Move channels that can no longer be tried into exhausted (unknown if they may be live); returns notes.
 +
-+    A channel another engine answers for closes without a note, unless this engine may have published it."""
++    A channel another engine answers for closes with that engine's note, unless this engine may have published it."""
      notes = []
      if now - parse(d["anchor"]) > late:
          for ch, c in d["channels"].items():
              if c["status"] == RETRYDUE:
 -                notes.append(_closed_note(ch, _close(ch, c, "окно повторов закрыто"), "окно повторов закрыто"))
 +                status = _close(ch, c, "окно повторов закрыто")
-+                if status == UNKNOWN or not elsewhere(ch):
++                reason = elsewhere(ch)
++                if status == UNKNOWN or reason is None:
 +                    notes.append(_closed_note(ch, status, "окно повторов закрыто"))
++                elif reason:
++                    notes.append(f"{NAMES.get(ch, ch)}: {reason}")
      return notes
 
 
-@@ -411,8 +672,9 @@
+@@ -411,8 +680,9 @@
      return notes
 
 
 -def settle(entry, now, late=LATE):
 -    """State hygiene at the start of a tick (no network). Returns notes; the caller saves if any.
-+def settle(entry, now, late=LATE, elsewhere=lambda channel: False):
++def settle(entry, now, late=LATE, elsewhere=lambda channel: None):
 +    """State hygiene at the start of a tick (no network). Returns notes; the caller saves if any,
-+    or if has_pending changed: a channel served elsewhere closes without a note.
++    or if has_pending changed: a channel delivered elsewhere closes without a note.
 
      inflight left by a dead process: IG resumes from its saved container/media id (cannot
      double-publish), anything else becomes unknown (may have been sent).
-@@ -432,7 +694,7 @@
+@@ -432,7 +702,7 @@
              c.update(status=UNKNOWN, next_at=None, last_error="процесс прервался во время отправки")
              notes.append(f"{name}: процесс прервался во время отправки, итог неясен, проверить вручную")
      notes += _confirm_saved_media(entry, now, late)
@@ -393,7 +401,7 @@
      if notes:
          sync_top(entry, now)
      return notes
-@@ -454,9 +716,8 @@
+@@ -454,9 +724,8 @@
              notes.append(_closed_note(ch, _close(ch, c, "попытки закончились"), "попытки закончились"))
              _save(entry, env)
              continue
@@ -405,7 +413,7 @@
              _save(entry, env)
              continue
          if env.shabbat():
-@@ -469,6 +730,9 @@
+@@ -469,6 +738,9 @@
      d = entry["delivery"]
      c = d["channels"][ch]
      name = NAMES.get(ch, ch)
@@ -415,7 +423,7 @@
      c.update(status=INFLIGHT, attempts=c["attempts"] + 1, next_at=None)
      _save(entry, env)                                # inflight is on disk before the provider is called
      unsent = []                                      # [stage before "publishing"] until the guard lets that request out
-@@ -483,9 +747,9 @@
+@@ -483,9 +755,9 @@
          _commit(entry, env, ch, "progress" if "media_id" in info or "message_ids" in info else None)
 
      def guard():
@@ -470,7 +478,7 @@
 +
 +
 +def at_factory(lock, sid):
-+    return lambda ch: ch == "tgcamp" and D.tgcamp_at_factory(lock, LOCK, sid)
++    return lambda ch: D.tgcamp_at_factory(lock, LOCK, sid) if ch == "tgcamp" else None
 
 
  def load(path, default):
@@ -501,17 +509,23 @@
                  save_state(state)
              # строки журнала, не дошедшие до posted.jsonl, дописываются до любого запроса к провайдеру и даже без повторов
              D.flush_pending(entry, journal, lambda: save_state(state), replay=True)
-@@ -647,7 +661,8 @@
+@@ -647,7 +661,14 @@
                  continue
              state[item["id"]] = {"status": "missed", "ts": now.isoformat(timespec="minutes")}
              save_state(state)
 -            A.tg(f"Расписание фонда: {item['id']} ({item['at']}) пропущен, опоздание больше 3 часов.")
-+            if item["channels"] != ["tgcamp"] or not at_factory(lock, item["id"])("tgcamp"):
-+                A.tg(f"Расписание фонда: {item['id']} ({item['at']}) пропущен, опоздание больше 3 часов.")
++            text = f"Расписание фонда: {item['id']} ({item['at']}) пропущен, опоздание больше 3 часов."
++            reason = at_factory(lock, item["id"])("tgcamp") if "tgcamp" in item["channels"] else None
++            if reason is not None and item["channels"] == ["tgcamp"]:
++                text = reason and f"Расписание фонда: {item['id']} ({item['at']}) - {D.NAMES['tgcamp']}: {reason}"
++            elif reason:
++                text += f" {D.NAMES['tgcamp']}: {reason}"
++            if text:
++                A.tg(text)
              continue
          if dry:
              print(f"ушло бы: {item['id']} · {item['kind']} · {item['channels']}")
-@@ -661,7 +676,7 @@
+@@ -661,7 +682,7 @@
              entry["delivery"]["channels"]["ig"]["progress"] = {
                  "stage": "created", "container": draft, "prepared": record["key"]}
              save_state(state)
@@ -520,7 +534,7 @@
          if item["id"] in prepared:
              del prepared[item["id"]]
              save_prepared()
-@@ -680,7 +695,7 @@
+@@ -680,7 +701,7 @@
          except RuntimeError as e:
              A.log(f"held {item['id']!r}: {e}")
              continue
