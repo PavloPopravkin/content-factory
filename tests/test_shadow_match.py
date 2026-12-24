@@ -181,11 +181,14 @@ def test_a_channels_own_content_is_compared_on_that_channel_only(shadow, change,
                                             "legacy_id": "p1", "factory_id": slot.id}]
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_a_telegram_slot_sent_by_the_factory_reads_as_a_missing_legacy_receipt(shadow, mixed):
+@pytest.mark.parametrize("outcome", ["missed", "failed", "mixed"])
+def test_a_telegram_slot_sent_by_the_factory_reads_as_a_missing_legacy_receipt(shadow, outcome):
     """After the handoff patched legacy leaves tgcamp to the factory, so its files never get that receipt."""
-    ts = "2026-12-10T12:00+02:00"
+    ts, mixed = "2026-12-10T12:00+02:00", outcome == "mixed"
     state = {"status": "missed", "ts": "2026-12-10T15:01+02:00"}
+    if outcome == "failed":  # another row of the same cron pass put the held one on disk
+        state = {"status": "failed", "ts": ts, "result": {}, "errors": [], "delivery": {
+            "channels": {"tgcamp": {"status": "exhausted", "attempts": 0}}}}
     if mixed:
         state = {"status": "posted", "ts": ts, "result": {"fb": {"post_id": "1_2"}}, "errors": [], "delivery": {
             "channels": {"fb": {"status": "confirmed", "attempts": 1}, "tgcamp": {"status": "exhausted", "attempts": 0}}}}
