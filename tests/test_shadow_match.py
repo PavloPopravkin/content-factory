@@ -181,6 +181,25 @@ def test_a_channels_own_content_is_compared_on_that_channel_only(shadow, change,
                                             "legacy_id": "p1", "factory_id": slot.id}]
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_a_telegram_slot_sent_by_the_factory_reads_as_a_missing_legacy_receipt(shadow, mixed):
+    """After the handoff patched legacy leaves tgcamp to the factory, so its files never get that receipt."""
+    ts = "2026-12-10T12:00+02:00"
+    state = {"status": "missed", "ts": "2026-12-10T15:01+02:00"}
+    if mixed:
+        state = {"status": "posted", "ts": ts, "result": {"fb": {"post_id": "1_2"}}, "errors": [], "delivery": {
+            "channels": {"fb": {"status": "confirmed", "attempts": 1}, "tgcamp": {"status": "exhausted", "attempts": 0}}}}
+    snapshot(shadow, [planned("p1", channels=("fb", "tgcamp") if mixed else ("tgcamp",))], state={"p1": state},
+             journal=[{"id": "p1", "ts": ts, "ch": "fb", "event": "confirmed", "result": {"fb": {"post_id": "1_2"}}}]
+             if mixed else ())
+    build_factory(shadow)
+    report = run(shadow)
+    assert not report["matched"] and report["streak"] == 0
+    assert report["mismatches"] == [
+        {"channel_id": "yourhelp-tgcamp", "reason": "missing_legacy_receipt", "legacy_id": "p1"}]
+    assert [row["channel_id"] for row in report["compared"]] == (["yourhelp-fb"] if mixed else [])
+
+
 def test_archived_channels_compare_their_own_receipt_times(shadow):
     row = planned("p1", channels=("fb", "ig"))
     snapshot(shadow, [row], journal=[
