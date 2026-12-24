@@ -59,7 +59,7 @@
 
  MAX_ATTEMPTS = 4
  DELAYS = (timedelta(minutes=10), timedelta(minutes=30), timedelta(minutes=60))
-@@ -208,15 +212,269 @@
+@@ -208,15 +212,308 @@
 
  def try_lock(path):
      """Non-blocking exclusive lock; returns the open file (keep it alive) or None if busy."""
@@ -192,7 +192,7 @@
 +
 +
 +def _plan_rows(raw):
-+    """Plan bytes -> (row count, {tgcamp slot ID: (UTC time, held, plan ID)}). Keeps the old loader's shape checks."""
++    """Plan bytes -> (row count, {tgcamp slot ID: (UTC time, held, plan row)}). Keeps the old loader's shape checks."""
 +    plan = json.loads(raw)
 +    if not isinstance(plan, list):
 +        raise ValueError("план должен быть списком")
@@ -207,11 +207,15 @@
 +            raise ValueError(f"{ident}: неизвестный kind")
 +        if not isinstance(channels, list) or not set(channels) <= {"fb", "ig", "tgcamp"} or channels.count("tgcamp") > 1:
 +            raise ValueError(f"{ident}: неверный список каналов")
-+        if (kind == "reel" or (kind == "story" and item["urls"][0].endswith(".mp4"))) and not item.get("file"):
++        try:
++            video = kind == "reel" or (kind == "story" and item["urls"][0].endswith(".mp4"))
++        except (AttributeError, IndexError, KeyError, TypeError):
++            raise ValueError(f"слот {ident}: неверное поле urls") from None
++        if video and not item.get("file"):
 +            raise ValueError(f"{ident}: нужен file")
 +        if "tgcamp" in channels:
 +            at = at.replace(tzinfo=ZoneInfo("Europe/Kyiv")).astimezone(timezone.utc)
-+            rows[slot_uuid(ident)] = (at, hold_reason(item) is not None or _tgcamp_done(item), ident)
++            rows[slot_uuid(ident)] = (at, hold_reason(item) is not None or _tgcamp_done(item), item)
 +    return len(plan), rows
 +
 +
@@ -220,20 +224,40 @@
 +    return sorted(json.dumps(item, sort_keys=True) for item in json.loads(raw) if "tgcamp" in item["channels"])
 +
 +
++def _tgcamp_content(item):
++    """What slots.tg_camp sends to the channel for this row. Keep the two in step. Refuses a malformed field by name."""
++    for name in ("caption", "tg_caption", "file", "urls", "tg_urls"):
++        value = item.get(name)
++        parts = value if name.endswith("urls") and isinstance(value, list) else [value]
++        if value is not None and (name.endswith("urls") != isinstance(value, list)
++                                  or not all(isinstance(part, str) for part in parts)):
++            raise ValueError(f"слот {item['id']}: неверное поле {name}")
++    return {"вид": item["kind"], "текст": (item.get("tg_caption") or item.get("caption") or "").strip(),
++            "медиа": [item["file"]] if item["kind"] == "reel" else (item.get("tg_urls") or item.get("urls") or [])[:10]}
++
++
++# The factory may still act on these with the content it imported. The other states are closed for a plan edit:
++# published went out, accepted is at the provider and only its receipt is read, unknown and failed are never retried.
++OPEN_DELIVERY = ("submitting", "deferred")
++
++
 +def _check_handoff(root, lock_path, old, proposed):
 +    """Refuse a plan that removes, moves or holds a slot on which the current plan and SQLite already agree.
 +
++    While the factory owns the channel it sends the content it imported, so an edit of that content is refused too.
 +    A row SQLite does not know is stored; tgcamp_allowed holds its tgcamp send until SQLite has it.
 +    Returns one line about each such row."""
 +    path = tgcamp_database(lock_path)
 +    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
 +        db.execute("BEGIN")  # one snapshot for the boundary and the slots
-+        if db.execute("SELECT 1 FROM channel WHERE tenant_slug='yourhelp' AND id='yourhelp-tgcamp'").fetchone() is None:
++        owner = db.execute("""SELECT active_publisher FROM channel
++            WHERE tenant_slug='yourhelp' AND id='yourhelp-tgcamp'""").fetchone()
++        if owner is None:
 +            raise ValueError("в рабочей SQLite нет канала yourhelp-tgcamp")
 +        window = db.execute("""SELECT starts_at, next_slot_id FROM publisher_handoff
 +            WHERE tenant_slug='yourhelp' AND channel_id='yourhelp-tgcamp'""").fetchone()
 +        saved = db.execute("""SELECT s.id, s.at,
-+                s.cancelled OR s.missed OR e.slot_id IS NOT NULL OR d.id IS NOT NULL
++                s.cancelled OR s.missed OR e.slot_id IS NOT NULL, d.state
 +            FROM slot_channel sc JOIN slot s ON s.tenant_slug=sc.tenant_slug AND s.id=sc.slot_id
 +            LEFT JOIN publisher_handoff_excluded e ON e.tenant_slug=sc.tenant_slug AND e.slot_id=sc.slot_id
 +                AND e.channel_id=sc.channel_id
@@ -241,23 +265,38 @@
 +                AND d.channel_id=sc.channel_id
 +            WHERE sc.tenant_slug='yourhelp' AND sc.channel_id='yourhelp-tgcamp'""").fetchall()
 +    known = {row[0] for row in saved}
-+    missing = [f"строки нет в SQLite, после передачи tgcamp по ней ждёт импорта: {ident}, {at:%Y-%m-%d %H:%M} UTC"
-+               for slot_id, (at, _, ident) in proposed.items() if slot_id not in known]
++    missing = [f"строки нет в SQLite, после передачи tgcamp по ней ждёт импорта: {item['id']}, {at:%Y-%m-%d %H:%M} UTC"
++               for slot_id, (at, _, item) in proposed.items() if slot_id not in known]
 +    if window is None:
 +        return missing  # no handoff has been committed yet
 +    with open(root / "slots-state.json", encoding="utf-8") as file:
 +        closed = {slot_uuid(ident) for ident, entry in json.load(file).items() if _tgcamp_done(entry)}
 +    current = _plan_rows(old)[1]
 +    boundary, next_id = datetime.fromisoformat(window[0]), window[1]
-+    for slot_id, text, done in saved:
++    for slot_id, text, done, state in saved:
 +        at = datetime.fromisoformat(text)
 +        inside = at == boundary if slot_id == next_id else at > boundary
-+        if done or not inside or slot_id in closed:
++        # Legacy never sends a slot with a factory delivery, so under legacy any delivery closes it.
++        opened = owner[0] == "factory" and state in OPEN_DELIVERY
++        if done or not inside or slot_id in closed or (state and not opened):
 +            continue
 +        before, after = current.get(slot_id), proposed.get(slot_id)
++        started = (f"фабрика уже начала отправку ({state}). Выход: вернуть строку и ждать исхода "
++                   "или cf slot cancel в фабрике, тогда tgcamp не выйдет")
 +        if before and before[:2] == (at, False) and (after is None or after[:2] != (at, False)):
-+            raise ValueError(f"слот {before[2]} ждёт отправки: план теряет, переносит или удерживает его; "
++            if opened:
++                raise ValueError(f"слот {before[2]['id']}: план теряет, переносит или удерживает его, {started}")
++            raise ValueError(f"слот {before[2]['id']} ждёт отправки: план теряет, переносит или удерживает его; "
 +                             "сначала согласуйте SQLite")
++        if owner[0] == "factory" and before and after and before[2] != after[2]:
++            now, was = _tgcamp_content(after[2]), _tgcamp_content(before[2])
++            changed = ", ".join(name for name in was if was[name] != now[name])
++            if changed and opened:
++                raise ValueError(f"слот {before[2]['id']}: правка меняет его пост в tgcamp ({changed}), {started}")
++            if changed:  # social.py shows a person only the last 300 characters
++                raise ValueError(f"слот {before[2]['id']} отправит фабрика, правка меняет его пост в tgcamp ({changed}). "
++                                 "Выход: вернуть строку или откат на legacy_yourhelp, эта правка, "
++                                 "cf import yourhelp --apply --refresh-pending, новая передача")
 +    return missing
 +
 +
@@ -331,7 +370,7 @@
  def iso(dt):
      return dt.isoformat(timespec="seconds")
 
-@@ -302,6 +560,8 @@
+@@ -302,6 +599,8 @@
      journal: Callable   # (dict) -> append one durable line
      publish: Callable   # (channel, progress, checkpoint, guard) -> receipt dict; raises on failure
      late: timedelta = LATE
@@ -340,7 +379,7 @@
 
 
  def _save(entry, env):
-@@ -356,12 +616,14 @@
+@@ -356,12 +655,14 @@
 
 
  def _may_be_live(ch, c):
@@ -356,7 +395,7 @@
      return ch == "ig" and p.get("stage") == "publishing" and not p.get("media_id")
 
 
-@@ -379,13 +641,20 @@
+@@ -379,13 +680,20 @@
      return f"{name}: не ушёл, {why}"
 
 
@@ -380,7 +419,7 @@
      return notes
 
 
-@@ -411,8 +680,9 @@
+@@ -411,8 +719,9 @@
      return notes
 
 
@@ -392,7 +431,7 @@
 
      inflight left by a dead process: IG resumes from its saved container/media id (cannot
      double-publish), anything else becomes unknown (may have been sent).
-@@ -432,7 +702,7 @@
+@@ -432,7 +741,7 @@
              c.update(status=UNKNOWN, next_at=None, last_error="процесс прервался во время отправки")
              notes.append(f"{name}: процесс прервался во время отправки, итог неясен, проверить вручную")
      notes += _confirm_saved_media(entry, now, late)
@@ -401,7 +440,7 @@
      if notes:
          sync_top(entry, now)
      return notes
-@@ -454,9 +724,8 @@
+@@ -454,9 +763,8 @@
              notes.append(_closed_note(ch, _close(ch, c, "попытки закончились"), "попытки закончились"))
              _save(entry, env)
              continue
@@ -413,7 +452,7 @@
              _save(entry, env)
              continue
          if env.shabbat():
-@@ -469,6 +738,9 @@
+@@ -469,6 +777,9 @@
      d = entry["delivery"]
      c = d["channels"][ch]
      name = NAMES.get(ch, ch)
@@ -423,7 +462,7 @@
      c.update(status=INFLIGHT, attempts=c["attempts"] + 1, next_at=None)
      _save(entry, env)                                # inflight is on disk before the provider is called
      unsent = []                                      # [stage before "publishing"] until the guard lets that request out
-@@ -483,9 +755,9 @@
+@@ -483,9 +794,9 @@
          _commit(entry, env, ch, "progress" if "media_id" in info or "message_ids" in info else None)
 
      def guard():

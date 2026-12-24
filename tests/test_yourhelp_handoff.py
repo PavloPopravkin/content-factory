@@ -866,6 +866,10 @@ def test_shadow_expectation_is_what_legacy_hands_to_its_senders(rehearsal, legac
     # Telegram gets a long text as a message of its own before the media.
     assert (text, [source for _, source in media]) == (
         "".join(part for part, _ in sent), [source for _, sources in sent for source in sources])
+    if channel == "tgcamp":  # the plan loader compares edits by the same rule
+        content = slots.D._tgcamp_content(item)
+        assert (content["текст"], [m if "://" in m else str(Path(slots.A.HERE) / m) for m in content["медиа"]]) == (
+            text, [source for _, source in media])
 
 
 @pytest.mark.parametrize("factory_publisher", ["telegram", "postiz"])
@@ -1272,11 +1276,17 @@ def test_after_handoff_the_loader_refuses_to_diverge_from_sqlite(rehearsal, load
     assert loader.bytes() == before
 
 
-def test_after_handoff_compatible_and_neighbor_edits_install_and_repeat(rehearsal, loader, tmp_path):
-    _, _, root, target, _, _, next_slot, _ = rehearsal
-    assert run_handoff(target, root, next_slot).exit_code == 0
+@pytest.mark.parametrize("owner", [LEGACY, FACTORY])
+def test_after_handoff_compatible_and_neighbor_edits_install_and_repeat(rehearsal, loader, tmp_path, request, owner):
+    _, _, root, target, _, _, next_slot, final = rehearsal
+    if owner == LEGACY:  # it sends from the plan, so the new words reach the channel
+        assert run_handoff(target, root, next_slot).exit_code == 0
+        slot, words = next_slot, {"caption": "new words"}
+    else:  # the factory sends the words it imported, so only the other channels may get new ones
+        assert request.getfixturevalue("legacy_owned")().exit_code == 0
+        slot, words = final, {"caption": "new words", "tg_caption": final.caption}
     plan = loader.plan()
-    next(i for i in plan if i["id"] == next_slot.caption).update(caption="new words", channels=["fb", "tgcamp"])
+    next(i for i in plan if i["id"] == slot.caption).update(words, channels=["fb", "tgcamp"])
     plan.append({"id": "neighbor", "at": "2026-12-21T16:00:00", "kind": "photos", "channels": ["fb", "ig"]})
     (root / "slots.json").chmod(0o640)
     for _ in range(2):
@@ -2022,6 +2032,188 @@ def test_the_boundary_slot_is_compared_and_a_refresh_lets_the_handoff_through(re
     assert result.exit_code == 0, result.output
     with Store(target) as store:
         assert store.get_slot("yourhelp", final.id).caption == "Changed words"
+
+
+@pytest.fixture
+def factory_owned(rehearsal, legacy_owned, loader):
+    """The factory owns the channel and waits to send the slot "later" with this plan row."""
+    def start(row):
+        plan_row(rehearsal[2], "later", row)
+        assert import_plan(rehearsal).added
+        result = legacy_owned()
+        assert result.exit_code == 0, result.output
+        return scheduled("later", datetime(2026, 12, 21, 14, tzinfo=timezone.utc))[0]
+    return start
+
+
+def edited(plan, ident, change):
+    return [row | change if row["id"] == ident else row for row in plan]
+
+
+@pytest.mark.parametrize(("ident", "row", "change", "field"), [
+    ("later", PHOTOS, {"caption": "Changed words"}, "текст"), ("later", PHOTOS, {"tg_caption": "Changed words"}, "текст"),
+    ("later", REEL, {"tg_caption": "Changed words"}, "текст"), ("later", REEL, {"tg_caption": ""}, "текст"),
+    ("later", REEL, {"file": "reels/r2.mp4"}, "медиа"), ("later", PHOTOS, {"urls": PHOTOS["urls"][::-1]}, "медиа"),
+    ("later", PHOTOS, {"tg_urls": [CDN + "3.jpg"]}, "медиа"), ("later", PHOTOS, {"kind": "story"}, "вид"),
+    ("later", PHOTOS, {"kind": "reel", "file": "reels/r1.mp4", "caption": "Changed words"}, "вид, текст, медиа"),
+    ("factory-next", PHOTOS, {"caption": "Changed words"}, "текст"),  # the boundary slot itself
+])
+def test_the_loader_refuses_an_edit_the_factory_would_not_send(rehearsal, factory_owned, loader, ident, row, change, field):
+    factory_owned(row)
+    before = loader.bytes()
+    result = loader.push(edited(loader.plan(), ident, change))
+    assert result.code == 2 and "план не изменён" in result.err, (result.out, result.err)
+    assert f"слот {ident} " in result.err and f"({field})" in result.err and "--refresh-pending" in result.err
+    assert "words" not in result.err and "Changed" not in result.err
+    assert len(result.out + result.err) <= 290, "social.py shows only the last 300 characters"
+    assert loader.bytes() == before
+
+
+@pytest.mark.parametrize(("row", "change"), [
+    (REEL, {"caption": "Changed words"}), (REEL, {"urls": [CDN + "r2.mp4"]}), (PHOTOS, {"caption": " Shared words\n"}),
+    (PHOTOS | {"tg_urls": [CDN + "3.jpg"]}, {"urls": [CDN + "4.jpg"]}), (PHOTOS, {"channels": ["fb", "ig", "tgcamp"]}),
+    (PHOTOS | {"tg_caption": "Telegram words"}, {"caption": "Changed words"}),
+    (PHOTOS | {"urls": [f"{CDN}{n}.jpg" for n in range(10)]}, {"urls": [f"{CDN}{n}.jpg" for n in range(11)]}),
+])
+def test_the_loader_installs_an_edit_that_leaves_the_telegram_post_alone(rehearsal, factory_owned, loader, row, change):
+    factory_owned(row)
+    result = loader.push(edited(loader.plan(), "later", change))
+    assert result.code == 0, (result.out, result.err)
+    assert loader.bytes() == loader.canon.read_bytes()
+
+
+def test_the_loader_refuses_new_content_after_the_slot_moved_in_sqlite(rehearsal, factory_owned, loader):
+    _, tenant, _, target, *_ = rehearsal
+    slot = factory_owned(PHOTOS)
+    with Store(target) as store:
+        store.revise(tenant.slug, slot.id, caption=None, at=slot.at + timedelta(minutes=5))
+    plan = moved(loader.plan(), "later", "2026-12-21T16:05:00")
+    result = loader.push(edited(plan, "later", {"caption": "Changed words"}))
+    assert result.code == 2 and "(текст)" in result.err, (result.out, result.err)
+    result = loader.push(plan)
+    assert result.code == 0, (result.out, result.err)
+
+
+@pytest.mark.parametrize("state", ["deferred", "submitting"])
+def test_the_loader_refuses_edits_of_a_slot_whose_factory_delivery_is_still_open(
+        rehearsal, factory_owned, loader, state):
+    target = rehearsal[3]
+    slot = factory_owned(PHOTOS)
+    with Store(target) as store:
+        set_delivery(store, slot, state)
+    before, plan = loader.bytes(), loader.plan()
+    for changed in (edited(plan, "later", {"caption": "Changed words"}), moved(plan, "later", "2026-12-21T16:05:00"),
+                    [row for row in plan if row["id"] != "later"], edited(plan, "later", {"ask": True})):
+        result = loader.push(changed)
+        assert result.code == 2 and "слот later" in result.err and f"({state})" in result.err, result.err
+        assert "cf slot cancel" in result.err and "words" not in result.err
+        assert len(result.out + result.err) <= 290, "social.py shows only the last 300 characters"
+        assert loader.bytes() == before
+    assert loader.push(edited(plan, "later", {"channels": ["fb", "ig", "tgcamp"]})).code == 0
+
+
+@pytest.mark.parametrize("closed", ["cancelled", "missed"])
+def test_a_deferred_slot_the_factory_gave_up_blocks_neither_rollback_nor_edit(rehearsal, factory_owned, loader, closed):
+    clock, tenant, root, target, _, _, _, final = rehearsal
+    plan_row(root, "second", PHOTOS | {"at": "2026-12-21T16:30:00"})
+    slot = factory_owned(PHOTOS)
+    second, _ = scheduled("second", slot.at + timedelta(minutes=30))
+    with Store(target) as store:
+        set_delivery(store, final, "published")
+        set_delivery(store, slot, "deferred")
+    clock.at = final.at + timedelta(minutes=1)
+    result = run_handoff(target, root, second)
+    assert result.exit_code == 1 and "not drained: delivery deferred" in result.output, result.output
+    with Store(target) as store:
+        store.cancel(tenant.slug, slot.id) if closed == "cancelled" else store.miss(slot)
+    assert loader.push(edited(loader.plan(), "later", {"caption": "Changed words"})).code == 0
+    result = run_handoff(target, root, second)
+    assert result.exit_code == 0, result.output
+    assert loader.push(edited(loader.plan(), "later", {"caption": "Newer words"})).code == 0
+
+
+@pytest.mark.parametrize("state", ["deferred", "submitting"])
+def test_under_legacy_any_factory_delivery_closes_the_slot_for_the_loader(rehearsal, factory_owned, loader, state):
+    slot = factory_owned(PHOTOS)
+    with Store(rehearsal[3]) as store:
+        set_delivery(store, slot, state)
+        with store.db:
+            store.db.execute("UPDATE channel SET active_publisher=? WHERE id=?", (LEGACY, TARGET))
+    assert loader.push(edited(loader.plan(), "later", {"caption": "Changed words"})).code == 0
+    assert loader.push([row for row in loader.plan() if row["id"] != "later"]).code == 0
+
+
+@pytest.mark.parametrize(("change", "field"), [
+    ({"caption": 5}, "caption"), ({"tg_caption": ["Shared words"]}, "tg_caption"), ({"urls": CDN + "1.jpg"}, "urls"),
+    ({"urls": [CDN + "1.jpg", 2]}, "urls"), ({"tg_urls": {"a": 1}}, "tg_urls"), ({"kind": "story", "urls": 5}, "urls"),
+    ({"kind": "reel", "file": 5}, "file"),
+])
+def test_the_loader_names_a_malformed_content_field(rehearsal, factory_owned, loader, change, field):
+    factory_owned(PHOTOS)
+    before = loader.bytes()
+    result = loader.push(edited(loader.plan(), "later", change))
+    assert result.code == 2 and f"слот later: неверное поле {field}\n" in result.err, (result.out, result.err)
+    assert loader.bytes() == before
+
+
+def test_an_unchanged_malformed_row_does_not_block_other_edits(rehearsal, factory_owned, loader):
+    factory_owned(PHOTOS | {"tg_caption": "Telegram words"})
+    root = rehearsal[2]
+    write_json(root / "slots.json", edited(json.loads((root / "slots.json").read_text()), "later", {"caption": 5}))
+    _, facebook = scheduled("facebook", AT)
+    _, telegram = scheduled("telegram", AT + timedelta(hours=9))
+    plan = loader.plan()
+    assert loader.push([*plan, facebook | {"channels": ["fb"]}]).code == 0
+    result = loader.push([*plan, telegram])
+    assert result.code == 0 and "SQLite не проверена" not in result.err, (result.out, result.err)
+
+
+@pytest.mark.parametrize("closed", ["published", "accepted", "failed", "unknown", "cancelled", "legacy outcome", "excluded",
+                                    "before the boundary"])
+def test_the_loader_installs_edits_of_a_slot_the_factory_does_not_wait_to_send(rehearsal, factory_owned, loader, closed):
+    _, tenant, root, target, *_ = rehearsal
+    slot = factory_owned(PHOTOS)
+    with Store(target) as store:
+        if closed in {item.value for item in State}:
+            set_delivery(store, slot, closed)
+        elif closed == "cancelled":
+            store.cancel(tenant.slug, slot.id)
+        elif closed == "legacy outcome":
+            state = json.loads((root / "slots-state.json").read_text())
+            write_json(root / "slots-state.json", state | {"later": {"result": {"tgcamp": "receipt"}}})
+        else:
+            with store.db:
+                if closed == "excluded":
+                    store.db.execute("INSERT INTO publisher_handoff_excluded VALUES(?,?,?)", (tenant.slug, slot.id, TARGET))
+                else:
+                    store.db.execute("UPDATE publisher_handoff SET starts_at=?", (utc_text(slot.at),))
+    result = loader.push(edited(loader.plan(), "later", {"caption": "Changed words"}))
+    assert result.code == 0, (result.out, result.err)
+
+
+def test_the_way_out_of_a_refused_edit_ends_with_the_new_words_at_the_factory(rehearsal, factory_owned, loader):
+    clock, tenant, root, target, _, _, _, final = rehearsal
+    plan_row(root, "second", PHOTOS | {"at": "2026-12-21T16:30:00"})
+    first = factory_owned(PHOTOS)  # legacy sends this one after the rollback
+    second, _ = scheduled("second", first.at + timedelta(minutes=30))
+    with Store(target) as store:
+        set_delivery(store, final, "published")
+    clock.at = final.at + timedelta(minutes=1)
+    plan = edited(loader.plan(), "second", {"caption": "Changed words"})
+    assert loader.push(plan).code == 2
+    result = run_handoff(target, root, first)
+    assert result.exit_code == 0, result.output
+    result = loader.push(plan)
+    assert result.code == 0, (result.out, result.err)
+    assert import_plan(rehearsal, refresh=True).refreshed == 1
+    state = json.loads((root / "slots-state.json").read_text())
+    write_json(root / "slots-state.json", state | {"later": {"result": {"tgcamp": "receipt"}}})
+    clock.at = first.at
+    result = run_handoff(target, root, second, expected=LEGACY, owner=FACTORY)
+    assert result.exit_code == 0, result.output
+    with Store(target) as store:
+        assert store.get_slot(tenant.slug, second.id).caption == "Changed words"
+    assert loader.push(plan).code == 0
 
 
 @pytest.mark.parametrize(("fault", "reason"), [
