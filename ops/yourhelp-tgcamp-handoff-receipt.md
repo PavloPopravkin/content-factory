@@ -2,7 +2,7 @@
 
 ## Круг 4, 22.12: фиксированный конфиг, смешанный план, заморозка пограничного слота
 
-**Статус 23.12:** профиль с входами legacy после правок по ревью дал 125 passed. `tests/test_storage.py` и `tests/test_platform.py` дали 127 passed. После правок N1-N3 профиль вместе с `tests/test_yourhelp_bootstrap.py` дал 194 passed. Остальные команды приёмки ниже после правок не запускались, приёмка открыта.
+**Статус 24.12.2026.** Круг 4 принят и влит в `platform` 23.12 (`372a2cc`): полный прогон 2825 passed, профиль с входами legacy 211 passed. Сверка содержимого влита в `d3d3e65`: полный прогон 2847 passed. Схема передачи: `research/2026-12-24/PLAN-p11-handoff-architecture.md`, решение и даты: `DECISIONS.md`, 24.12. Правка загрузчика от 24.12 ждёт ревью и полного прогона. Ревью Sol назначено после 26.12, до передачи. На живом ничего не ставилось.
 
 ### Что изменено
 
@@ -12,6 +12,7 @@
 - Сверка байтов `slots.json` стоит последней перед коммитом, под `.slots.lock`.
 - Новая строка tgcamp, в том числе смешанная, сохраняется в плане. FB и IG выходят. tgcamp ждёт, пока строка с тем же временем появится в SQLite.
 - Загрузчик не даёт снять, перенести или удержать ждущий слот, по которому план и SQLite согласны.
+- Пока канал у фабрики, загрузчик не ставит правку, которая меняет пост tgcamp у ждущего слота (24.12, раздел "Правка ждущей строки").
 - `Store.revise` и `cf slot move` не меняют время выбранного пограничного слота до следующей передачи. Текст и отмена работают как раньше.
 
 ### Правки по ревью, 23.12
@@ -28,32 +29,232 @@
 | Код | Значение | План в рабочем каталоге |
 | ---: | --- | --- |
 | 0 | установлен или уже такой же, в том числе без проверки SQLite при прежних строках tgcamp; строки вне SQLite и сбой показа статуса дают только stderr | новый |
-| 2 | отказ проверки плана или замка; конфиг или SQLite недоступны, а строки tgcamp изменились | прежний |
+| 2 | отказ проверки плана или замка; правка меняет пост tgcamp, который ждёт отправки фабрикой; конфиг или SQLite недоступны, а строки tgcamp изменились | прежний |
 | 75 | `.slots.lock` или SQLite заняты, повторить позже | прежний |
 | 74 | замена прошла, fsync каталога не подтверждён, повторить | новый |
 | 1 | `delivery.py` без `install_plan` или сбой запуска | прежний |
 
 ### Порядок ввода (на живом ничего не выполнялось)
 
-1. Подготовить рабочую SQLite с миграциями 018, 019 и 020 и каналом `yourhelp-tgcamp`. Проверить, что есть `.slots.lock`, `.queue.lock` и замок тика рядом с базой.
-2. Положить `/root/compute/yourhelp-autopost/.tgcamp-handoff.json`: `{"cf_db": "<абсолютный путь базы>", "legacy_root": "/root/compute/yourhelp-autopost"}`. Владелец root, режим 0644 или 0640 с группой фабрики. Запись группе и остальным запрещена. Симлинк не принимается. Старый код этот файл не читает.
-3. Импорт и передачу запускать от `pavel`, как тик: от root проверка медиа пройдёт и там, где тик файл не прочитает. Права пользователя команды: проход по всем родительским каталогам (включая `/root`), чтение конфига, `slots.json`, `slots-state.json`, `queue.json`, `posted.jsonl`, обоих замков и медиа legacy, запись в базу и её каталог. Крон и загрузчик читают базу от root. В рабочей оболочке оператора закрепить путь конфига в `CF_YOURHELP_HANDOFF_CONFIG`, а `CF_DB` и `CF_TENANTS_ROOT` задать теми же, что в `tick.env`. Без `CF_TENANTS_ROOT` импорт возьмёт `tenants` из текущего каталога, где у канала стоит `dry`, и запишет `dry` в рабочую базу.
-4. Preflight до патча: права и inode, `stat -Lc '%U %a %d:%i %n'` для конфига, базы и трёх замков из всех трёх контекстов запуска. Значения device и inode совпадают.
-5. Под `flock` на `.slots.lock` положить `delivery.py`, `autopost.py`, `slots.py`. Потом `intake/push-slots.sh` в каноне. Sudoers разрешает `sudo -n env ... python3`.
-6. Preflight после патча, только чтение: `sudo -n python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import delivery; print(delivery.tgcamp_database(sys.argv[1] + "/.slots.lock"))' /root/compute/yourhelp-autopost` печатает путь рабочей базы. Команда проверяет конфиг. Канал и миграции проверяет пункт 1.
-7. Издатель, пока владелец legacy. До этого пункта `ops/yourhelp_bootstrap.py check` уже прошёл: он ждёт `dry` и сверяет хеш базы, а первый тик базу меняет.
+Даты по решению 24.12. Строки плана сверить по живому файлу.
+
+| Когда | Что |
+| --- | --- |
+| до 27.12 | шаги 1-5: выпуск, доступ, база, общий конфиг, хеши |
+| 27.12 после шабата, до 18:00 по Киеву | шаг 6: патч legacy и проверка после него |
+| 27.12 18:00 | пост канала шлёт legacy с патчем: цель отката проверена живым постом |
+| 27.12 после поста | шаги 7-10: издатель, токен, таймеры, свежий импорт, передача со следующего слота (28.12) |
+| 28.12 | первый пост фабрики, квитанция и пост в канале |
+| после 28.12 | последний согласованный слот (29.12) остаётся для отката |
+
+Команды root выполняет server-root, команды `pavel` выполняет смотритель. Переменные для блоков ниже:
+
+```bash
+L=/root/compute/yourhelp-autopost                       # рабочий каталог legacy
+CANON=~/www/yourhelp/autopost
+RELEASE=/secure/automation/content-factory/releases/<12 знаков коммита>
+KEEP=/root/compute/yourhelp-autopost-patch  # before и after, пишет только root, хранить до снятия патча
+```
+
+1. **Выпуск.** Собрать новый каталог из принятого коммита после ревью и полного прогона. Каталог `372a2ccb266b` устарел. Старый каталог не менять.
+
+   ```bash
+   COMMIT=$(git rev-parse platform); RELEASE=/secure/automation/content-factory/releases/${COMMIT:0:12}
+   mkdir -m 700 "$RELEASE" && git archive "$COMMIT" LICENSE README.md pyproject.toml deploy migrations ops src tenants | tar -x -C "$RELEASE"
+   echo "$COMMIT" > "$RELEASE/COMMIT"
+   cp /secure/automation/content-factory/releases/372a2ccb266b/constraints.txt "$RELEASE/"
+   python3 -m venv "$RELEASE/venv" && "$RELEASE/venv/bin/pip" install -q -c "$RELEASE/constraints.txt" "$RELEASE"
+   "$RELEASE/venv/bin/cf" --help >/dev/null || echo "стоп: cf не запускается"
+   missing=; for m in 018 019 020; do ls "$RELEASE/migrations/$m"_*.sql >/dev/null 2>&1 || missing="$missing $m"; done
+   test -z "$missing" && chmod -R a-w "$RELEASE" || echo "стоп, нет миграций:$missing"
+   ```
+
+   `CF_BIN` в `tick.env` и `health.env` = `$RELEASE/venv/bin/cf`. Из рабочей копии репозитория `cf` на рабочую базу не запускать.
+2. **Доступ (root).** Импорт и передачу запускает `pavel`, как тик: от root проверка медиа пройдёт и там, где тик файл не прочитает.
+   - Нужны: проход по всем родительским каталогам (включая `/root`), чтение конфига, `slots.json`, `slots-state.json`, `queue.json`, `posted.jsonl`, обоих замков и медиа legacy, запись в базу и её каталог. Крон и загрузчик читают базу от root.
+   - ACL на один файл теряется: legacy заменяет `slots-state.json`, `queue.json` и `slots.json` новым файлом. Нужен ACL по умолчанию на каталог. `.env` не открывать.
+
+     ```bash
+     sudo -n setfacl -m u:pavel:x /root /root/compute
+     sudo -n setfacl -m u:pavel:rx,d:u:pavel:rx "$L"
+     sudo -n setfacl -m u:pavel:r "$L"/{slots.json,slots-state.json,queue.json,posted.jsonl,.slots.lock,.queue.lock}
+     # каталоги медиа из плана: X даёт проход только каталогам, d: действует на новые файлы и подкаталоги
+     sudo -n python3 -I -c 'import json, sys; print(*sorted({r["file"].split("/")[0] for r in json.load(open(sys.argv[1] + "/slots.json")) if "/" in (r.get("file") or "") and r["file"][0] not in "/."}), sep="\n")' "$L" |
+       while read -r d; do test -n "$d" && sudo -n setfacl -R -m u:pavel:rX,d:u:pavel:rX "$L/$d" </dev/null; done
+     ```
+
+   - Файл медиа в корне `$L` открыть отдельно: `sudo -n setfacl -m u:pavel:r "$L/<файл>"`. Абсолютный путь или `..` в `file` разобрать вручную. Файл с режимом 0600 ACL по умолчанию не откроет: после новой заливки медиа команду повторить.
+   - Положить `tick.env` и `health.env`, права root 0600, состав в `deploy/yourhelp/README.md`.
+   - ACL по умолчанию действует на каждый новый файл каталога. Если `.env` пересоздали, снять доступ: `sudo -n setfacl -b "$L/.env"`.
+   - Проверить чтение сразу и ещё раз после записи legacy, когда время `slots-state.json` стало новее: `for f in slots.json slots-state.json queue.json posted.jsonl .slots.lock .queue.lock; do test -r "$L/$f" || echo "нет чтения: $f"; done`. После первой заливки плана повторить. Без этой проверки откат может отказать в нужный момент.
+3. **Рабочая SQLite.** Миграции 018, 019 и 020 (после `prepare` команда ниже печатает `[18, 19, 20]`), канал `yourhelp-tgcamp`. Есть `.slots.lock`, `.queue.lock` и замок тика рядом с базой. `ops/yourhelp_bootstrap.py prepare`, затем `check`. `check` пройти до шага 7: он ждёт `dry` и сверяет хеш базы, а первый тик базу меняет.
+
+   ```bash
+   python3 -I -c 'import sqlite3, sys; print([r[0] for r in sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True).execute("SELECT version FROM schema_migrations WHERE version IN (18, 19, 20) ORDER BY version")])' "$CF_DB"
+   ```
+
+4. **Общий конфиг (root).** Положить `$L/.tgcamp-handoff.json`: `{"cf_db": "<абсолютный путь базы>", "legacy_root": "/root/compute/yourhelp-autopost"}`. Владелец root, режим 0644 или 0640 с группой фабрики. Запись группе и остальным запрещена. Симлинк не принимается. Старый код этот файл не читает.
+   - В рабочей оболочке оператора закрепить путь конфига в `CF_YOURHELP_HANDOFF_CONFIG`, а `CF_DB` и `CF_TENANTS_ROOT` задать теми же, что в `tick.env`. Без `CF_TENANTS_ROOT` импорт возьмёт `tenants` из текущего каталога, где у канала стоит `dry`, и запишет `dry` в рабочую базу.
+   - Права и inode: `stat -Lc '%U %a %d:%i %n'` для конфига, базы и трёх замков из всех трёх контекстов запуска. Значения device и inode совпадают.
+5. **Хеши до патча.** Живые файлы должны совпасть с колонкой "до", пропатченные копии с колонкой "после". Скрипт Г (раздел "Скрипты проверок", от root) берёт хеши из этой таблицы, печатает обе сверки и останавливается на первом расхождении. Тогда патч пересобрать под новую версию.
+
+   | Файл | SHA-256 до патча | SHA-256 после патча |
+   | --- | --- | --- |
+   | `delivery.py` | `aa088aab4a64320d05b7f12a59a3f4ed9f5910c7ba3720ebe273fba5466ecac5` | `84c79c6ecbf77dafa968dfba3bc6740cb1b1ca1934bd1985980a35cadb662fd5` |
+   | `autopost.py` | `f3410eecc279192a8d09c5f94f4d8b368ae37471ac7720d66e4b095579d746c6` | `bcc9ed5b1e0f21415a62c9d4229f0135c8b3e470a4246fd2a2436e71c9f5e140` |
+   | `slots.py` | `c5349433e6e679d12d71ea9382258e732f51c8707a88f211a9884afa813038e0` | `5293c0100f9e9a248dc1122f82f010e2d49c932a6bc57bad01fd3905a7902f27` |
+   | `intake/push-slots.sh` (канон) | `afd113df6604f0a2e8dd1e640db740d600b37483ed8258eeb77f50dc45a067ce` | `574f2ba1976265fac1e065cfab5ecf1d09ba43f3cefa60d28d5629ef1fc75045` |
+
+   Хеш `slots.py` в `tests/test_yourhelp_handoff.py` (`a082b439...`) принадлежит копии с замаскированным ID канала. С живым файлом его не сверять. Колонка "после" верна для патча из этого коммита: изменился патч, пересчитать.
+
+   Нет последней строки "оба набора совпали с таблицей": дальше не идти. `$KEEP` принадлежит root и лежит в каталоге root, поэтому между сверкой и заменой копии никто другой не меняет. `$KEEP` уже есть: скрипт останавливается. Удалять его и повторять можно только до установки патча, после неё в нём лежат единственные рабочие оригиналы.
+
+6. **Патч legacy (root), 27.12 до поста 18:00.** Под обоими замками, сначала `.slots.lock`, потом `.queue.lock`: слоты берут первый, очередь берёт второй. Порядок файлов: `delivery.py`, `autopost.py`, `slots.py`. Новый `slots.py` со старым `delivery.py` падает до отправки, обратное сочетание работает как раньше. Код 75: замок занят, повторить. Прямо перед заменой, уже под замками, блок ещё раз сверяет живые файлы с колонкой "до" и копии с колонкой "после". `FAILED`: ничего не заменено, стоп.
+
+   ```bash
+   sudo -n flock -n -E 75 "$L/.slots.lock" flock -n -E 75 "$L/.queue.lock" sh -euc '
+     L=$1 KEEP=$2 FROM=$3 TO=$4; shift 4
+     grep "\.py$" "$KEEP/$FROM.sha256" | (cd "$L" && sha256sum -c -)
+     (cd "$KEEP/$TO" && sha256sum -c "../$TO.sha256")
+     for f in "$@"; do
+       cp "$KEEP/$TO/$f" "$L/.$f.new"; chown --reference="$L/$f" "$L/.$f.new"; chmod --reference="$L/$f" "$L/.$f.new"; mv -f "$L/.$f.new" "$L/$f"
+     done' _ "$L" "$KEEP" before after delivery.py autopost.py slots.py
+   grep '\.py$' "$KEEP/after.sha256" | sudo -n sh -c 'cd "$1" && sha256sum -c -' _ "$L"  # эта же строка каждый день
+   ```
+
+   - Потом положить `intake/push-slots.sh` из `$KEEP/after` в канон. Sudoers разрешает `sudo -n env ... python3`.
+   - Проверка конфига, только чтение: `sudo -n python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import delivery; print(delivery.tgcamp_database(sys.argv[1] + "/.slots.lock"))' "$L"` печатает путь рабочей базы. Она смотрит один `delivery.py`. Защита владельца стоит в `slots.py`, поэтому сверка трёх хешей обязательна.
+   - **Выкладка `slots.py` или `delivery.py` из канона без патча при владельце `factory` даёт дубль.** Пока патча нет в каноне, скрипты из канона не выкладывать.
+   - Дождаться поста 18:00 от legacy: пост виден в канале, в `slots-state.json` у tgcamp есть `message_ids`. Поста нет: передачу не делать.
+7. **Издатель, пока владелец legacy.**
    - В рабочей копии `$CF_TENANTS_ROOT/yourhelp/tenant.yaml` на `/secure` у `yourhelp-tgcamp` поставить `publisher: telegram`, `external_id` (ID канала, как `TG_CAMP` у legacy) и `secret_ref` (имя переменной). Токен того же бота лежит под этим именем в `tick.env`. Репозиторный `tenant.yaml` остаётся `dry`.
    - `cf tenant validate "$CF_TENANTS_ROOT/yourhelp/tenant.yaml"`, затем один тик через юнит из `deploy/yourhelp/README.md`: он переносит настройку в базу.
-   - Сверка: `sqlite3 "file:$CF_DB?mode=ro" "SELECT json_extract(config,'$.publisher'), json_extract(config,'$.external_id'), json_extract(config,'$.secret_ref'), active_publisher FROM channel WHERE id='yourhelp-tgcamp'"`.
-   - Передача на `factory` отказывает до записи, если в базе `dry`, пустой `external_id` или пустой `secret_ref`. Сам токен и ID канала она не проверяет. Откат на legacy этой проверки не делает.
-8. Команду передачи запускать только после патча: старый legacy не читает владельца. В день передачи, прямо перед ней, пока каналы у legacy, взять свежий план: `cf --db "$CF_DB" import yourhelp --tenant yourhelp --source /root/compute/yourhelp-autopost/slots.json --media-root /root/compute/yourhelp-autopost --apply --refresh-pending`.
+   - Проверка токена и канала без сети (root). Передача их не проверяет, а тик без токена даёт код 0 и теряет пост. Скрипт А ниже печатает только "равно", "отличается", "есть", "нет". Любой код, кроме 0: передачу не делать.
+   - Передача на `factory` отказывает до записи, если в базе `dry`, пустой `external_id` или пустой `secret_ref`. Откат на legacy этой проверки не делает.
+8. **Таймеры и health до передачи.** Включить оба таймера по `deploy/yourhelp/README.md`, "До включения", пункты 5-7. Передача работающий тик не проверяет: без него пост не отправит никто.
+   - `systemctl is-active cf-yourhelp-tick.timer cf-yourhelp-health.timer` печатает `active` дважды.
+   - `systemctl show -p Result -p ExecMainStatus cf-yourhelp-tick.service cf-yourhelp-health.service` через 3 минуты даёт `success` и `0` у обоих. Код 75 у тика значит занятый замок: подождать минуту.
+9. **Свежий импорт и чеклист, прямо перед передачей.** Каналы ещё у legacy: `cf --db "$CF_DB" import yourhelp --tenant yourhelp --source "$L/slots.json" --media-root "$L" --apply --refresh-pending`.
    - Ключ добавляет новые слоты и обновляет текст и медиа у слотов без доставок. Строка `kept slot <id>: <причина>` значит, что слот или его время не изменились. Время меняет `cf slot move`. При другом виде или каналах слот отменить в фабрике или вернуть прежнюю строку плана.
-   - Передача на `factory` сама сверяет каждый общий слот с планом: время, вид, текст, медиа, удержание `ask`. При расхождении она отказывает и печатает ID слотов и поля без текста. При `held for approval` ключ `--refresh-pending` не поможет: снять `ask` в плане или отменить слот в фабрике.
-   - Она отказывает, если импортированного слота больше нет в плане legacy: `cf slot cancel` или вернуть строку.
-   - Она отказывает и при непригодном локальном файле: нет файла, не читается, больше 50 МБ. Legacy сжимает такой рилс сам, фабрика нет. Файл сжать до 50 МБ под тем же именем (legacy отправит его и в FB) или отменить слот в фабрике.
-9. Выпуск фабрики откатывать лишь после передачи канала на `legacy_yourhelp` новым кодом: старый тик не читает границу и исключения и при владельце `factory` повторно отправит слот, который уже отправил legacy. На старом выпуске `cf import yourhelp` не запускать: он добавит слоты без текста и медиа каналов. После возврата нового выпуска их исправит только `--refresh-pending`.
+   - [ ] Впереди не меньше двух согласованных слотов: один для передачи, последний для отката.
+   - [ ] Политика фабрики, её передача не проверяет, её смотрит только тик. У каждой будущей строки tgcamp: время в `schedule.hours` (08:00-21:30), не больше `daily_caps` по виду и `per_channel_caps` (3 в день), вид есть в `capabilities` канала. Вид `story` там отсутствует.
+10. **Передача.** Только после шагов 6-9: старый legacy не читает владельца. `cf --db "$CF_DB" publisher-handoff --legacy-root "$L" --next-slot "$NEXT_SLOT" --expected legacy_yourhelp --to factory`. `NEXT_SLOT` - ID ближайшего ожидающего слота из скрипта Б.
+    - Команда сама сверяет каждый общий слот с планом: время, вид, текст, медиа, удержание `ask`. При расхождении она отказывает и печатает ID слотов и поля без текста. При `held for approval` ключ `--refresh-pending` не поможет: снять `ask` в плане или отменить слот в фабрике.
+    - Она отказывает, если импортированного слота больше нет в плане legacy: `cf slot cancel` или вернуть строку.
+    - Она отказывает и при непригодном локальном файле: нет файла, не читается, больше 50 МБ. Legacy сжимает такой рилс сам, фабрика нет. Файл сжать до 50 МБ под тем же именем (legacy отправит его и в FB) или отменить слот в фабрике.
+    - Через 2 минуты после времени слота: доставка `published` с `message_ids`, пост виден в канале.
 
 Пока записи передачи в SQLite нет, загрузчик ставит любой план верной формы под замком.
+
+### Каждый день, пока канал у фабрики
+
+1. **Хеши.** Последняя строка блока шага 6 печатает `OK` три раза. Другой ответ при владельце `factory`: сразу вернуть файлы из `$KEEP/after` блоком шага 6 без первой строки `grep` (живые файлы уже не равны "до"), проверить канал на дубль.
+2. **Сухой импорт.** Заметки загрузчика при коде 0 люди не видят: `social.py` читает вывод только при ненулевом коде. Поэтому раз в день смотритель запускает импорт без `--apply` и считает слоты в базе, скрипт Б ниже. "Впереди в SQLite" это все будущие слоты канала, это число сравнивать с N. "Ждут отправки" не включает закрытые слоты, исключённые при передаче (`publisher_handoff_excluded`) и слоты вне окна передачи: их фабрика не отправит.
+   - Строка `skipped N: planned import requires legacy-owned channels...` считает все будущие строки плана с tgcamp, и новые, и уже известные базе. Само число N не ошибка.
+   - N больше "впереди в SQLite": разница это новые строки, tgcamp по ним не выйдет. Нужен порядок "Новые слоты после передачи".
+   - N равно: новых строк нет. N меньше: слота нет в плане или строка удержана (`held for manual approval`), разобрать по ID.
+   - При владельце legacy этой строки в выводе нет.
+3. **Канон и рабочий план.** Скрипт В ниже сравнивает `slots.json` в каноне и в `$L`.
+   - "план совпал", код 0: последняя заливка прошла.
+   - Есть строки: канон ушёл вперёд. Заливка отказала или её не было. Отказанная правка остаётся в каноне, и пока она там, не проходят и правки FB и IG. Посты идут по старому плану.
+   - Выход: запустить `intake/push-slots.sh` ещё раз. Код 0: заливку просто не сделали. Код 75: повторить позже. Код 2: сообщение называет слот, дальше раздел "Правка ждущей строки". Потом скрипт В снова, до "план совпал".
+4. **Слот для отката.** "Ждут отправки" не меньше 1. Осталась единица: откат сегодня, до времени этого слота (раздел "Однокомандный откат").
+
+### Скрипты проверок
+
+Скрипт А, шаг 7: издатель, канал и токен, от root, без сети.
+
+```bash
+sudo -n python3 -I - "$CF_DB" "$L" /secure/automation/content-factory/yourhelp/tick.env <<'PY'
+import ast, hashlib, json, sqlite3, sys
+from pathlib import Path
+
+def env(path):
+    pairs = (line.split("=", 1) for line in path.read_text().splitlines() if "=" in line and line.strip()[0] != "#")
+    return {key.strip(): value.strip().strip('"').strip("'") for key, value in pairs}
+
+root, tick = Path(sys.argv[2]), env(Path(sys.argv[3]))
+camp = [node.value.value for node in ast.parse((root / "slots.py").read_text()).body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "TG_CAMP"]
+row = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True).execute(
+    "SELECT config, active_publisher FROM channel WHERE tenant_slug='yourhelp' AND id='yourhelp-tgcamp'").fetchone()
+config, token = json.loads(row[0]), env(root / ".env").get("TG_BOT_TOKEN", "")
+sha = lambda value: hashlib.sha256(value.encode()).hexdigest()
+mine = tick.get(config["secret_ref"], "")
+checks = [("издатель telegram", config["publisher"] == "telegram", "есть", "нет"),
+          ("владелец legacy_yourhelp", row[1] == "legacy_yourhelp", "есть", "нет"),
+          ("external_id и TG_CAMP", camp == [config["external_id"]], "равно", "отличается"),
+          ("переменная из secret_ref в tick.env", bool(mine), "есть", "нет"),
+          ("sha256 токена и токена legacy", bool(token) and sha(mine) == sha(token), "равно", "отличается")]
+for name, good, yes, no in checks:
+    print(f"{name}: {yes if good else no}")
+sys.exit(not all(good for _, good, *_ in checks))
+PY
+```
+
+Скрипт Б, каждый день: сухой импорт и слоты в базе, от `pavel`.
+
+```bash
+cf --db "$CF_DB" import yourhelp --tenant yourhelp --source "$L/slots.json" --media-root "$L"
+python3 -I - "$CF_DB" <<'PY'
+import sqlite3, sys
+from datetime import datetime, timezone
+rows = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True).execute("""SELECT s.at, s.id, CASE
+    WHEN s.cancelled OR s.missed OR EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=s.tenant_slug
+        AND d.slot_id=s.id AND d.channel_id=c.channel_id) THEN 'закрыт'
+    WHEN EXISTS (SELECT 1 FROM publisher_handoff_excluded e WHERE e.tenant_slug=s.tenant_slug
+        AND e.slot_id=s.id AND e.channel_id=c.channel_id) THEN 'исключён при передаче'
+    WHEN h.starts_at IS NOT NULL AND NOT (CASE WHEN s.id=h.next_slot_id THEN s.at=h.starts_at
+        ELSE s.at>h.starts_at END) THEN 'вне окна передачи'
+    ELSE 'ждёт' END
+    FROM slot s JOIN slot_channel c ON c.tenant_slug=s.tenant_slug AND c.slot_id=s.id
+    LEFT JOIN publisher_handoff h ON h.tenant_slug=c.tenant_slug AND h.channel_id=c.channel_id
+    WHERE s.tenant_slug='yourhelp' AND c.channel_id='yourhelp-tgcamp' AND s.at>? ORDER BY s.at""",
+    (datetime.now(timezone.utc).isoformat(timespec="seconds"),)).fetchall()
+print("впереди в SQLite:", len(rows), "ждут отправки:", sum(state == "ждёт" for *_, state in rows))
+for row in rows:
+    print(*row)
+PY
+```
+
+Скрипт В, каждый день: канон против рабочего плана, от `pavel`. Печатает ID и имена полей, без текста.
+
+```bash
+python3 -I - "$CANON/slots.json" "$L/slots.json" <<'PY'
+import json, sys
+canon, live = ({row["id"]: row for row in json.load(open(path, encoding="utf-8"))} for path in sys.argv[1:])
+diff = []
+for ident in sorted(canon.keys() | live.keys()):
+    a, b = canon.get(ident), live.get(ident)
+    if a is None or b is None:
+        diff.append(f"{ident}: {'только в рабочем плане' if a is None else 'только в каноне'}")
+    elif a != b:
+        diff.append(f"{ident}: {', '.join(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k)))}")
+print("\n".join(diff) or "план совпал")
+sys.exit(bool(diff))
+PY
+```
+
+Скрипт Г, шаг 5: наборы файлов до и после патча со сверкой по таблице шага 5, от root.
+
+```bash
+sudo -n bash -euo pipefail -s "$L" "$CANON" "$RELEASE/ops" "$KEEP" <<'SH'
+umask 022; L=$1 CANON=$2 OPS=$3 KEEP=$4
+mkdir "$KEEP"  # уже есть: стоп, иначе повтор затрёт оригиналы
+mkdir -p "$KEEP/before/intake"
+for part in before:4 after:6; do
+  awk -F'`' -v n="${part#*:}" 'length($4) == 64 && length($6) == 64 {print $n "  " $2}' \
+    "$OPS/yourhelp-tgcamp-handoff-receipt.md" > "$KEEP/${part%:*}.sha256"
+  test "$(wc -l < "$KEEP/${part%:*}.sha256")" = 4
+done
+cp "$L"/{delivery,autopost,slots}.py "$KEEP/before/"; cp "$CANON/intake/push-slots.sh" "$KEEP/before/intake/"
+cd "$KEEP/before"; echo "до:"; sha256sum -- *.py intake/*; sha256sum -c ../before.sha256
+cp -r "$KEEP/before" "$KEEP/after"; cd "$KEEP/after"
+patch --batch --fuzz=0 -p1 -i "$OPS/yourhelp-tgcamp-handoff.patch"
+echo "после:"; sha256sum -- *.py intake/*; sha256sum -c ../after.sha256
+chmod -R go-w,a+rX "$KEEP"; echo "оба набора совпали с таблицей"
+SH
+```
 
 ### Однокомандный откат
 
@@ -63,6 +264,27 @@ cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost
 
 Выполнять только после приёмки, серии 7/7 и 27.12 после шабата.
 
+- **Последний согласованный слот всегда остаётся для отката.** Команде нужен будущий слот, который есть в плане и в SQLite. Импорт при владельце `factory` новых строк tgcamp не добавляет. Если фабрика отправит последний такой слот, не будет ни отката, ни импорта, и tgcamp остановится.
+- Впереди остался один слот: до его времени выполнить откат с ним как `NEXT_SLOT`. Его отправит legacy. Затем импорт новых строк и новая передача, когда согласованных слотов снова не меньше двух.
+- Выпуск фабрики откатывать лишь после передачи канала на `legacy_yourhelp` новым кодом: старый тик не читает границу и исключения и при владельце `factory` повторно отправит слот, который уже отправил legacy. На старом выпуске `cf import yourhelp` не запускать: он добавит слоты без текста и медиа каналов. После возврата нового выпуска их исправит только `--refresh-pending`.
+- Рабочую базу из старой копии не восстанавливать: записи доставки в ней защищают от дубля.
+
+### Правка ждущей строки, пока канал у фабрики
+
+Фабрика отправит то, что импортировала. Загрузчик сравнивает прежнюю и новую строку по правилу `slots.tg_camp`: вид, текст (`tg_caption` или `caption`), медиа (`file` у рилса, иначе первые 10 из `tg_urls` или `urls`). Пост меняется: код 2, прежний план на месте, в сообщении слот, поля и выход. Правка только для FB и IG проходит. Отменённые, пропущенные, исключённые слоты, слоты до границы и любые слоты при владельце legacy правятся как раньше.
+
+Слот с начатой доставкой:
+
+- `deferred` (фабрика повторит) и `submitting` (отправка идёт): слот ещё ждёт. Правка поста, перенос, снятие и удержание дают код 2. Откат при такой доставке тоже отказывает. Выход: вернуть строку и ждать исхода или `cf slot cancel`, тогда правка и откат проходят, а tgcamp по слоту не выйдет ни от кого.
+- `published`, `accepted`, `unknown`, `failed`: повтора не будет, правка пост не изменит, заливка проходит.
+
+Поле неверного вида в изменённой строке ждущего слота (`caption`, `tg_caption` и `file` не строка, `urls` и `tg_urls` не список строк) даёт код 2 с ID слота и именем поля. Прежняя, не изменённая строка заливку не держит. Если неверное поле было уже в прежней строке, её починка тоже даст этот отказ. Выход: `cf slot cancel` или откат на `legacy_yourhelp`, затем та же заливка.
+
+После отказа канон уже содержит правку: `social.py` пишет его до заливки. **Каждая следующая заливка, в том числе для FB и IG, тоже откажет, пока не сделано одно из двух:**
+
+1. Вернуть прежнюю строку в каноне и залить план.
+2. Провести правку: откат командой выше, `push-slots.sh`, затем шаги 2-4 следующего раздела. Правленый слот отправит legacy, только если перед ним нет других ждущих слотов. Иначе legacy отправит ближайший слот, а правленый уйдёт от фабрики после новой передачи, с текстом из импорта шага 2.
+
 ### Новые слоты после передачи
 
 Команды `cf import-autopost` нет. ID слотов legacy совпадают с ID из `cf import yourhelp`. Этот импорт при владельце legacy добавляет новые записи. Существующий ID он обновляет только с ключом `--refresh-pending`. Автоматической синхронизации нет: пока строку не импортировали, tgcamp по ней не выйдет. Через 3 часа после времени слота окно закрывается.
@@ -70,9 +292,37 @@ cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost
 Порядок первой недели, когда в плане появились новые строки tgcamp:
 
 1. Откат командой выше. `NEXT_SLOT` - ближайший ожидающий слот A, который есть в обоих планах. Строка раньше A или в то же время, которой нет в SQLite, откат остановит: её убрать из плана или ждать 3 часа после её времени.
-2. Импорт: `cf import yourhelp --tenant yourhelp --source <канон>/slots.json --media-root /root/compute/yourhelp-autopost --apply --refresh-pending --db "$CF_DB"`. При владельце `factory` он новые строки tgcamp пропускает.
+2. Импорт командой шага 9, с `--source` на рабочий `$L/slots.json`. При владельце `factory` он новые строки tgcamp пропускает.
 3. Дождаться, пока legacy отправит слот A. Граница идёт только вперёд, поэтому передать обратно с самим A нельзя.
-4. Передача со следующим ожидающим слотом B: та же команда, `--next-slot <B> --expected legacy_yourhelp --to factory`. Строк `pending only in legacy` в выводе быть не должно.
+4. Передача со следующим ожидающим слотом B: та же команда, `--next-slot <B> --expected legacy_yourhelp --to factory`. После B должен остаться ещё хотя бы один согласованный слот. Строк `pending only in legacy` в выводе быть не должно.
+
+### Как снять патч legacy
+
+Можно, только когда верны все условия:
+
+- владелец канала `legacy_yourhelp`: сначала откат;
+- прошло 3 часа 5 минут после времени последнего слота, который отправила, отменила или пропустила фабрика, и крон legacy после этого отработал. Старый код не видит доставок фабрики и в этом окне повторит пост;
+- в будущем плане нет строк tgcamp, отменённых в фабрике: старый код их отправит. Убрать их из плана.
+
+Порядок: под обоими замками вернуть три файла из `$KEEP/before`, `delivery.py` последним. Это блок шага 6, последняя строка аргументов: `after before slots.py autopost.py delivery.py`. Он сам сверяет живые файлы с колонкой "после" и копии с колонкой "до". После замены сверить живые файлы с `before.sha256`. Вернуть `intake/push-slots.sh` в канон: новый загрузчик со старым `delivery.py` даёт код 1. Выключить таймеры по `deploy/yourhelp/README.md`. Конфиг `.tgcamp-handoff.json` убирать последним: с патчем и без конфига legacy держит tgcamp. Базу и `$KEEP` не удалять. Новая передача после снятия начинается с шага 5.
+
+### Ночная сверка после передачи
+
+Проверено 24.12 на выдуманных данных: патченый legacy прошёл слот, который отправила фабрика, затем отработал `shadow match`. Сверку не меняли, тест `test_a_telegram_slot_sent_by_the_factory_reads_as_a_missing_legacy_receipt`.
+
+- Строка только для tgcamp, два исхода в `slots-state.json` через 3 часа, оба без тревоги и без записи в `posted.jsonl`:
+  - `status: missed`, блока `delivery` нет: в проходе крона не было другой записи;
+  - `status: failed`, tgcamp `exhausted`, 0 попыток: в том же проходе legacy сохранил другую строку, и эта попала на диск вместе с ней. `failed` здесь не сбой поста.
+- Смешанная строка: `status: posted`, FB и IG `confirmed`, tgcamp `exhausted`, 0 попыток.
+- Отчёт во всех трёх случаях: `matched=false`, `streak=0`, одна строка `{"channel_id": "yourhelp-tgcamp", "reason": "missing_legacy_receipt", "legacy_id": "<id>"}`. FB и IG той же строки сверяются как раньше.
+
+Как читать:
+
+- Сверка сравнивает план с квитанциями legacy. Рабочую базу фабрики она не видит, поэтому пост tgcamp от фабрики не подтверждает и не опровергает.
+- Эта строка ожидаема только для слота, у которого в рабочей базе доставка `published` с `message_ids`. Проверять каждый ID. Доставки нет: пост не вышел, это авария.
+- ID слота фабрики по `legacy_id`: `python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "content-factory:yourhelp:legacy:yourhelp:" + sys.argv[1]))' <legacy_id>`.
+- Любая другая причина у tgcamp и любая строка `yourhelp-fb` или `yourhelp-ig` это настоящее расхождение.
+- Серия обнуляется в каждый день с постом tgcamp от фабрики. Серию 7/7 собрать и записать до передачи. После неё `streak` для tgcamp не показатель. Перед передачей FB и IG правило серии решить отдельно.
 
 ### Доставка `unknown`
 
@@ -94,7 +344,7 @@ cf --db "$CF_DB" delivery-resolve "$SLOT" --tenant yourhelp --channel yourhelp-t
 - Неимпортированная строка раньше выбранного слота останавливает следующую передачу, пока её не импортируют или она не просрочится.
 - Пограничный слот заморожен по времени до следующей передачи, даже если legacy его уже отправил.
 - Ручной `cp` в рабочий каталог обходит загрузчик.
-- **`social.py` не проверен.** Его нет среди копий. Не подтверждено, что `social.push` вызывает shell и что участник узнаёт об отказе. Смотрителю: `grep -n -A10 'def push' intake/social.py` в каноне и проверка, что код возврата не теряется.
+- `social.py` (канон, `push`) при ненулевом коде показывает человеку последние 300 знаков вывода. При коде 0 он вывод не показывает: см. "Каждый день", пункт 2.
 
 ### Команды приёмки для смотрителя (S3)
 
