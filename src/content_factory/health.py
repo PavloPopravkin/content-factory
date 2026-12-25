@@ -2,11 +2,12 @@
 
 The guard in the Postiz fork is fail-closed: when the factory is down, nothing is published, and nothing says so.
 This module is the "something says so". It runs once a minute from outside the factory process (`cf health run`,
-cron or a systemd timer) and checks five things:
+cron or a systemd timer) and checks six things:
 
 * `db`        the factory database opens read-only and holds the tables the factory needs;
 * `ticks`     every tenant's publish tick (`scheduler.tick`, table `service_beat`) started or ended in the last
               `max_tick_lag` (2 minutes, the plan's "silent for more than 2 minutes"), is not stuck, did not crash;
+* `slots`     no due slot of a channel the factory owns is blocked, missed or ended without a confirmed post;
 * `media`     only for `yourhelp-tgcamp` owned by the factory: the local files of its slots of the next 24 hours exist, can
               be read and are not over the 50 MB Telegram takes;
 * `guard_api` a fully signed probe of `POST /policy/admit` (`{"phase":"probe"}` under the `platform` key) is answered,
@@ -76,13 +77,20 @@ DENIAL_WINDOW = timedelta(hours=24)
 FUTURE_SKEW = timedelta(seconds=60)  # the policy API refuses calls that are further off than this, too
 # Failed runs in a row before a check opens an incident. Everything that means "nothing publishes" opens at once (the
 # plan wants the alert inside 2 minutes); a plain reachability probe of Postiz waits out a blip.
-FAIL_AFTER = {"db": 1, "ticks": 1, "media": 1, "guard_api": 1, "postiz": 3}
+FAIL_AFTER = {"db": 1, "ticks": 1, "slots": 1, "media": 1, "guard_api": 1, "postiz": 3}
 MEDIA_AHEAD = timedelta(hours=24)  # time for a person to replace a file before its slot
+SLOT_ALARM = timedelta(hours=3)    # a failed or missed slot never passes again by itself: reported this long, then it ages out
+SLOTS_SHOWN = 10                   # slots named in one message, newest first
+# The parts of a stored reason that mean "Shabbat holds it", from `shabbat.Verdict.reasons` and `planner`. A window that
+# cannot be computed (`shabbat_unknown`) is a fault, not a hold.
+SHABBAT_HOLD = ("shabbat_window", "shabbat_deadline", "blackout: sunset_shabbat")
+BOT_TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")  # no stored reason holds one; a message to a person must not either way
 # What a person reads. Russian on purpose: the reader is Pavel. Details after it are short English facts from the check.
-LABEL = {"db": "база фабрики", "ticks": "tick планировщика", "media": "файлы постов канала табора", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
+LABEL = {"db": "база фабрики", "ticks": "tick планировщика", "slots": "отправка постов по плану", "media": "файлы постов канала табора", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
 CONSEQUENCE = {
     "db": "Пока база недоступна, guard Postiz отклоняет все посты.",
     "ticks": "Новые посты не уходят.",
+    "slots": "Эти посты не вышли, или их выход не подтверждён.",
     "media": "Telegram не примет эти посты.",
     "guard_api": "Пока он не отвечает, guard Postiz отклоняет все посты.",
     "postiz": "Публикация через Postiz не пройдёт.",
@@ -103,6 +111,7 @@ class CheckResult:
     name: str
     status: Status
     detail: str = ""
+    subjects: tuple[str, ...] = ()  # what fails, when one check covers many things: a new one is a new incident
 
 
 @dataclass
@@ -269,6 +278,80 @@ def check_ticks(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
     return CheckResult("ticks", Status.OK, f"{len(tenants)} tenant(s) ticking")
 
 
+# One row per due slot and channel the factory answers for: no legacy owner, no dry channel, no slot outside the tgcamp
+# handoff window (the same rule as `Store.slot_in_publisher_window`). The tick writes the reason of a refusal every minute;
+# `unknown` is written again at every reconciliation, so its age and its reason are those of the first record.
+DUE_SLOTS = """
+WITH reason AS (SELECT tenant_slug,slot_id,json_extract(details,'$.channel_id') AS channel_id,
+                       json_extract(details,'$.error') AS error,at,max(rowid)
+                FROM event_log WHERE event IN ('preflight_failed','publish_blocked') GROUP BY 1,2,3),
+     ended AS (SELECT delivery_id,event,json_extract(details,'$.error') AS error,min(at) AS at
+               FROM event_log WHERE event IN ('failed','unknown') GROUP BY 1,2),
+     missed AS (SELECT tenant_slug,slot_id,max(at) AS at FROM event_log WHERE event='slot_missed' GROUP BY 1,2)
+SELECT s.id,s.at,s.missed,sc.channel_id,d.state,d.error,r.error AS reason,e.at AS ended_at,
+       e.error AS ended_error,m.at AS missed_at,p.slot_id IS NOT NULL AS fenced
+FROM slot s JOIN slot_channel sc ON sc.tenant_slug=s.tenant_slug AND sc.slot_id=s.id
+JOIN channel c ON c.tenant_slug=s.tenant_slug AND c.id=sc.channel_id
+LEFT JOIN delivery d ON d.tenant_slug=s.tenant_slug AND d.slot_id=s.id AND d.channel_id=sc.channel_id
+LEFT JOIN reason r ON r.tenant_slug=s.tenant_slug AND r.slot_id=s.id AND r.channel_id=sc.channel_id
+    AND r.at>=max(s.at,coalesce(d.created_at,s.at))
+LEFT JOIN ended e ON e.delivery_id=d.id AND e.event=d.state
+LEFT JOIN missed m ON m.tenant_slug=s.tenant_slug AND m.slot_id=s.id
+LEFT JOIN postiz_draft p ON p.tenant_slug=s.tenant_slug AND p.slot_id=s.id AND p.channel_id=sc.channel_id
+    AND p.post_id IS NULL AND p.fence_deferred_logged=1
+LEFT JOIN publisher_handoff h ON h.tenant_slug=s.tenant_slug AND h.channel_id=sc.channel_id
+WHERE s.tenant_slug=? AND s.cancelled=0 AND s.at<=? AND c.active_publisher=? AND json_extract(c.config,'$.publisher')<>'dry'
+  AND (d.state IS NULL OR d.state IN ('deferred','failed','unknown'))
+  AND NOT EXISTS (SELECT 1 FROM publisher_handoff_excluded x
+                  WHERE x.tenant_slug=s.tenant_slug AND x.slot_id=s.id AND x.channel_id=sc.channel_id)
+  AND (h.starts_at IS NULL OR CASE WHEN s.id=h.next_slot_id THEN s.at=h.starts_at ELSE s.at>h.starts_at END)
+ORDER BY s.at DESC,s.id,sc.channel_id"""
+
+
+def _held(reason: str | None) -> bool:
+    return any(code in (reason or "") for code in SHABBAT_HOLD)
+
+
+def _unsent(row: sqlite3.Row, tenant: Tenant, since: str) -> str | None:
+    """Why this due slot needs a person, None when it does not."""
+    if row["state"] in ("failed", "unknown"):
+        # No record of that state: a person closed the delivery (`delivery_resolved`), or it is an imported legacy receipt.
+        if (row["ended_at"] or "") < since or (row["state"] == "failed" and _held(row["ended_error"])):
+            return None
+        return f"{row['state']}, {row['ended_error'] or 'no reason recorded'}"
+    if row["missed"]:
+        reason = row["reason"] or row["error"]
+        if (row["missed_at"] or "") < since or _held(reason):
+            return None
+        if reason is None:  # no tick looked at it in time; one that did would have recorded the hold
+            verdict = shabbat.check(datetime.fromisoformat(row["at"]), tenant.shabbat_locations)
+            if not verdict.allowed and not verdict.is_error:
+                return None
+        return f"missed, {reason or 'no tick tried to send it in time'}"
+    if row["fenced"]:
+        return "waits for the recovery of its Postiz draft"
+    return None if _held(row["reason"]) else row["reason"]
+
+
+def check_slots(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: datetime) -> CheckResult:
+    if db is None:
+        return CheckResult("slots", Status.SKIPPED, "factory database unreadable, see db")
+    problems, subjects = [], []
+    for tenant in tenants:
+        for row in db.execute(DUE_SLOTS, (tenant.slug, utc_text(now), ActivePublisher.FACTORY)):
+            why = _unsent(row, tenant, utc_text(now - SLOT_ALARM))
+            if why is not None:
+                due = datetime.fromisoformat(row["at"]).strftime("%Y-%m-%d %H:%M")
+                problems.append(f"{tenant.slug}: slot {row['id']} of {due} UTC, channel {row['channel_id']}: "
+                                f"{BOT_TOKEN.sub('***', why)[:200]}")
+                subjects.append(f"{tenant.slug}/{row['id']}/{row['channel_id']}")
+    if problems:
+        rest = len(problems) - SLOTS_SHOWN
+        return CheckResult("slots", Status.FAIL, "; ".join(problems[:SLOTS_SHOWN]) + (f"; and {rest} more" if rest > 0 else ""),
+                           tuple(subjects))
+    return CheckResult("slots", Status.OK, "no due slot is blocked, missed or unconfirmed")
+
+
 def check_media(db: sqlite3.Connection | None, now: datetime) -> CheckResult:
     """The same file check the handoff makes. While legacy owns the channel its own sender prepares the files."""
     if db is None:
@@ -364,6 +447,7 @@ def evaluate(config: HealthConfig, *, client: httpx.Client, clock: Callable[[], 
         results.append(guarded("ticks", lambda: check_ticks(
             db, config.tenants, now, max_lag=config.max_tick_lag, stuck_after=config.stuck_tick,
             lock_held=lambda: lock_is_held(config.factory_db))))
+        results.append(guarded("slots", lambda: check_slots(db, config.tenants, now)))
         if any((t.slug, c.id) == YOURHELP_TGCAMP for t in config.tenants for c in t.channels):
             results.append(guarded("media", lambda: check_media(db, now)))
         if config.uses_postiz:
@@ -416,6 +500,9 @@ def _down_text(result: CheckResult, since: str) -> str:
 
 
 def _up_text(name: str, since: str, now: datetime) -> str:
+    if name == "slots":  # it also passes when an old failure ages out, so it must not promise that the post went out
+        return (f'Проверка "{LABEL[name]}" проходит с {now.strftime("%H:%M")} UTC, новых сбоев нет. '
+                "Пост в состоянии failed, unknown или missed фабрика сама не отправит.")
     return (f'Фабрика контента снова в порядке. Проверка "{LABEL[name]}" проходит с {now.strftime("%H:%M")} UTC, '
             f"сбой длился {_duration(now - parse_stamp(since))}.")
 
@@ -448,7 +535,8 @@ class _Alerts:
             since = prev["since"] if prev["status"] == "ok" and prev["since"] else stamp(self.now)  # when it became ok
             self.state.put(key, {"status": "ok", "fails": 0, "since": since, "alerts": [], "detail": result.detail}, self.now)
             return
-        failing = prev["status"] == "fail"
+        # A slot that starts to fail while another one is still reported is news: it opens an incident of its own.
+        failing = prev["status"] == "fail" and set(result.subjects) <= set(prev.get("subjects", result.subjects))
         since = prev["since"] if failing else stamp(self.now)
         fails = prev["fails"] + 1 if failing else 1
         alerts = list(prev["alerts"]) if failing else []
@@ -459,7 +547,8 @@ class _Alerts:
             alerts.append(f"health:{result.name}:{since}:down:r{len(alerts)}")
             # An `unknown` predecessor may have arrived: the new message says so instead of passing as the first one.
             self.send((RESENT if lost == "unknown" else "") + _down_text(result, since), alerts[-1])
-        self.state.put(key, {"status": "fail", "fails": fails, "since": since, "alerts": alerts, "detail": result.detail}, self.now)
+        self.state.put(key, {"status": "fail", "fails": fails, "since": since, "alerts": alerts, "detail": result.detail,
+                             "subjects": list(result.subjects)}, self.now)
 
     def guard_digest(self, main: sqlite3.Connection) -> None:
         """CF-9: what the guard refused since the last digest, in one message at most once per `guard_digest_gap`."""

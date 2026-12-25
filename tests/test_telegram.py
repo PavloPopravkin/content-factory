@@ -7,6 +7,7 @@ import pytest
 from content_factory.models import State
 from content_factory.publishers.base import PolicyBlocked, PublishRejected, UnknownResult
 from content_factory.publishers.telegram import TelegramPublisher
+from content_factory.scheduler import tick
 
 BASE = "https://api.telegram.org/bottest-token"
 
@@ -112,6 +113,179 @@ def test_timeout_and_reconcile(respx_mock, client, delivery, slot, tenant):
         adapter.publish(delivery, slot, setup(slot, tenant), [])
     assert "test-token" not in str(error.value)
     assert adapter.reconcile(delivery).state == State.UNKNOWN
+
+
+# --- Telegram cannot take the media by its URL -------------------------------------------------------------------
+
+PUBLIC = "93.184.215.14"
+REFUSED = {"ok": False, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}
+
+
+@pytest.fixture
+def dns(monkeypatch, tmp_path):
+    """Host names answer with these addresses. Temporary directories go under `tmp_path`, so a leftover is visible."""
+    hosts = {"media.test": [PUBLIC]}
+    monkeypatch.setattr("content_factory.publishers.base.socket.getaddrinfo", lambda host, port, **kwargs: [
+        (2, 1, 6, "", (address, port)) for address in hosts[host]])
+    folder = tmp_path / "downloads"
+    folder.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(folder))
+    yield hosts
+    assert list(folder.iterdir()) == []
+
+
+def attempts(route, *responses):
+    route.mock(side_effect=[httpx.Response(status, json=body) for status, body in responses])
+    return route
+
+
+@pytest.mark.parametrize("kind,method", [("photo", "sendPhoto"), ("video", "sendVideo")])
+@pytest.mark.parametrize("status,description", [
+    (400, "Bad Request: failed to get HTTP URL content"),
+    (400, "Bad Request: wrong file identifier/HTTP URL specified"),
+    (400, "Bad Request: wrong type of the web page content"),
+    (400, "Bad Request: WEBPAGE_CURL_FAILED"),
+    (400, "Bad Request: WEBPAGE_MEDIA_EMPTY"),
+    (200, "Bad Request: failed to get HTTP URL content"),
+])
+def test_a_refused_url_is_downloaded_and_uploaded_once(respx_mock, client, delivery, slot, tenant, photo, video, dns,
+                                                       kind, method, status, description):
+    asset = photo if kind == "photo" else video
+    route = attempts(respx_mock.post(f"{BASE}/{method}"), (status, {**REFUSED, "description": description}),
+                     (200, {"ok": True, "result": {"message_id": 5}}))
+    file = respx_mock.get(host=PUBLIC).respond(200, content=b"media-bytes")
+    gates = []
+    adapter = TelegramPublisher(client, "test-token", "chat", gate=lambda: gates.append(len(respx_mock.calls)))
+    result = adapter.publish(delivery, slot, setup(slot, tenant, asset), [asset])
+    assert result.state == State.PUBLISHED and result.external_ids["message_ids"] == ["5"]
+    assert gates == [0, 1, 2]                                         # the send, the download, the upload
+    [download] = file.calls
+    assert download.request.headers["Host"] == "media.test" and download.request.extensions["sni_hostname"] == "media.test"
+    upload = route.calls[1].request.content
+    assert b"media-bytes" in upload and b"Hello" in upload and b"https://media.test" not in upload
+
+
+def test_a_refused_album_is_uploaded_whole_and_its_text_is_not_sent_again(respx_mock, client, delivery, slot, tenant, photo,
+                                                                          video, dns):
+    slot.caption = "x" * 1025
+    text = respx_mock.post(BASE + "/sendMessage").respond(200, json={"ok": True, "result": {"message_id": 1}})
+    album = attempts(respx_mock.post(BASE + "/sendMediaGroup"),
+                     (400, {**REFUSED, "description": 'Bad Request: failed to send message #2 with the error message "WEBPAGE_CURL_FAILED"'}),
+                     (200, {"ok": True, "result": [{"message_id": 2}, {"message_id": 3}]}))
+    files = respx_mock.get(host=PUBLIC).mock(side_effect=lambda request: httpx.Response(200, content=request.url.path.encode()))
+    result = TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo, video), [photo, video])
+    assert text.call_count == 1 and album.call_count == 2 and files.call_count == 2
+    assert result.external_ids["message_ids"] == ["1", "2", "3"]
+    body = album.calls[1].request.content
+    assert b"attach://media0" in body and b"attach://media1" in body and b"/photo.jpg" in body and b"/video.mp4" in body
+
+
+@pytest.mark.parametrize("answer,error", [
+    (httpx.ReadTimeout("lost"), UnknownResult),
+    (httpx.Response(502, json=REFUSED), UnknownResult),
+    (httpx.Response(200, text="not json"), UnknownResult),
+    (httpx.Response(403, json={**REFUSED, "error_code": 403}), PublishRejected),
+    (httpx.Response(400, json={**REFUSED, "description": "Bad Request: chat not found"}), PublishRejected),
+    (httpx.Response(400, text="failed to get HTTP URL content"), PublishRejected),
+])
+def test_any_other_answer_is_never_followed_by_an_upload(respx_mock, client, delivery, slot, tenant, photo, dns, answer, error):
+    route = respx_mock.post(BASE + "/sendPhoto").mock(side_effect=[answer])
+    with pytest.raises(error):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
+    assert route.call_count == len(respx_mock.calls) == 1
+
+
+@pytest.mark.parametrize("second,error", [((400, REFUSED), PublishRejected), (httpx.ReadTimeout("lost"), UnknownResult)])
+def test_the_upload_is_the_last_attempt(respx_mock, client, delivery, slot, tenant, photo, dns, second, error):
+    second = httpx.Response(second[0], json=second[1]) if isinstance(second, tuple) else second
+    route = respx_mock.post(BASE + "/sendPhoto").mock(side_effect=[httpx.Response(400, json=REFUSED), second])
+    respx_mock.get(host=PUBLIC).respond(200, content=b"x")
+    with pytest.raises(error):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
+    assert route.call_count == 2
+
+
+def test_a_refusal_of_an_uploaded_file_is_not_retried(respx_mock, client, delivery, slot, tenant, photo, dns, tmp_path):
+    photo.source = str(tmp_path / "local.jpg")
+    (tmp_path / "local.jpg").write_bytes(b"x")
+    route = respx_mock.post(BASE + "/sendPhoto").respond(400, json=REFUSED)
+    with pytest.raises(PublishRejected):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("case,why", [
+    ("http", "needs an https URL"), ("private", "no public address"), ("mixed", "no public address"),
+    ("metadata", "no public address"), ("redirect_private", "no public address"), ("redirect_http", "needs an https URL"),
+    ("redirect_loop", "too many redirects"), ("oversize", "over 10 MB"), ("empty", "is empty"), ("404", "HTTP 404"),
+    ("timeout", "failed (ReadTimeout)"), ("slow", "took too long"),
+])
+def test_an_unsafe_or_failed_download_ends_as_the_refusal(respx_mock, client, delivery, slot, tenant, photo, dns, monkeypatch,
+                                                          case, why):
+    dns.update({"inside.test": ["10.0.0.5"], "both.test": [PUBLIC, "127.0.0.1"], "169.254.169.254": ["169.254.169.254"]})
+    photo.source = {"http": "http://media.test/a.jpg", "private": "https://inside.test/a.jpg", "mixed": "https://both.test/a.jpg",
+                    "metadata": "https://169.254.169.254/a.jpg"}.get(case, "https://media.test/a.jpg?key=hidden")
+    if case == "slow":
+        monkeypatch.setattr("content_factory.publishers.telegram.DOWNLOAD_TIMEOUT", -1.0)
+    route = respx_mock.post(BASE + "/sendPhoto").respond(400, json=REFUSED)
+    respx_mock.get(host=PUBLIC).mock(side_effect=httpx.ReadTimeout("lost") if case == "timeout" else [{
+        "redirect_private": httpx.Response(302, headers={"Location": "https://inside.test/b.jpg"}),
+        "redirect_http": httpx.Response(302, headers={"Location": "http://media.test/b.jpg"}),
+        "redirect_loop": httpx.Response(302, headers={"Location": "/a.jpg"}),
+        "oversize": httpx.Response(200, content=b"x" * (10 * 1024 ** 2 + 1)),
+        "empty": httpx.Response(200), "404": httpx.Response(404, text="no"),
+    }.get(case, httpx.Response(200, content=b"x"))] * 4)
+    with pytest.raises(PublishRejected) as error:
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
+    assert "failed to get HTTP URL content" in str(error.value) and why in str(error.value)
+    assert "hidden" not in str(error.value) and "test-token" not in str(error.value)
+    assert route.call_count == 1
+    assert {call.request.url.host for call in respx_mock.calls} <= {"api.telegram.org", PUBLIC}
+
+
+def test_a_public_redirect_is_followed_and_every_hop_passes_the_gate(respx_mock, client, delivery, slot, tenant, photo, dns):
+    dns["cdn.test"] = ["151.101.1.69"]
+    attempts(respx_mock.post(BASE + "/sendPhoto"), (400, REFUSED), (200, {"ok": True, "result": {"message_id": 5}}))
+    respx_mock.get(host=PUBLIC).respond(302, headers={"Location": "https://cdn.test/b.jpg"})
+    respx_mock.get(host="151.101.1.69").respond(200, content=b"x")
+    gates = []
+    TelegramPublisher(client, "test-token", "chat", gate=lambda: gates.append(1)).publish(
+        delivery, slot, setup(slot, tenant, photo), [photo])
+    assert len(gates) == len(respx_mock.calls) == 4
+
+
+@pytest.mark.parametrize("caption,state", [("short", State.FAILED), ("x" * 1025, State.UNKNOWN)],
+                         ids=["media only", "text sent"])
+def test_a_failed_recovery_is_final_for_the_tick_and_a_sent_text_is_never_sent_again(
+        respx_mock, store, tenant, slot, photo, now, client, monkeypatch, dns, caption, state):
+    dns["media.test"] = ["10.0.0.5"]
+    tenant.channels[0].publisher = "telegram"
+    monkeypatch.setenv(tenant.channels[0].secret_ref, "test-token")
+    text = respx_mock.post(BASE + "/sendMessage").respond(200, json={"ok": True, "result": {"message_id": 1}})
+    media = respx_mock.post(BASE + "/sendPhoto").respond(400, json=REFUSED)
+    store.add_asset(photo)
+    slot.caption, slot.media_ids = caption, [photo.id]
+    store.add_slot(slot)
+    tick(store, tenant, clock=lambda: now, client=client)
+    [delivery] = store.deliveries(tenant.slug)
+    assert delivery.state == state and "no public address" in delivery.error
+    tick(store, tenant, clock=lambda: now, client=client)
+    assert text.call_count == (len(caption) > 1024) and media.call_count == 1
+
+
+@pytest.mark.parametrize("closes_at,sent", [(2, 1), (3, 2)])
+def test_a_gate_that_closes_during_the_recovery_stops_it(respx_mock, client, delivery, slot, tenant, photo, dns, closes_at, sent):
+    calls = []
+
+    def gate():
+        calls.append(1)
+        if len(calls) == closes_at:
+            raise PolicyBlocked("shabbat_window")
+    respx_mock.post(BASE + "/sendPhoto").respond(400, json=REFUSED)
+    respx_mock.get(host=PUBLIC).respond(200, content=b"x")
+    with pytest.raises(PolicyBlocked):
+        TelegramPublisher(client, "test-token", "chat", gate=gate).publish(delivery, slot, setup(slot, tenant, photo), [photo])
+    assert len(respx_mock.calls) == sent
 
 
 def test_gate_before_every_call(respx_mock, client, delivery, slot, tenant, photo):

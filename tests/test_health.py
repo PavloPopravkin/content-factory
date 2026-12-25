@@ -24,8 +24,8 @@ from content_factory.bot.telegram_io import FakeTelegramIO, Rejected, Uncertain
 from content_factory.cli import app as cli_app
 from content_factory.config import load_tenant
 from content_factory.health import HealthConfig, Status
-from content_factory.models import ActivePublisher, Asset, ChannelContent, Slot
-from content_factory.storage import LockedError, Store
+from content_factory.models import ActivePublisher, Asset, ChannelContent, Result, Slot, State
+from content_factory.storage import LockedError, Store, utc_text
 
 SECRET = "k" * 40
 ORG = "org-1"
@@ -154,11 +154,11 @@ def statuses(report: health.HealthReport) -> dict[str, str]:
 def test_a_healthy_factory_passes_every_check_and_says_nothing(world):
     world.beat(WED - 30 * timedelta(seconds=1))
     report = world.run()
-    assert statuses(report) == {"db": "ok", "ticks": "ok", "guard_api": "ok", "postiz": "ok"}
+    assert statuses(report) == {"db": "ok", "ticks": "ok", "slots": "ok", "guard_api": "ok", "postiz": "ok"}
     assert report.ok and report.facts == {"guard_denials_24h": 0, "unknown_deliveries": 0}
     assert world.io.calls == [] and world.outbox() == []
     first = health.read_status(world.cfg.state_db)
-    assert {n: e["status"] for n, e in first.items()} == {"db": "ok", "ticks": "ok", "guard_api": "ok", "postiz": "ok"}
+    assert {n: e["status"] for n, e in first.items()} == {"db": "ok", "ticks": "ok", "slots": "ok", "guard_api": "ok", "postiz": "ok"}
     world.at(WED + 5 * MIN)
     world.beat()
     assert world.run().ok
@@ -315,6 +315,227 @@ def test_the_real_tick_writes_its_heartbeat_and_survives_a_missing_table(world):
     assert row["started_at"] == row["finished_at"] == WED.isoformat()
     world.store.db.execute("DROP TABLE service_beat")  # a diagnostic must never stop a publish tick
     assert world.beat() is None
+
+
+# --- a due slot that did not go out ------------------------------------------------------------------------------
+
+FAKE_TOKEN = "1234567890:" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345678"                 # the shape of a bot token, invented
+SEND = f"https://api.telegram.org/bot{FAKE_TOKEN}/sendMessage"
+
+
+@pytest.fixture
+def live(world, monkeypatch):
+    """The demo channel publishes to Telegram for real (respx answers), and its token is set."""
+    channel = world.tenant.channels[0]
+    channel.publisher, channel.secret_ref = "telegram", "LIVE_TOKEN"
+    monkeypatch.setenv("LIVE_TOKEN", FAKE_TOKEN)
+    world.store.register(world.tenant)
+    return world
+
+
+def plan(world, at: datetime = WED, name: str = "slot-a") -> Slot:
+    slot = Slot(id=name, tenant_slug=world.tenant.slug, at=at, kind="post", channel_ids=[world.tenant.channels[0].id], caption=name)
+    world.store.add_slot(slot)
+    return slot
+
+
+def stamped(world, act):
+    """`event_log` takes the real clock. The rows `act` writes get the time of the test."""
+    last = world.store.db.execute("SELECT coalesce(max(rowid),0) FROM event_log").fetchone()[0]
+    result = act()
+    with world.store.db:
+        world.store.db.execute("UPDATE event_log SET at=? WHERE rowid>?", (utc_text(world.clock.now), last))
+    return result
+
+
+def minute(world, at: datetime) -> health.CheckResult:
+    """One tick and one watchdog run at `at`."""
+    world.at(at)
+    stamped(world, lambda: scheduler.tick(world.store, world.tenant, clock=world.clock, client=world.client))
+    return by_name(world.run())["slots"]
+
+
+def test_a_tick_without_the_token_alarms_at_once_and_recovers_when_the_post_leaves(live, monkeypatch, respx_mock):
+    slot, channel = plan(live), live.tenant.channels[0].id
+    monkeypatch.delenv("LIVE_TOKEN")
+    assert minute(live, WED).status is Status.FAIL
+    for n in range(1, 4):
+        assert minute(live, WED + n * MIN).status is Status.FAIL
+    [message] = live.io.sent                                          # four failed runs, one message
+    assert all(part in message["text"] for part in (slot.id, channel, "LIVE_TOKEN", "2026-11-04 10:00 UTC", "docs/runbook-guard.md"))
+    monkeypatch.setenv("LIVE_TOKEN", FAKE_TOKEN)
+    respx_mock.post(SEND).respond(200, json={"ok": True, "result": {"message_id": 1}})
+    assert minute(live, WED + 4 * MIN).status is Status.OK
+    assert len(live.io.sent) == 2 and "новых сбоев нет" in live.texts()[1]
+    assert FAKE_TOKEN not in " ".join(live.texts())
+
+
+def test_a_policy_block_of_a_due_slot_alarms_with_its_reason_and_a_future_slot_does_not(live):
+    live.tenant.approval.mode = "manual"
+    plan(live, WED + MIN)
+    assert minute(live, WED).status is Status.OK
+    result = minute(live, WED + MIN)
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "approv" in result.detail
+    live.store.cancel(live.tenant.slug, "slot-a")                     # a person decided: nothing is left to report
+    assert minute(live, WED + 2 * MIN).status is Status.OK
+
+
+def test_a_refused_post_alarms_without_the_token_and_ages_out(live, respx_mock):
+    plan(live)
+    respx_mock.post(SEND).respond(400, json={"ok": False, "error_code": 400, "description": f"Bad Request: chat {FAKE_TOKEN}"})
+    result = minute(live, WED)
+    assert result.status is Status.FAIL and "failed, provider HTTP 400: Bad Request: chat ***" in result.detail
+    assert FAKE_TOKEN not in " ".join(live.texts()) + " ".join(live.run().lines())
+    assert minute(live, WED + health.SLOT_ALARM).status is Status.FAIL
+    assert minute(live, WED + health.SLOT_ALARM + MIN).status is Status.OK
+    assert len(live.io.sent) == 2
+
+
+def test_an_unknown_post_alarms_until_a_person_closes_it_and_a_reconciliation_does_not_renew_it(live, respx_mock):
+    plan(live)
+    respx_mock.post(SEND).mock(side_effect=httpx.ReadTimeout("lost"))
+    minute(live, WED)
+    assert "unknown, transport ReadTimeout" in minute(live, WED + MIN).detail  # the first reason, not the reconciliation's
+    assert minute(live, WED + health.SLOT_ALARM + MIN).status is Status.OK  # `unknown` was written again a moment ago
+    plan(live, WED + health.SLOT_ALARM + 2 * MIN, "slot-b")
+    assert "slot-b" in minute(live, WED + health.SLOT_ALARM + 2 * MIN).detail
+    stamped(live, lambda: live.store.resolve_unknown(live.tenant.slug, "slot-b", live.tenant.channels[0].id, published=False,
+                                                     message_ids=[], reason="not in the channel"))
+    assert minute(live, WED + health.SLOT_ALARM + 3 * MIN).status is Status.OK
+
+
+def test_a_missed_slot_alarms_once_and_ages_out(live):
+    plan(live)
+    late = WED + timedelta(minutes=live.tenant.schedule.max_lateness_minutes + 1)
+    result = minute(live, late)
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "missed, no tick tried" in result.detail
+    assert minute(live, late + MIN).status is Status.FAIL and len(live.io.sent) == 1
+    assert minute(live, late + health.SLOT_ALARM + MIN).status is Status.OK
+
+
+def test_a_second_failing_slot_during_an_open_incident_gets_its_own_message(live, monkeypatch):
+    monkeypatch.delenv("LIVE_TOKEN")
+    plan(live)
+    plan(live, WED + 5 * MIN, "slot-b")
+    minute(live, WED)
+    minute(live, WED + 5 * MIN)
+    minute(live, WED + 6 * MIN)
+    assert len(live.io.sent) == 2
+    assert "slot-b" not in live.texts()[0] and "slot-b" in live.texts()[1] and "slot-a" in live.texts()[1]
+
+
+@pytest.mark.parametrize("owner", ["legacy", "dry"])
+@pytest.mark.parametrize("outcome", ["blocked", "missed", "failed", "unknown"])
+def test_a_channel_the_factory_does_not_answer_for_never_alarms(live, owner, outcome):
+    slot, channel = plan(live), live.tenant.channels[0]
+
+    def fail():
+        if outcome == "blocked":
+            live.store.event(live.tenant.slug, "publish_blocked", slot_id=slot.id, details={"channel_id": channel.id, "error": "cap"})
+        elif outcome == "missed":
+            live.store.miss(slot)
+        else:
+            live.store.checkpoint(live.store.begin_delivery(slot, channel.id, at=WED), Result(state=State(outcome), error="refused"))
+    stamped(live, fail)
+    assert by_name(live.run())["slots"].status is Status.FAIL         # the same rows do alarm for the factory's own channel
+    with live.store.db:
+        if owner == "dry":
+            live.store.db.execute("UPDATE channel SET config=json_set(config,'$.publisher','dry')")
+        else:
+            live.store.db.execute("UPDATE channel SET active_publisher='legacy_yourhelp'")
+    assert by_name(live.run())["slots"].status is Status.OK
+
+
+def test_an_imported_legacy_receipt_never_alarms(live):
+    slot = plan(live)
+    delivery = live.store.begin_delivery(slot, slot.channel_ids[0], at=WED)
+    with live.store.db:                                               # an import writes the row and no event
+        live.store.db.execute("UPDATE delivery SET state='unknown',delivery_key='!legacy:x' WHERE id=?", (delivery.id,))
+    assert by_name(live.run())["slots"].status is Status.OK
+
+
+def test_slots_outside_the_tgcamp_handoff_window_never_alarm(tmp_path, tenant, client, respx_mock):
+    channel = tenant.channels[0]
+    tenant.slug, channel.id, channel.publisher = "yourhelp", "yourhelp-tgcamp", "telegram"
+    world = build(tmp_path, tenant, client, respx_mock)
+    for n, name in enumerate(("before", "next", "excluded", "after")):
+        plan(world, WED + n * MIN, name)
+    with world.store.db:
+        world.store.db.execute("INSERT INTO publisher_handoff VALUES('yourhelp',?,'next',?)", (channel.id, utc_text(WED + MIN)))
+        world.store.db.execute("INSERT INTO publisher_handoff_excluded VALUES('yourhelp','excluded',?)", (channel.id,))
+    world.at(WED + 5 * MIN)
+    for name in ("before", "next", "excluded", "after"):
+        stamped(world, lambda: world.store.event("yourhelp", "preflight_failed", slot_id=name,
+                                                 details={"channel_id": channel.id, "error": "no token"}))
+    result = by_name(world.run())["slots"]
+    assert set(result.subjects) == {f"yourhelp/{name}/{channel.id}" for name in ("next", "after")}
+    world.store.db.close()
+
+
+def test_a_shabbat_hold_never_alarms_even_when_the_slot_ends_missed(live):
+    w = live.window()
+    slot = plan(live, w.start + MIN)
+    assert minute(live, w.start + MIN).status is Status.OK
+    held = live.store.db.execute("SELECT details FROM event_log WHERE event='publish_blocked'").fetchone()[0]
+    assert "shabbat_window" in held
+    for at in (slot.at + timedelta(minutes=live.tenant.schedule.max_lateness_minutes + 1), w.end + MIN):
+        assert minute(live, at).status is Status.OK
+    assert live.store.get_slot(slot.tenant_slug, slot.id).missed
+    plan(live, SATURDAY_NOON, "slot-b")                               # no tick ran in the window at all
+    assert minute(live, w.end + 2 * MIN).status is Status.OK
+    assert live.store.get_slot(slot.tenant_slug, "slot-b").missed
+    assert not any("отправка постов" in text for text in live.texts())
+
+
+@pytest.mark.parametrize("error,status", [("shabbat_window", Status.OK), ("shabbat_deadline", Status.OK),
+                                          ("blackout: sunset_shabbat", Status.OK), ("blackout: weekly", Status.FAIL),
+                                          ("shabbat_unknown, shabbat_error:error_internal", Status.FAIL)])
+@pytest.mark.parametrize("after_the_fence", [False, True])
+def test_only_a_real_shabbat_hold_is_silent(live, error, status, after_the_fence):
+    slot = plan(live)
+    channel = slot.channel_ids[0]
+    if after_the_fence:
+        stamped(live, lambda: live.store.checkpoint(live.store.begin_delivery(slot, channel, at=WED), Result(state=State.FAILED, error=error)))
+    else:
+        stamped(live, lambda: live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id,
+                                               details={"channel_id": channel, "error": error}))
+    assert by_name(live.run())["slots"].status is status
+
+
+def test_a_reason_older_than_the_deferral_or_the_new_slot_time_is_not_reported(live):
+    slot = plan(live)
+    channel = slot.channel_ids[0]
+    stamped(live, lambda: live.store.event(slot.tenant_slug, "preflight_failed", slot_id=slot.id,
+                                           details={"channel_id": channel, "error": "no token"}))
+    live.at(WED + MIN)
+    assert by_name(live.run())["slots"].status is Status.FAIL
+    live.store.revise(slot.tenant_slug, slot.id, caption=None, at=WED + 5 * MIN)
+    live.at(WED + 5 * MIN)                                            # due again, and no tick has looked at it yet
+    assert by_name(live.run())["slots"].status is Status.OK
+    stamped(live, lambda: live.store.event(slot.tenant_slug, "preflight_failed", slot_id=slot.id,
+                                           details={"channel_id": channel, "error": "no token"}))
+    live.at(WED + 6 * MIN)                                            # the token is back, and Telegram asks to wait
+    live.store.defer(live.store.begin_delivery(live.store.get_slot(slot.tenant_slug, slot.id), channel, at=live.clock.now),
+                     at=WED + 7 * MIN, error="provider rate limit")
+    assert by_name(live.run())["slots"].status is Status.OK
+
+
+def test_a_due_slot_that_waits_for_its_postiz_draft_alarms(live):
+    slot = plan(live)
+    with live.store.db:
+        live.store.db.execute("INSERT INTO postiz_draft(tenant_slug,slot_id,channel_id,publish_date) VALUES(?,?,?,?)",
+                              (slot.tenant_slug, slot.id, slot.channel_ids[0], utc_text(WED)))
+    assert by_name(live.run())["slots"].status is Status.OK           # the tick has not met it yet
+    live.store.log_postiz_draft_fence(slot.tenant_slug, slot.id, slot.channel_ids[0], "waits")
+    assert "Postiz draft" in by_name(live.run())["slots"].detail
+
+
+def test_a_long_list_of_slots_is_cut_and_counted(live, monkeypatch):
+    monkeypatch.delenv("LIVE_TOKEN")
+    for n in range(health.SLOTS_SHOWN + 2):
+        plan(live, WED, f"slot-{n:02}")
+    result = minute(live, WED)
+    assert result.detail.endswith("and 2 more") and len(result.subjects) == health.SLOTS_SHOWN + 2
 
 
 # --- the guard API probe -----------------------------------------------------------------------------------------

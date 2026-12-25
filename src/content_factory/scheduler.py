@@ -624,6 +624,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 if delivery is None:
                     if isinstance(exc, PolicyBlocked):
                         report.blocked += 1
+                        store.event(tenant.slug, "publish_blocked", slot_id=slot.id,
+                                    details={"channel_id": channel_id, "error": str(exc)})
                         emit(f"blocked {slot.id}/{channel_id}: {exc}")
                     else:
                         report.failed += 1
