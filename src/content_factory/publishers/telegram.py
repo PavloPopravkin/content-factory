@@ -1,6 +1,9 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import time
 from typing import Any
 
 import httpx
@@ -10,6 +13,17 @@ from ..models import Asset, Delivery, Part, Result, Slot, State
 from .base import HttpPublisher, PublishRejected, UnknownResult, media_file, validate_context, video_metadata
 
 UPLOAD_TIMEOUT = 300.0  # seconds; Telegram answers after it has processed the file. The tick unit allows 480 s in all
+DOWNLOAD_TIMEOUT = 120.0  # seconds for all files of one post
+# Telegram answered 400 because it could not take a file by its URL: nothing was posted, and an upload may still pass.
+URL_REFUSED = re.compile(r"(?:provider HTTP|Telegram error) 400: .*(?:failed to get HTTP URL content"
+                         r"|wrong file identifier/HTTP URL specified|wrong type of the web page content"
+                         r"|WEBPAGE_[A-Z_]+|EXTERNAL_URL_INVALID)", re.IGNORECASE | re.DOTALL)
+UPLOAD_LIMIT = {"photo": 10 * 1024 ** 2, "video": 50 * 1024 ** 2}  # bytes, Bot API multipart
+SUFFIXES = {"photo": (".jpg", ".jpeg", ".png", ".webp"), "video": (".mp4", ".mov", ".m4v")}  # the first is the default
+
+
+def _is_url(asset: Asset) -> bool:
+    return asset.source.startswith(("http://", "https://"))
 
 
 class TelegramPublisher(HttpPublisher):
@@ -23,7 +37,8 @@ class TelegramPublisher(HttpPublisher):
         if not isinstance(data, dict) or "ok" not in data:
             raise UnknownResult("Telegram response missing ok")
         if not data["ok"]:
-            raise PublishRejected(f"Telegram error {data.get('error_code', 'unknown')}")
+            why = data.get("description")
+            raise PublishRejected(f"Telegram error {data.get('error_code', 'unknown')}" + (f": {str(why)[:200]}" if why else ""))
         if "result" not in data:
             raise UnknownResult("Telegram response missing result")
         return data["result"]
@@ -38,6 +53,54 @@ class TelegramPublisher(HttpPublisher):
         if not messages or len(valid) != len(messages):
             raise UnknownResult("Telegram response missing message_id")
         return parts
+
+    def _send_media(self, stack: ExitStack, media: list[Asset], caption: str) -> Any:
+        attachments = {}
+        items = []
+        for i, asset in enumerate(media):
+            source = asset.source
+            if not _is_url(asset):
+                name = f"media{i}"
+                attachments[name] = media_file(stack, asset)
+                source = f"attach://{name}"
+            item = {"type": "video" if asset.kind == "video" else "photo", "media": source}
+            if asset.kind == "video":
+                item.update(video_metadata(asset))
+                item["supports_streaming"] = True
+            if i == 0 and caption:
+                item["caption"] = caption
+            items.append(item)
+        if len(items) > 1:
+            method = "sendMediaGroup"
+            payload = {"chat_id": self.chat_id, "media": items}
+        else:
+            item = items[0].copy()
+            kind = item.pop("type")
+            source = item.pop("media")
+            method = "sendVideo" if kind == "video" else "sendPhoto"
+            payload = {"chat_id": self.chat_id, kind: source, **item}
+            if attachments:
+                attachments = {kind: attachments["media0"]}
+                del payload[kind]
+        if attachments:
+            data = {k: json.dumps(v) if isinstance(v, (dict, list, bool)) else str(v) for k, v in payload.items()}
+            return self._call(method, data=data, files=attachments, timeout=UPLOAD_TIMEOUT)
+        return self._call(method, json=payload)
+
+    def _downloaded(self, stack: ExitStack, media: list[Asset]) -> list[Asset]:
+        """The same media with every URL fetched into a temporary directory that `stack` removes."""
+        folder = Path(stack.enter_context(TemporaryDirectory(prefix="cf-telegram-")))
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+        local = []
+        for i, asset in enumerate(media):
+            if _is_url(asset):
+                kind = "video" if asset.kind == "video" else "photo"
+                suffix = Path(httpx.URL(asset.source).path).suffix.lower()
+                path = folder / f"media{i}{suffix if suffix in SUFFIXES[kind] else SUFFIXES[kind][0]}"
+                self.download(asset.source, path, limit=UPLOAD_LIMIT[kind], deadline=deadline)
+                asset = asset.model_copy(update={"source": str(path)})
+            local.append(asset)
+        return local
 
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
         validate_context(delivery, slot, channel, media)
@@ -61,38 +124,17 @@ class TelegramPublisher(HttpPublisher):
                 return self.save(delivery, state=State.PUBLISHED, ids=delivery.external_ids, parts=parts)
             caption = ""
         with ExitStack() as stack:
-            attachments = {}
-            items = []
-            for i, asset in enumerate(media):
-                source = asset.source
-                if not source.startswith(("http://", "https://")):
-                    name = f"media{i}"
-                    attachments[name] = media_file(stack, asset)
-                    source = f"attach://{name}"
-                item = {"type": "video" if asset.kind == "video" else "photo", "media": source}
-                if asset.kind == "video":
-                    item.update(video_metadata(asset))
-                    item["supports_streaming"] = True
-                if i == 0 and caption:
-                    item["caption"] = caption
-                items.append(item)
-            if len(items) > 1:
-                method = "sendMediaGroup"
-                payload = {"chat_id": self.chat_id, "media": items}
-            else:
-                item = items[0].copy()
-                kind = item.pop("type")
-                source = item.pop("media")
-                method = "sendVideo" if kind == "video" else "sendPhoto"
-                payload = {"chat_id": self.chat_id, kind: source, **item}
-                if attachments:
-                    attachments = {kind: attachments["media0"]}
-                    del payload[kind]
-            if attachments:
-                data = {k: json.dumps(v) if isinstance(v, (dict, list, bool)) else str(v) for k, v in payload.items()}
-                result = self._call(method, data=data, files=attachments, timeout=UPLOAD_TIMEOUT)
-            else:
-                result = self._call(method, json=payload)
+            try:
+                result = self._send_media(stack, media, caption)
+            except PublishRejected as refused:
+                if not URL_REFUSED.match(str(refused)) or not any(map(_is_url, media)):
+                    raise
+                # One attempt, as legacy does. This call was refused as a whole; a text sent before it stays as it is.
+                try:
+                    local = self._downloaded(stack, media)
+                except PublishRejected as failed:
+                    raise PublishRejected(f"{refused}; {failed}") from None
+                result = self._send_media(stack, local, caption)
             media_parts = self._messages(delivery, result, "media")
             parts.extend(media_parts)
             if len(media_parts) != len(media):

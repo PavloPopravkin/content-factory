@@ -38,7 +38,7 @@ FACTORY_TABLES = ("attempt", "attempt_op", "guard_attempt", "guard_step", "guard
 # Events the scheduler or the approval flow write. Import and admin login write none of them. Every `guard_*`
 # event belongs to the guard as well (guard_attempt_expired, guard_report, ...), with or without a delivery.
 FACTORY_EVENTS = ("submitting", "retry_submitting", "deferred", "slot_missed", "slot_approved", "approval_reset",
-                  "postiz_post_linked", "delivery_guard_late_effect")
+                  "postiz_post_linked", "delivery_guard_late_effect", "publish_blocked")
 EVENTS_SQL = ("SELECT count(*) FROM event_log WHERE event IN ({marks}) OR delivery_id IS NOT NULL "
               "OR event LIKE 'guard\\_%' ESCAPE '\\'")
 # Delivery states an import can produce. Everything else was written by the scheduler or a publisher.

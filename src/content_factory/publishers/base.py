@@ -3,17 +3,22 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+import ipaddress
 import json
 import math
 import mimetypes
 from pathlib import Path
+import socket
 import subprocess
+import time
 from typing import Any, Protocol
 
 import httpx
 
 from ..config import Channel
 from ..models import Asset, Delivery, Part, Result, Slot, State
+
+MAX_REDIRECTS = 3
 
 
 class PublisherError(RuntimeError):
@@ -93,11 +98,54 @@ class HttpPublisher:
         if response.status_code >= 500 or response.status_code in (408,):
             raise UnknownResult(f"provider HTTP {response.status_code}; acceptance uncertain")
         if response.is_error:
-            raise PublishRejected(f"provider HTTP {response.status_code}")
+            # Telegram says in `description` what it refused.
+            why = body.get("description") if isinstance(body, dict) and body.get("ok") is False else None
+            raise PublishRejected(f"provider HTTP {response.status_code}" + (f": {str(why)[:200]}" if why else ""))
         try:
             return response.json()
         except (ValueError, UnicodeError):
             raise UnknownResult("provider returned invalid JSON") from None
+
+    def download(self, url: str, target: Path, *, limit: int, deadline: float) -> None:
+        """Fetch a public https file for an upload, at most `limit` bytes, until `deadline` (`time.monotonic`).
+
+        Every hop passes the gate and goes to the address that was checked, so neither a redirect nor a second DNS answer
+        can lead into a private network. Errors name no URL."""
+        try:
+            hop = httpx.URL(url)
+            for _ in range(MAX_REDIRECTS + 1):
+                self.gate()
+                if hop.scheme != "https" or not hop.host or hop.userinfo:
+                    raise PublishRejected("media download needs an https URL without credentials")
+                host = hop.raw_host.decode("ascii")
+                request = self.client.build_request(
+                    "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=30.0,
+                    headers={"Host": hop.netloc.decode("ascii"), "Accept-Encoding": "identity"},
+                    extensions={"sni_hostname": host})
+                response = self.client.send(request, stream=True, follow_redirects=False)
+                try:
+                    if response.has_redirect_location:
+                        hop = hop.join(response.headers["Location"])
+                        continue
+                    if response.status_code != 200:
+                        raise PublishRejected(f"media download HTTP {response.status_code}")
+                    size = 0
+                    with target.open("wb") as file:
+                        for chunk in response.iter_bytes(65536):
+                            size += len(chunk)
+                            if size > limit:
+                                raise PublishRejected(f"media download is over {limit // 1024 ** 2} MB")
+                            if time.monotonic() > deadline:
+                                raise PublishRejected("media download took too long")
+                            file.write(chunk)
+                    if not size:
+                        raise PublishRejected("media download is empty")
+                    return
+                finally:
+                    response.close()
+            raise PublishRejected("media download has too many redirects")
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+            raise PublishRejected(f"media download failed ({type(exc).__name__})") from None
 
     def save(self, delivery: Delivery, *, ids: dict | None = None,
              parts: list[Part] | None = None, state: State = State.SUBMITTING) -> Result:
@@ -134,6 +182,14 @@ def remote_url(asset: Asset) -> str:
     if url.scheme not in ("http", "https") or not url.host or url.username or url.password:
         raise PublishRejected("this provider requires an HTTP(S) media URL without credentials")
     return str(url)
+
+
+def public_address(host: str, port: int) -> str:
+    """An address of `host` to connect to, IPv4 first. One private address among its answers refuses the host."""
+    found = [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    if not found or any(not a.is_global or a.is_multicast for a in found):
+        raise PublishRejected("media host has no public address")
+    return str(min(found, key=lambda a: a.version))
 
 
 def media_file(stack: ExitStack, asset: Asset) -> tuple:
