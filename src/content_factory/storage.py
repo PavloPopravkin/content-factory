@@ -253,13 +253,14 @@ class Store:
                 DO UPDATE SET tokens=excluded.tokens,updated_at=excluded.updated_at""",
                 (scope, tenant, tokens, utc_text(at)))
 
-    def retry_delivery(self, delivery: Delivery, *, at: datetime) -> Delivery:
+    def retry_delivery(self, delivery: Delivery, *, at: datetime, preserve_ids: bool = False) -> Delivery:
         # Only an explicit effect-free deferral is retryable. Keep the same unique fence.
         with self.db:
             changed = self.db.execute("""UPDATE delivery SET state='submitting',attempts=attempts+1,
-                next_attempt_at=NULL,error=NULL,external_ids='{}',created_at=?
+                next_attempt_at=NULL,error=NULL,
+                external_ids=CASE WHEN ? THEN external_ids ELSE '{}' END,created_at=?
                 WHERE tenant_slug=? AND id=? AND state='deferred'
-                AND next_attempt_at<=?""", (utc_text(at), delivery.tenant_slug, delivery.id, utc_text(at))).rowcount
+                AND next_attempt_at<=?""", (preserve_ids, utc_text(at), delivery.tenant_slug, delivery.id, utc_text(at))).rowcount
             if not changed:
                 raise ValueError("delivery is not due for retry")
             self._event(delivery.tenant_slug, "retry_submitting", slot_id=delivery.slot_id, delivery_id=delivery.id)

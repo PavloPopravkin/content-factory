@@ -295,3 +295,33 @@ def test_ig_pending_rechecks_context(respx_mock, store, client, slot, tenant, ph
         assert run(60).unknown == 1
         assert run(120).skipped == 1 and poll.call_count == 2
     assert create.call_count == 1
+
+
+def test_ig_crash_after_retry_keeps_container_for_inspection(
+        respx_mock, store, client, slot, tenant, photo, now, monkeypatch):
+    setup(slot, tenant, photo, network="ig")
+    store.add_asset(photo)
+    store.add_slot(slot)
+    respx_mock.post(BASE + "/account/media").respond(200, json={"id": "staged"})
+    respx_mock.get(BASE + "/staged").respond(200, json={"status_code": "IN_PROGRESS"})
+
+    def run(seconds):
+        return tick(store, tenant, clock=lambda: now + timedelta(seconds=seconds), client=client,
+                    factory=lambda channel, session, gate, checkpoint: MetaPublisher(
+                        session, "", gate=gate, checkpoint=checkpoint))
+
+    assert run(0).deferred == 1
+    retry = store.retry_delivery
+
+    def interrupt(*args, **kwargs):
+        retry(*args, **kwargs)
+        raise SystemExit
+
+    monkeypatch.setattr(store, "retry_delivery", interrupt)
+    with pytest.raises(SystemExit):
+        run(60)
+    assert run(120).skipped == 1
+    recovered, = store.deliveries(tenant.slug)
+    assert recovered.state == State.UNKNOWN
+    assert recovered.external_ids["containers"] == ["staged"]
+    assert len(respx_mock.calls) == 2

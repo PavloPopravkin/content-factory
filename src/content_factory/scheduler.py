@@ -159,14 +159,15 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         if wait:
                             raise PublishDeferred("Postiz org API_LIMIT budget exhausted", wait)
                     adapter.reserve_post = reserve_post
-                started = (store.retry_delivery(previous, at=clock()) if previous
-                           else store.begin_delivery(slot, channel_id, at=clock()))
+                if previous:
+                    # Keep matching private staging in the same transaction as the retry fence.
+                    resume = (channel.type == "ig" and isinstance(adapter, MetaPublisher)
+                              and previous.external_ids.get("container_hash") == fingerprint)
+                    started = store.retry_delivery(previous, at=clock(), preserve_ids=resume)
+                else:
+                    started = store.begin_delivery(slot, channel_id, at=clock())
                 require_tenant(started)
                 delivery = started
-                if (previous and channel.type == "ig" and isinstance(adapter, MetaPublisher)
-                        and previous.external_ids.get("container_hash") == fingerprint):
-                    # Only resume private staging for the same approved content and destination.
-                    checkpoint(Result(state=State.SUBMITTING, external_ids=previous.external_ids))
                 result = adapter.publish(delivery, slot, channel, media)
                 if result.state == State.SUBMITTING:
                     raise ValueError("publisher returned nonterminal submitting result")
