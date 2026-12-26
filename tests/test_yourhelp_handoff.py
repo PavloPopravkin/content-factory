@@ -16,6 +16,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 import urllib.request
 from urllib.parse import urlparse
@@ -1522,6 +1523,79 @@ def test_command_reports_and_audits_later_slots_known_to_one_side(rehearsal, exp
         ("factory", factory_only.id, utc_text(later)), ("legacy", legacy_only.id, utc_text(later))]
 
 
+@pytest.mark.parametrize("expected,owner", [(FACTORY, LEGACY), (LEGACY, FACTORY)])
+@pytest.mark.parametrize("position", ["later in both", "before the boundary in the plan"])
+@pytest.mark.parametrize("way_out", ["move back", "cancel"])
+def test_a_slot_moved_in_one_plan_blocks_the_handoff_in_either_direction(rehearsal, expected, owner, position, way_out):
+    clock, tenant, root, target, _, _, selected, final = rehearsal
+    if expected == LEGACY:
+        assert run_handoff(target, root, selected).exit_code == 0
+        write_json(root / "slots-state.json", {selected.caption: {"result": {"tgcamp": "receipt"}}})
+        clock.at, selected = selected.at, final
+    planned_at = selected.at + timedelta(minutes=5 if position == "later in both" else -5)
+    slot, item = scheduled("moved-slot", planned_at)
+    with Store(target) as store:
+        store.add_slot(slot)
+        store.revise(tenant.slug, slot.id, caption=None, at=selected.at + timedelta(minutes=10))
+    plan = root / "slots.json"
+    write_json(plan, [*json.loads(plan.read_text()), item])
+    before = db_dump(target)
+    result = run_handoff(target, root, selected, expected=expected, owner=owner)
+    assert result.exit_code == 1 and f"{slot.id}: time" in result.output, result.output
+    assert "cf slot move" in result.output and "cf slot cancel" in result.output, result.output
+    assert slot.caption not in result.output
+    assert db_dump(target) == before
+    with Store(target) as store:
+        if way_out == "cancel":
+            store.cancel(tenant.slug, slot.id)
+        else:
+            store.revise(tenant.slug, slot.id, caption=None, at=planned_at)
+    result = run_handoff(target, root, selected, expected=expected, owner=owner)
+    if way_out == "move back" and position != "later in both":  # agreed again, but now it is the next slot to resolve
+        assert result.exit_code == 1 and "must be resolved first" in result.output, result.output
+    else:
+        assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("change", [
+    {"caption": "Changed words"}, {"tg_caption": "Changed words"}, {"urls": ["https://media.test/1.jpg"]},
+    {"kind": "story", "urls": ["https://media.test/1.jpg"]}, {"kind": "reel", "file": "reels/r1.mp4"}, {"ask": True},
+])
+def test_a_difference_that_loses_no_slot_lets_the_rollback_through(rehearsal, change):
+    _, _, root, target, _, _, next_slot, _ = rehearsal
+    (root / "reels").mkdir()
+    (root / "reels/r1.mp4").write_bytes(b"synthetic reel")
+    slot, item = scheduled("edited-slot", next_slot.at + timedelta(minutes=5))
+    with Store(target) as store:
+        store.add_slot(slot)
+    plan = root / "slots.json"
+    write_json(plan, [*json.loads(plan.read_text()), item | change])
+    result = run_handoff(target, root, next_slot)
+    assert result.exit_code == 0, result.output
+    assert_unchanged(target, owner=LEGACY, audits=1)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_after_the_rollback_legacy_sends_its_own_words_once(rehearsal, legacy_modules, transport, held):
+    clock, _, root, target, _, _, next_slot, _ = rehearsal
+    slots, _ = legacy_modules
+    slot, item = scheduled("edited-slot", next_slot.at + timedelta(minutes=5))
+    with Store(target) as store:
+        store.add_slot(slot)
+    plan = root / "slots.json"
+    rows, item["caption"] = json.loads(plan.read_text()), "Changed words"
+    write_json(plan, [*rows, item | {"ask": held}])
+    result = run_handoff(target, root, next_slot)
+    assert result.exit_code == 0, result.output
+    clock.at = slot.at
+    slots.main()
+    assert transport["legacy", "Changed words"] == (not held)
+    write_json(plan, [*rows, item])  # the approval lifts the hold
+    slots.main()
+    slots.main()
+    assert transport == {("legacy", next_slot.caption): 1, ("legacy", "Changed words"): 1}
+
+
 @pytest.mark.parametrize("handed", [False, True])
 def test_loader_lists_tgcamp_rows_missing_from_sqlite(rehearsal, loader, handed):
     _, _, root, target, _, _, next_slot, _ = rehearsal
@@ -2287,6 +2361,177 @@ def test_an_imported_legacy_delivery_is_not_closed_by_hand(rehearsal, outcome):
     result = resolve(target, first, *outcome)
     assert result.exit_code == 1 and "imported from legacy" in result.output, result.output
     assert db_dump(target) == before
+
+
+RECEIPT = (ROOT / "ops/yourhelp-tgcamp-handoff-receipt.md").read_text(encoding="utf-8")
+RELEASES = "/secure/automation/content-factory/releases"
+TICK_ENV = "/secure/automation/content-factory/yourhelp/tick.env"
+
+
+def receipt_block(marker):
+    """The first bash block after this text, exactly as the operator copies it."""
+    lines = RECEIPT.partition(marker)[2].split("\n")
+    start = next(n for n, line in enumerate(lines) if line.strip() == "```bash")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    end = next(n for n, line in enumerate(lines) if n > start and line == " " * indent + "```")
+    return "\n".join(line[indent:] for line in lines[start + 1:end]) + "\n"
+
+
+@pytest.fixture
+def operator(tmp_path):
+    """Runs a receipt block with the given stub commands. sudo is always a stub that runs the command as this user."""
+    bin_dir = tmp_path / "operator-bin"
+    bin_dir.mkdir()
+
+    def run(block, *, replace=(), stubs=(), **env):
+        for old, new in replace:
+            assert old in block, old
+            block = block.replace(old, str(new))
+        assert "/secure" not in block and "/root" not in block
+        for name, body in {"sudo": 'test "$1" = -n || exit 98\nshift\nexec "$@"', **dict(stubs)}.items():
+            (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            (bin_dir / name).chmod(0o700)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", **{key: str(value) for key, value in env.items()}}
+        found = subprocess.run(["bash", "-c", "command -v sudo"], env=env, text=True, capture_output=True)
+        assert found.stdout.strip() == str(bin_dir / "sudo"), "the real sudo must stay out of reach"
+        return subprocess.run(["bash"], input=block, env=env, text=True, capture_output=True, timeout=30)
+
+    return run
+
+
+@pytest.mark.parametrize("fault", [None, "cf", "migration", "archive"])
+def test_receipt_release_block_stops_with_an_error(operator, tmp_path, fault):
+    releases, tree = tmp_path / "releases", tmp_path / "tree"
+    (releases / "372a2ccb266b").mkdir(parents=True)
+    (releases / "372a2ccb266b/constraints.txt").touch()
+    (tree / "migrations").mkdir(parents=True)
+    for number in ("018", "020") if fault == "migration" else ("018", "019", "020"):
+        (tree / f"migrations/{number}_synthetic.sql").touch()
+    stubs = {
+        "git": f'case "$1" in rev-parse) echo 0123456789abcdef;; archive) tar -C "{tree}" -c migrations'
+               f'{"; exit 1" if fault == "archive" else ""};; esac',
+        "python3": 'mkdir -p "$3/bin"\nprintf "#!/bin/sh\\n" > "$3/bin/pip"\n'
+                   f'printf "#!/bin/sh\\nexit {int(fault == "cf")}\\n" > "$3/bin/cf"\nchmod 700 "$3/bin/pip" "$3/bin/cf"'}
+    result = operator(receipt_block("1. **Выпуск.**"), replace=[(RELEASES, releases)], stubs=stubs)
+    release = releases / "0123456789ab"
+    sealed = not (release / "migrations").stat().st_mode & 0o200
+    assert (result.returncode == 0, sealed) == (fault is None, fault is None), (result.stdout, result.stderr)
+    words = {"cf": "стоп: cf не запускается\n", "migration": "стоп, нет миграций: 019\n"}
+    assert result.stdout == words.get(fault, ""), result.stdout
+
+
+@pytest.mark.parametrize(("legacy", "tick", "fault"), [
+    (["TG_BOT_TOKEN='one'"], ["CF_HANDOFF_FIXTURE_TOKEN=one"], None),
+    (["#TG_BOT_TOKEN=two", " TG_BOT_TOKEN = one "], ["CF_HANDOFF_FIXTURE_TOKEN=one"], None),
+    (["TG_BOT_TOKEN=one"], ["CF_HANDOFF_FIXTURE_TOKEN=two"], "sha256 токена и токена legacy: отличается"),
+    # Legacy sends with the first one, so the last one must not pass for its token.
+    (["TG_BOT_TOKEN=one", "TG_BOT_TOKEN=two"], ["CF_HANDOFF_FIXTURE_TOKEN=two"],
+     "sha256 токена и токена legacy: отличается"),
+    (["TG_BOT_TOKEN=one", "TG_BOT_TOKEN=two"], ["CF_HANDOFF_FIXTURE_TOKEN=one"], "повтор токена в .env legacy: есть"),
+    (["TG_BOT_TOKEN=one"], ["CF_HANDOFF_FIXTURE_TOKEN=one"] * 2, "повтор токена в tick.env: есть"),
+])
+def test_receipt_token_check_reads_the_token_as_legacy_does(rehearsal, operator, tmp_path, legacy, tick, fault):
+    _, _, root, target, *_ = rehearsal
+    with closing(sqlite3.connect(target)) as db, db:
+        db.execute("UPDATE channel SET active_publisher=? WHERE id=?", (LEGACY, TARGET))
+    (root / "slots.py").write_text('TG_CAMP = "-1000000000001"\n', encoding="utf-8")
+    (root / ".env").write_text("\n".join(["OTHER=1", "OTHER=2", *legacy]), encoding="utf-8")
+    (tmp_path / "tick.env").write_text("\n".join(tick), encoding="utf-8")
+    result = operator(receipt_block("Скрипт А, шаг 7"), replace=[(TICK_ENV, tmp_path / "tick.env")], CF_DB=target, L=root)
+    assert result.returncode == (fault is not None) and not result.stderr, (result.stdout, result.stderr)
+    assert fault is None or fault in result.stdout, result.stdout
+    assert "one" not in result.stdout and "two" not in result.stdout
+
+
+@pytest.fixture
+def patched(operator, tmp_path):
+    """The legacy directory after the real step 6 block, and script Д over a chosen view of /proc."""
+    root, keep, proc = tmp_path / "autopost", tmp_path / "kept", tmp_path / "proc"
+    names = ("delivery.py", "autopost.py", "slots.py")
+    for folder, words in ((root, "old"), (keep / "before", "old"), (keep / "after", "new")):
+        folder.mkdir(parents=True)
+        for name in names:
+            (folder / name).write_text(f"import time  # {words}\ntime.sleep(60)\n", encoding="utf-8")
+    for part in ("before", "after"):
+        (keep / f"{part}.sha256").write_text("".join(
+            f"{hashlib.sha256((keep / part / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
+    for lock in (".slots.lock", ".queue.lock"):
+        (root / lock).touch()
+    (proc / "sys/kernel/random").mkdir(parents=True)
+    shutil.copyfile("/proc/sys/kernel/random/boot_id", proc / "sys/kernel/random/boot_id")
+
+    def install():
+        result = operator(receipt_block("6. **Патч legacy (root)"), L=root, KEEP=keep)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+
+    def gate():
+        return operator(receipt_block("Скрипт Д, шаг 10"), replace=[(" /proc <<", f" {proc} <<")], L=root, KEEP=keep)
+
+    return SimpleNamespace(root=root, keep=keep, proc=proc, install=install, gate=gate)
+
+
+def test_receipt_gate_finds_a_live_process_started_before_the_patch(patched):
+    old = subprocess.Popen([sys.executable, "-I", "slots.py"], cwd=patched.root)
+    (patched.proc / str(old.pid)).symlink_to(f"/proc/{old.pid}")
+    try:
+        missing = patched.gate()
+        assert missing.returncode != 0 and "installed" in missing.stderr, (missing.stdout, missing.stderr)
+        patched.install()
+        assert "new" in (patched.root / "slots.py").read_text()
+        result = patched.gate()
+        assert (result.returncode, result.stdout) == (1, f"{old.pid} slots.py\n"), result.stderr
+    finally:
+        old.kill()
+        old.wait()
+    result = patched.gate()
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    # A tick of the process clock is 10 ms, and a process of the same tick counts as an old one.
+    time.sleep(0.05)
+    new = subprocess.Popen([sys.executable, "-I", "slots.py"], cwd=patched.root)
+    (patched.proc / str(new.pid)).unlink(missing_ok=True)
+    (patched.proc / str(new.pid)).symlink_to(f"/proc/{new.pid}")
+    try:
+        result = patched.gate()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+    finally:
+        new.kill()
+        new.wait()
+
+
+@pytest.mark.parametrize(("argv", "cwd", "found"), [
+    (["python3", "{root}/slots.py"], "/", "slots.py"),
+    (["python3", "-I", "{root}/autopost.py", "--status"], "/", "autopost.py"),
+    (["python3", "slots.py"], "{root}", "slots.py"),
+    (["python3", "./autopost/post-adhoc.py", "spec.json"], "{root}/..", "post-adhoc.py"),
+    (["flock", "-n", "/tmp/lock", "python3", "{root}/slots.py"], "/", "slots.py"),
+    (["/bin/sh", "-c", "cd {root} && python3 slots.py >> cron.log 2>&1"], "/", "slots.py"),
+    (["bash", "-c", "cd '{root}'; python3 slots.py; python3 autopost.py"], "/", "autopost.py slots.py"),
+    (["sudo", "-n", "bash", "-c", "cd {root} && python3 slots.py --status"], "/", "slots.py"),
+    (["sudo", "-n", "python3", "-I", "{root}/post-adhoc.py"], "/", "post-adhoc.py"),
+    (["python3", "/srv/other/slots.py"], "/", None),
+    (["python3", "slots.py"], "/", None),
+    (["python3", "{root}/delivery.py"], "{root}", None),
+    (["python3", "{root}/old-slots.py"], "{root}", None),
+])
+def test_receipt_gate_sees_through_wrappers_and_leaves_other_projects_alone(patched, argv, cwd, found):
+    patched.install()
+    entry = patched.proc / "4242"
+    entry.mkdir()
+    fill = {"root": patched.root}
+    (entry / "cmdline").write_bytes(b"".join(arg.format(**fill).encode() + b"\0" for arg in argv))
+    (entry / "cwd").symlink_to(cwd.format(**fill))
+    (entry / "stat").write_text(f"4242 (a) name) S {' '.join(['0'] * 18)} 1 0 0\n")
+    result = patched.gate()
+    expected = f"4242 {found}\n" if found else "процессов со старым кодом нет\n"
+    assert (result.returncode, result.stdout) == (int(found is not None), expected), result.stderr
+    (patched.proc / "sys/kernel/random/boot_id").write_text("another boot\n")  # the patch is older than every process
+    assert patched.gate().returncode == 0
+
+
+def test_receipt_handoff_step_requires_the_process_gate():
+    step = RECEIPT.partition("10. **Передача.**")[2].partition("`cf --db")[0]
+    assert "скрипта Д" in step and "кода 0" in step
+    assert RECEIPT.index('/proc/uptime > "$KEEP/installed"') < RECEIPT.index("10. **Передача.**")
 
 
 def test_default_run_keeps_its_temporary_files_inside_the_checkout(pytestconfig):

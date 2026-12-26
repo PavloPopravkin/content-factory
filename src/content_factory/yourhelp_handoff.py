@@ -18,6 +18,8 @@ KYIV = ZoneInfo("Europe/Kyiv")
 LEGACY_LATENESS = timedelta(hours=3)
 CONFIG_NAME = ".tgcamp-handoff.json"
 TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024  # Bot API limit for a sent file, the same number as in the legacy slots.py
+TIME_WAY_OUT = ("For time run `cf slot move` back to the plan time, or `cf slot cancel` if nobody should send the slot, "
+                "then repeat the handoff")
 MANUAL_ID = re.compile(r"(?:^|[-_ ])ND[-_ ]?0?(?:8|9|15)(?!\d)", re.IGNORECASE)
 
 
@@ -200,7 +202,7 @@ def check_legacy(root: Path, slot: Slot, *, require_plan: bool) -> tuple[
         if reason:
             raise ValueError(f"next legacy tgcamp slot is held: {reason}")
         if at != slot.at:
-            raise ValueError("next slot time differs from the legacy plan")
+            raise ValueError(f"next slot {slot.id}: time differs from the legacy plan. {TIME_WAY_OUT}")
     return rows, closed_ids
 
 
@@ -271,11 +273,23 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
                 reason = "expired_for_reconciliation"
             if not reason:
                 if at > slot.at:
-                    raise ValueError(f"{source} tgcamp pending slot {ident} differs across plans at the handoff")
+                    raise ValueError(f"{source} tgcamp pending slot {ident}: time differs across plans at the handoff. "
+                                     f"{TIME_WAY_OUT}")
                 state = "due" if at <= now else "future"
                 raise ValueError(f"{source} tgcamp pending {state} slot {ident} at {timestamp} must be resolved first")
             held.append({"slot_id": ident, "source": source, "at": timestamp, "reason": reason})
     return held, unmatched, shared
+
+
+def check_shared_time(store: Store, shared: list[str], legacy: dict[str, tuple[datetime, str | None]]) -> None:
+    """Refuse a rollback that loses a slot: legacy sends tgcamp only at the exact time SQLite has.
+
+    Other differences do not hold the rollback. Legacy sends the text, media and kind of its own row, once, and a row
+    held for approval goes out when the hold is lifted."""
+    moved = [ident for ident in shared if store.get_slot(YOURHELP_TGCAMP[0], ident).at != legacy[ident][0]]
+    if moved:
+        raise ValueError(f"tgcamp slots differ from the legacy plan: {'; '.join(f'{ident}: time' for ident in moved)}. "
+                         f"{TIME_WAY_OUT}")
 
 
 def check_shared_content(store: Store, root: Path, channel: str, shared: list[str],
@@ -301,7 +315,7 @@ def check_shared_content(store: Store, root: Path, channel: str, shared: list[st
             problems.append(f"{ident}: {', '.join(name for name, differ in differs.items() if differ)}")
     if problems:
         raise ValueError(f"tgcamp slots differ from the legacy plan: {'; '.join(problems)}. For text and media run "
-                         "`cf import yourhelp --apply --refresh-pending`, then repeat the handoff")
+                         f"`cf import yourhelp --apply --refresh-pending`. {TIME_WAY_OUT}")
 
 
 def _location(source: str) -> str:

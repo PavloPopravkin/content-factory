@@ -403,7 +403,8 @@ class Store:
 
     def _handoff_slot(self, tenant: str, channel_id: str, slot_id: str, owner: ActivePublisher,
                       root: Path) -> dict[str, Any]:
-        from .yourhelp_handoff import check_legacy, check_media, check_pending_slots, check_shared_content
+        from .yourhelp_handoff import (check_legacy, check_media, check_pending_slots, check_shared_content,
+                                       check_shared_time)
 
         slot = self.get_slot(tenant, slot_id)
         at = utc_text(slot.at)
@@ -435,6 +436,8 @@ class Store:
                                  "Cancel them with `cf slot cancel` or restore the plan rows, then repeat the handoff")
             check_shared_content(self, root, channel_id, shared, legacy)
             check_media(self.db, slot.at, skip={item["slot_id"] for item in held})
+        else:
+            check_shared_time(self, shared, legacy)
         self.db.execute("""INSERT INTO publisher_handoff VALUES(?,?,?,?)
             ON CONFLICT(tenant_slug,channel_id) DO UPDATE SET next_slot_id=excluded.next_slot_id,
                 starts_at=excluded.starts_at""", (tenant, channel_id, slot_id, at))
