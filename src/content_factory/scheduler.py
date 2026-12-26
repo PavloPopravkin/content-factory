@@ -81,6 +81,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             adapter = factory(tenant.channel(delivery.channel_id), client, read_gate,
                               lambda result, d=delivery: store.checkpoint(d, result))
             read_gate()
+            if isinstance(adapter, PostizPublisher):
+                adapter.clock = clock
             result = adapter.reconcile(delivery)
             store.checkpoint(delivery, result)
             report.reconciled += 1

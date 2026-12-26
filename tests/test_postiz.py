@@ -1,3 +1,4 @@
+from datetime import timedelta
 import json
 
 import httpx
@@ -102,3 +103,46 @@ def test_provider_settings_fail_fast(client, delivery, slot, tenant, channel_typ
     slot.kind = kind
     with pytest.raises(PublishRejected):
         PostizPublisher(client, "key", "https://postiz.test").publish(delivery, slot, channel, [])
+
+
+@pytest.mark.parametrize("provider,kind,photos,videos", [
+    ("ig", "post", 0, 0), ("ig", "post", 10, 1), ("ig", "reel", 1, 0),
+    ("ig", "story", 2, 0), ("yt", "post", 0, 2), ("tiktok", "post", 1, 1),
+    ("linkedin", "post", 1, 1), ("fb_page", "post", 0, 2), ("fb_page", "story", 0, 0),
+])
+def test_invalid_media_before_upload(respx_mock, client, delivery, slot, tenant, photo, video,
+                                     provider, kind, photos, videos):
+    media = [a.model_copy(update={"id": str(i)}) for i, a in enumerate([photo] * photos + [video] * videos)]
+    channel = setup(slot, tenant, *media, channel_type=provider)
+    channel.settings = {"title": "clip", "type": "public", "content_posting_method": "DIRECT_POST"}
+    slot.kind = kind
+    with pytest.raises(PublishRejected, match="media"):
+        PostizPublisher(client, "", "https://postiz.test").publish(delivery, slot, channel, media)
+    assert not respx_mock.calls
+
+
+def test_partial_error_keeps_evidence(respx_mock, client, delivery):
+    delivery.external_ids = {"post_id": "p1"}
+    post = {"id": "p1", "state": "ERROR", "releaseId": "r1", "releaseURL": "https://social.test/r1"}
+    route = respx_mock.get(BASE + "/posts").respond(200, json={"posts": [post]})
+    adapter = PostizPublisher(client, "", "https://postiz.test")
+    result = adapter.reconcile(delivery)
+    assert result.state == State.UNKNOWN
+    assert result.parts[0].external_id == "r1"
+    assert result.parts[0].url == post["releaseURL"]
+    delivery.external_ids.update(result.external_ids)
+    route.respond(200, json={"posts": [{"id": "p1", "state": "ERROR"}]})
+    assert adapter.reconcile(delivery).state == State.UNKNOWN
+
+
+def test_queue_deadline_allows_late_confirmation(respx_mock, client, delivery, now):
+    delivery.created_at = now
+    delivery.external_ids = {"post_id": "p1"}
+    route = respx_mock.get(BASE + "/posts").respond(200, json={"posts": [{"id": "p1", "state": "QUEUE"}]})
+    adapter = PostizPublisher(client, "", "https://postiz.test")
+    adapter.clock = lambda: now + timedelta(minutes=59)
+    assert adapter.reconcile(delivery).state == State.ACCEPTED
+    adapter.clock = lambda: now + timedelta(hours=1)
+    assert adapter.reconcile(delivery).state == State.UNKNOWN
+    route.respond(200, json={"posts": [{"id": "p1", "state": "PUBLISHED", "releaseId": "r1"}]})
+    assert adapter.reconcile(delivery).state == State.PUBLISHED

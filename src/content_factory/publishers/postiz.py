@@ -15,6 +15,26 @@ PROVIDERS = {"fb_page": "facebook", "ig": "instagram", "tg_channel": "telegram",
              "yt": "youtube", "tiktok": "tiktok", "linkedin": "linkedin"}
 
 
+def validate_media(provider: str, kind: Kind, media: list[Asset]) -> None:
+    videos = sum(asset.kind == "video" for asset in media)
+    single_video = videos == len(media) == 1
+    if provider == "ig":
+        if not 1 <= len(media) <= 10 or (kind == Kind.STORY and len(media) != 1):
+            raise PublishRejected("Instagram requires 1–10 media items, exactly one for Stories")
+        if kind == Kind.REEL and not single_video:
+            raise PublishRejected("Instagram Reel media must be one video")
+    if provider == "yt" and not single_video:
+        raise PublishRejected("YouTube media must be one video")
+    if provider == "tiktok" and not media:
+        raise PublishRejected("TikTok requires media")
+    if provider == "fb_page" and kind == Kind.STORY:
+        if not media:
+            raise PublishRejected("Facebook Story requires media")
+        return  # Each attachment is posted as a separate Story.
+    if provider in ("tiktok", "linkedin", "fb_page") and videos and not single_video:
+        raise PublishRejected(f"{provider} media must be photos or one video")
+
+
 class PostizPublisher(HttpPublisher):
     def __init__(self, client: httpx.Client, key: str, url: str, **kwargs: Any) -> None:
         super().__init__(client, **kwargs)
@@ -27,6 +47,7 @@ class PostizPublisher(HttpPublisher):
         self.api_limit = int(os.environ.get("CF_POSTIZ_API_LIMIT", os.environ.get("API_LIMIT", "30")))
         if self.api_limit < 1:
             raise ValueError("CF_POSTIZ_API_LIMIT must be a positive integer")
+        self.clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
         self.reserve_post: Callable[[], None] = lambda: None
 
     def _call(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -36,6 +57,7 @@ class PostizPublisher(HttpPublisher):
         validate_context(delivery, slot, channel, media)
         if channel.type == "fb_page" and slot.kind == Kind.REEL:
             raise PublishRejected("Postiz cannot guarantee FB Reel semantics; use meta publisher")
+        validate_media(channel.type, slot.kind, media)
         settings = {"__type": PROVIDERS[channel.type], **channel.settings}
         if channel.type in ("ig", "fb_page"):
             settings["post_type"] = "story" if slot.kind == Kind.STORY else "post"
@@ -70,7 +92,7 @@ class PostizPublisher(HttpPublisher):
         if not post_id:
             return Result(state=State.UNKNOWN, external_ids=delivery.external_ids,
                           error="Postiz response lost before postId; manual verification required")
-        created = delivery.created_at or datetime.now(timezone.utc)
+        created = delivery.created_at or self.clock()
         payload = self._call("GET", "/posts", params={"startDate": (created - timedelta(days=1)).isoformat(),
                                                       "endDate": (created + timedelta(days=1)).isoformat()})
         if not isinstance(payload, dict) or not isinstance(payload.get("posts"), list):
@@ -86,8 +108,19 @@ class PostizPublisher(HttpPublisher):
             part = self.part(delivery, "post", release, post.get("releaseURL"))
             return Result(state=State.PUBLISHED, external_ids={"release_id": release}, parts=[part])
         if state == "ERROR":
+            release = post.get("releaseId") or delivery.external_ids.get("release_id")
+            url = post.get("releaseURL") or delivery.external_ids.get("release_url")
+            if release or url:
+                ids = {"release_id": release} if release else {}
+                if url:
+                    ids["release_url"] = url
+                return Result(state=State.UNKNOWN, external_ids=ids,
+                              parts=[self.part(delivery, "post", release, url)] if release else [],
+                              error="Postiz ERROR with possible partial publication; verify manually")
             return Result(state=State.FAILED, error="Postiz reports publication ERROR")
         if state in ("QUEUE", "PENDING", "PROCESSING"):
+            if self.clock() - created >= timedelta(hours=1):
+                return Result(state=State.UNKNOWN, error="Postiz pending for at least one hour; verify manually")
             return Result(state=State.ACCEPTED)
         return Result(state=State.UNKNOWN, error=f"unrecognized Postiz state {state!r}")
 

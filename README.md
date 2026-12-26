@@ -158,7 +158,13 @@ need externally accessible publishing derivatives. This package does not expose 
 
 Postiz uses `/api/public/v1` and `Authorization: <key>` without `Bearer`, as in the
 [Public API contract](https://docs.postiz.com/public-api/posts/create). `PUBLISHED` requires a `releaseId`;
-`ERROR` maps to failed; unrecognized states remain unknown. FB Reels require the direct Meta adapter.
+`ERROR` with a release ID or URL stays unknown for manual review. Other errors reported as
+`ERROR` map to failed. Unrecognized states remain unknown. After one hour from submission,
+QUEUE/PENDING/PROCESSING become unknown. Read-only checks continue to allow late confirmation.
+Before upload, Instagram requires 1–10 attachments (one for Stories, one video for Reels).
+YouTube takes one video. TikTok takes photos or one video. LinkedIn and Facebook feed posts
+cannot combine video with other attachments. Facebook Stories require media and may include
+multiple attachments. FB Reels require the direct Meta adapter.
 The scheduler persists a token bucket shared by Postiz URL and org key, including key aliases. Set
 `CF_POSTIZ_API_LIMIT` to the server's `API_LIMIT` (fallback `API_LIMIT`, default 30 requests/hour).
 The bucket permits one initial request, then refills at that hourly rate; it defers rather than sleeping.
