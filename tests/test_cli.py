@@ -92,6 +92,7 @@ def test_resolve_unknown_audits_without_resend(tmp_path, slot, tenant, now, offl
     args = ("resolve", delivery.id, "--tenant", tenant.slug, "--outcome", "published",
             "--evidence", "review-42")
     assert invoke(tmp_path, *args).exit_code == 1
+    assert invoke(tmp_path, *args[:5], "accepted", *args[6:]).exit_code == 2
     args += ("--external-id", "r1", "--external-id", "r2")
     result = invoke(tmp_path, *args)
     assert result.exit_code == 0, result.output
@@ -106,3 +107,20 @@ def test_resolve_unknown_audits_without_resend(tmp_path, slot, tenant, now, offl
         assert json.loads(events[0][0]) == {"from": "unknown", "to": "published", "evidence": "review-42",
                                           "external_ids": ["r1", "r2"]}
     assert not offline_http.calls
+
+
+def test_status_flags_release_url_without_printing_it(tmp_path, slot, tenant, now):
+    demo(tmp_path)
+    with Store(tmp_path / "db.sqlite3") as store:
+        store.migrate()
+        store.register(tenant)
+        store.add_slot(slot)
+        delivery = store.begin_delivery(slot, slot.channel_ids[0], at=now)
+        url = "https://social.test/r1"
+        store.checkpoint(delivery, Result(state=State.UNKNOWN, error="timeout", external_ids={"release_url": url}))
+    status = invoke(tmp_path, "status", "--tenant", tenant.slug)
+    assert "release_url=recorded" in status.output and url not in status.output
+    assert "timeout" in status.output
+    result = invoke(tmp_path, "resolve", delivery.id, "--tenant", tenant.slug,
+                    "--outcome", "failed", "--evidence", "review-42")
+    assert result.exit_code == 1 and "partial" in result.output

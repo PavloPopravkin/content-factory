@@ -136,6 +136,7 @@ the factory cannot recall it by applying a later blackout.
 ### Operator review
 
 Use `cf status --tenant demo` to find the unknown delivery ID and any known public IDs.
+The marker `release_url=recorded` indicates possible publication even without a public ID.
 Check the actual channel and outstanding provider jobs. Leave partial or inconclusive results
 unknown. For a fully verified publication, supply every public ID, including known parts.
 Never use a container or job ID as a public ID. Only confirm failure after ruling out both
