@@ -15,12 +15,15 @@ PROVIDERS = {"fb_page": "facebook", "ig": "instagram", "tg_channel": "telegram",
              "yt": "youtube", "tiktok": "tiktok", "linkedin": "linkedin"}
 
 
-def validate_media(provider: str, kind: Kind, media: list[Asset]) -> None:
+def validate_media(provider: str, slot: Slot, media: list[Asset]) -> None:
+    kind = slot.kind
+    if provider == "tg_channel" and (len(media) > 10 or (media and len(slot.caption) > 1024)):
+        raise PublishRejected("Telegram media supports up to 10 attachments and 1024 caption characters")
     videos = sum(asset.kind == "video" for asset in media)
     single_video = videos == len(media) == 1
     if provider == "ig":
-        if not 1 <= len(media) <= 10 or (kind == Kind.STORY and len(media) != 1):
-            raise PublishRejected("Instagram requires 1–10 media items, exactly one for Stories")
+        if not 1 <= len(media) <= 10:
+            raise PublishRejected("Instagram requires 1–10 media items")
         if kind == Kind.REEL and not single_video:
             raise PublishRejected("Instagram Reel media must be one video")
     if provider == "yt" and not single_video:
@@ -57,7 +60,7 @@ class PostizPublisher(HttpPublisher):
         validate_context(delivery, slot, channel, media)
         if channel.type == "fb_page" and slot.kind == Kind.REEL:
             raise PublishRejected("Postiz cannot guarantee FB Reel semantics; use meta publisher")
-        validate_media(channel.type, slot.kind, media)
+        validate_media(channel.type, slot, media)
         settings = {"__type": PROVIDERS[channel.type], **channel.settings}
         if channel.type in ("ig", "fb_page"):
             settings["post_type"] = "story" if slot.kind == Kind.STORY else "post"

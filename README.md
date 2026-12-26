@@ -161,7 +161,8 @@ Postiz uses `/api/public/v1` and `Authorization: <key>` without `Bearer`, as in 
 `ERROR` with a release ID or URL stays unknown for manual review. Other errors reported as
 `ERROR` map to failed. Unrecognized states remain unknown. After one hour from submission,
 QUEUE/PENDING/PROCESSING become unknown. Read-only checks continue to allow late confirmation.
-Before upload, Instagram requires 1–10 attachments (one for Stories, one video for Reels).
+Before upload, Instagram requires 1–10 attachments (one video for Reels).
+Telegram accepts up to 10 attachments with a caption of up to 1024 characters.
 YouTube takes one video. TikTok takes photos or one video. LinkedIn and Facebook feed posts
 cannot combine video with other attachments. Facebook Stories require media and may include
 multiple attachments. FB Reels require the direct Meta adapter.

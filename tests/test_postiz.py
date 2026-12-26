@@ -107,7 +107,7 @@ def test_provider_settings_fail_fast(client, delivery, slot, tenant, channel_typ
 
 @pytest.mark.parametrize("provider,kind,photos,videos", [
     ("ig", "post", 0, 0), ("ig", "post", 10, 1), ("ig", "reel", 1, 0),
-    ("ig", "story", 2, 0), ("yt", "post", 0, 2), ("tiktok", "post", 1, 1),
+    ("tg_channel", "post", 10, 1), ("yt", "post", 0, 2), ("tiktok", "post", 1, 1),
     ("linkedin", "post", 1, 1), ("fb_page", "post", 0, 2), ("fb_page", "story", 0, 0),
 ])
 def test_invalid_media_before_upload(respx_mock, client, delivery, slot, tenant, photo, video,
@@ -146,3 +146,19 @@ def test_queue_deadline_allows_late_confirmation(respx_mock, client, delivery, n
     assert adapter.reconcile(delivery).state == State.UNKNOWN
     route.respond(200, json={"posts": [{"id": "p1", "state": "PUBLISHED", "releaseId": "r1"}]})
     assert adapter.reconcile(delivery).state == State.PUBLISHED
+
+
+@pytest.mark.parametrize("count,length,valid", [(10, 1024, True), (2, 1025, False), (11, 1, False)])
+def test_telegram_album_boundaries(respx_mock, client, delivery, slot, tenant, photo, count, length, valid):
+    media = [photo.model_copy(update={"id": str(i)}) for i in range(count)]
+    channel = setup(slot, tenant, *media)
+    slot.caption = "a" * length
+    adapter = PostizPublisher(client, "", "https://postiz.test")
+    if not valid:
+        with pytest.raises(PublishRejected, match="media"):
+            adapter.publish(delivery, slot, channel, media)
+        assert not respx_mock.calls
+        return
+    respx_mock.post(BASE + "/upload-from-url").respond(200, json={"id": "u", "path": "/u"})
+    respx_mock.post(BASE + "/posts").respond(200, json=[{"postId": "p", "integration": channel.external_id}])
+    assert adapter.publish(delivery, slot, channel, media).state == State.ACCEPTED
