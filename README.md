@@ -176,7 +176,8 @@ need externally accessible publishing derivatives. This package does not expose 
 Postiz uses `/api/public/v1` and `Authorization: <key>` without `Bearer`, as in the
 [Public API contract](https://docs.postiz.com/public-api/posts/create). `PUBLISHED` requires a `releaseId`;
 `ERROR` with a release ID or URL stays unknown for manual review. Other errors reported as
-`ERROR` map to failed. Unrecognized states remain unknown. After one hour from submission,
+`ERROR` map to failed. Unrecognized states remain unknown. Until confirmed, release evidence keeps the job unknown even if it returns
+to the queue. After one hour from submission,
 QUEUE/PENDING/PROCESSING become unknown. Read-only checks continue to allow late confirmation.
 The adapter checks the whole batch before upload. Local file signatures must indicate
 JPEG, PNG, GIF, WebP, AVIF, BMP or TIFF (up to 10 MiB) or MP4 video (up to 1 GiB).

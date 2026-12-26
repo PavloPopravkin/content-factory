@@ -130,26 +130,33 @@ class PostizPublisher(HttpPublisher):
                                                       "endDate": (created + timedelta(days=1)).isoformat()})
         if not isinstance(payload, dict) or not isinstance(payload.get("posts"), list):
             raise UnknownResult("Postiz list response missing posts")
+        if any(not isinstance(item, dict) for item in payload["posts"]):
+            raise UnknownResult("Postiz list contains an invalid post")
         post = next((p for p in payload["posts"] if p.get("id") == post_id), None)
         if post is None:
             return Result(state=State.UNKNOWN, error="Postiz post not found; verify manually")
         state = str(post.get("state", "")).upper()
+        release = post.get("releaseId")
+        url = post.get("releaseURL")
+        if (release is not None and type(release) not in (str, int)) or (url is not None and not isinstance(url, str)):
+            raise UnknownResult("Postiz returned invalid release metadata")
+        if isinstance(release, str):
+            release = release.strip()
+        ids = {}
+        if release:
+            ids["release_id"] = release
+        if url:
+            ids["release_url"] = url
+        parts = [self.part(delivery, "post", release, url)] if release else []
+        if state == "PUBLISHED" and release:
+            return Result(state=State.PUBLISHED, external_ids=ids, parts=parts)
+        # A later listing can omit evidence. Never pair a new ID with a stale URL.
+        if ids or delivery.external_ids.get("release_id") or delivery.external_ids.get("release_url"):
+            return Result(state=State.UNKNOWN, external_ids=ids, parts=parts,
+                          error=f"Postiz {state} with possible partial publication; verify manually")
         if state == "PUBLISHED":
-            release = post.get("releaseId")
-            if not release:
-                return Result(state=State.UNKNOWN, error="Postiz PUBLISHED without releaseId")
-            part = self.part(delivery, "post", release, post.get("releaseURL"))
-            return Result(state=State.PUBLISHED, external_ids={"release_id": release}, parts=[part])
+            return Result(state=State.UNKNOWN, error="Postiz PUBLISHED without releaseId")
         if state == "ERROR":
-            release = post.get("releaseId") or delivery.external_ids.get("release_id")
-            url = post.get("releaseURL") or delivery.external_ids.get("release_url")
-            if release or url:
-                ids = {"release_id": release} if release else {}
-                if url:
-                    ids["release_url"] = url
-                return Result(state=State.UNKNOWN, external_ids=ids,
-                              parts=[self.part(delivery, "post", release, url)] if release else [],
-                              error="Postiz ERROR with possible partial publication; verify manually")
             return Result(state=State.FAILED, error="Postiz reports publication ERROR")
         if state in ("QUEUE", "PENDING", "PROCESSING"):
             if self.clock() - created >= timedelta(hours=1):

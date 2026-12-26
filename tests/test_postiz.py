@@ -66,7 +66,8 @@ def test_state_mapping(respx_mock, client, delivery, remote, state):
     assert PostizPublisher(client, "key", "https://postiz.test").reconcile(delivery).state == state
 
 
-@pytest.mark.parametrize("posts", [[], [{"id": "p1", "state": "PUBLISHED"}]])
+@pytest.mark.parametrize("posts", [[], [{"id": "p1", "state": "PUBLISHED"}],
+                            [{"id": "p1", "state": "PUBLISHED", "releaseId": "  "}]])
 def test_missing_release_is_unknown(respx_mock, client, delivery, posts):
     delivery.external_ids = {"post_id": "p1"}
     respx_mock.get(BASE + "/posts").respond(200, json={"posts": posts})
@@ -197,3 +198,25 @@ def test_local_upload_checks_entire_batch_before_http(respx_mock, client, delive
     with pytest.raises(PublishRejected, match="size" if oversized else "MIME"):
         PostizPublisher(client, "", "https://postiz.test").publish(delivery, slot, channel, [photo, second])
     assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("state", ["PUBLISHED", "PROCESSING", "ERROR"])
+def test_url_only_survives_later_status_changes(respx_mock, client, delivery, state):
+    delivery.external_ids = {"post_id": "p1"}
+    adapter = PostizPublisher(client, "", "https://postiz.test")
+    url = "https://social.test/r1"
+    route = respx_mock.get(BASE + "/posts")
+    for response in ({"state": state, "releaseURL": url}, {"state": "QUEUE"}, {"state": "ERROR"}):
+        route.respond(200, json={"posts": [{"id": "p1", **response}]})
+        result = adapter.reconcile(delivery)
+        assert result.state == State.UNKNOWN
+        delivery.external_ids.update(result.external_ids)
+        assert delivery.external_ids["release_url"] == url
+        assert not result.parts
+
+
+def test_bad_post_entry_is_read_failure(respx_mock, client, delivery):
+    delivery.external_ids = {"post_id": "p1"}
+    respx_mock.get(BASE + "/posts").respond(200, json={"posts": [None]})
+    with pytest.raises(UnknownResult):
+        PostizPublisher(client, "", "https://postiz.test").reconcile(delivery)
