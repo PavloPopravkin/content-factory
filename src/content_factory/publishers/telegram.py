@@ -15,7 +15,7 @@ from .base import HttpPublisher, PublishRejected, UnknownResult, media_file, val
 
 UPLOAD_TIMEOUT = 300.0  # seconds; Telegram answers after it has processed the file
 DOWNLOAD_TIMEOUT = 120.0  # seconds for all files of one post
-SEND_LIMIT = 420.0  # seconds for one `publish`, every request in it included; systemd kills the tick at 480 s
+SEND_LIMIT = 420.0  # seconds for one `publish`, checked before each step. The last request can pass it: see LAST_SEND_START
 # Telegram answered 400 because it could not take a file by its URL: nothing was posted, and an upload may still pass.
 URL_REFUSED = re.compile(r"(?:provider HTTP|Telegram error) 400: .*(?:failed to get HTTP URL content"
                          r"|wrong file identifier/HTTP URL specified|wrong type of the web page content"
@@ -40,7 +40,8 @@ class TelegramPublisher(HttpPublisher):
         if not isinstance(data, dict) or "ok" not in data:
             raise UnknownResult("Telegram response missing ok")
         if not data["ok"]:
-            raise PublishRejected(f"Telegram error {data.get('error_code', 'unknown')}{self.reason(data.get('description'))}")
+            code = data.get("error_code")
+            raise self.rejected(f"Telegram error {code if type(code) is int else 'unknown'}", data.get("description"))
         if "result" not in data:
             raise UnknownResult("Telegram response missing result")
         return data["result"]
@@ -67,6 +68,7 @@ class TelegramPublisher(HttpPublisher):
                 source = f"attach://{name}"
             item = {"type": "video" if asset.kind == "video" else "photo", "media": source}
             if asset.kind == "video":
+                self.time_left()  # ffprobe may take 10 s
                 item.update(video_metadata(asset))
                 item["supports_streaming"] = True
             if i == 0 and caption:
@@ -130,7 +132,7 @@ class TelegramPublisher(HttpPublisher):
             try:
                 result = self._send_media(stack, media, caption)
             except PublishRejected as refused:
-                if not URL_REFUSED.match(str(refused)) or not any(map(_is_url, media)):
+                if not URL_REFUSED.match(refused.raw) or not any(map(_is_url, media)):
                     raise
                 # One attempt, as legacy does. This call was refused as a whole; a text sent before it stays as it is.
                 try:

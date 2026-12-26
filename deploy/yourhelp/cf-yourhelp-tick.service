@@ -12,8 +12,9 @@ EnvironmentFile=/secure/automation/content-factory/yourhelp/tick.env
 # Not AssertPathIsMountPoint: a failed assertion does not trigger OnFailure=.
 ExecStartPre=/usr/bin/mountpoint -q /secure
 ExecStart=/usr/bin/env ${CF_BIN} tick --tenant yourhelp
-# A killed send becomes `unknown` on the next tick and is never repeated.
-TimeoutStartSec=480s
+# The slowest tick takes 600 s (LAST_SEND_START in scheduler.py). A killed send becomes `unknown` on the next tick and is
+# never repeated.
+TimeoutStartSec=660s
 TimeoutStopSec=20s
 # Another process holds the database lock; the next minute tries again. The watchdog reports a lock that stays busy.
 SuccessExitStatus=75

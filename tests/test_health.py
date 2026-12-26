@@ -271,15 +271,15 @@ def test_a_tick_that_crashed_is_reported_with_its_class_name_only(world, monkeyp
 def test_a_tick_that_hangs_is_reported_only_after_its_own_limit(world):
     world.store.beat_start(world.tenant.slug, "tick", WED)   # started, never ended: running, or the process died
     with world.store.lock():                                 # a live process holds the tick lock: it is only slow
-        world.at(WED + 9 * MIN)
-        assert statuses(world.run())["ticks"] == "ok"
         world.at(WED + 11 * MIN)
-        assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+        assert statuses(world.run())["ticks"] == "ok"
+        world.at(WED + 13 * MIN)
+        assert "running or dead for 780 s" in by_name(world.run())["ticks"].detail
 
 
 def test_a_tick_whose_process_died_is_caught_by_the_two_minute_rule(world):
     """A kill mid-tick leaves `finished_at` empty. The kernel drops the lock with the process, so the watchdog does not
-    wait out the ten minutes that a slow-but-alive tick is allowed."""
+    wait out the twelve minutes that a slow-but-alive tick is allowed."""
     with world.store.lock():
         pass                                                 # the lock file exists, and nobody holds it
     world.store.beat_start(world.tenant.slug, "tick", WED)
@@ -299,8 +299,8 @@ def test_a_tick_beat_without_a_lock_file_falls_back_to_the_slow_limit(world):
     lock.unlink()
     world.at(WED + 5 * MIN)
     assert statuses(world.run())["ticks"] == "ok"
-    world.at(WED + 11 * MIN)
-    assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+    world.at(WED + 13 * MIN)
+    assert "running or dead for 780 s" in by_name(world.run())["ticks"].detail
 
 
 def test_a_heartbeat_from_the_future_does_not_hide_a_dead_tick(world):
@@ -402,6 +402,15 @@ def test_an_unknown_post_alarms_until_a_person_closes_it_and_a_reconciliation_do
     stamped(live, lambda: live.store.resolve_unknown(live.tenant.slug, "slot-b", live.tenant.channels[0].id, published=False,
                                                      message_ids=[], reason="not in the channel"))
     assert minute(live, WED + health.SLOT_ALARM + 3 * MIN).status is Status.OK
+
+
+def test_a_send_killed_by_systemd_ends_unknown_with_an_alarm_and_is_never_repeated(live):
+    slot = plan(live)
+    live.store.begin_delivery(slot, slot.channel_ids[0], at=WED)      # the fence is written, then the process is gone
+    result = minute(live, WED + MIN)                                  # respx has no route: a send here would fail the test
+    assert live.store.deliveries(slot.tenant_slug)[0].state == State.UNKNOWN
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "unknown, " in result.detail
+    assert "slot-a" in live.texts()[0]
 
 
 def test_a_missed_slot_alarms_once_and_ages_out(live):

@@ -1,7 +1,6 @@
 import json
-from pathlib import Path
 import re
-import signal
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -9,7 +8,7 @@ import httpx
 import pytest
 
 from content_factory.models import State
-from content_factory.publishers.base import PolicyBlocked, PublishRejected, UnknownResult, public_address
+from content_factory.publishers.base import HttpPublisher, PolicyBlocked, PublishRejected, UnknownResult, public_address
 from content_factory.publishers.telegram import TelegramPublisher
 from content_factory.scheduler import tick
 
@@ -294,9 +293,9 @@ def test_a_gate_that_closes_during_the_recovery_stops_it(respx_mock, client, del
 
 # --- the time of one send ----------------------------------------------------------------------------------------
 
-def test_the_slowest_send_ends_a_minute_before_systemd_kills_the_tick(respx_mock, client, delivery, slot, tenant, photo, dns,
-                                                                     monkeypatch):
-    """Every request takes all the time it is given, the download almost all of its own."""
+def test_the_waits_of_the_slowest_send_end_at_its_limit(respx_mock, client, delivery, slot, tenant, photo, dns, monkeypatch):
+    """Every request takes all the time it is given, the download almost all of its own. The tick unit counts on 420 s
+    (tests/test_yourhelp_units.py)."""
     clock = [0.0]
     for module in ("base", "telegram"):
         monkeypatch.setattr(f"content_factory.publishers.{module}.time", SimpleNamespace(monotonic=lambda: clock[0]))
@@ -316,56 +315,42 @@ def test_the_slowest_send_ends_a_minute_before_systemd_kills_the_tick(respx_mock
     slot.caption = "x" * (2 * 4096 + 1)
     with pytest.raises(UnknownResult):
         TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
-    assert text.call_count == 3 and media.call_count == 2
-    unit = (Path(__file__).parents[1] / "deploy/yourhelp/cf-yourhelp-tick.service").read_text(encoding="utf-8")
-    assert clock[0] <= int(re.search(r"^TimeoutStartSec=(\d+)s$", unit, re.MULTILINE)[1]) - 60
-
-
-def test_a_request_that_outlasts_the_send_is_cut_and_stays_unknown(respx_mock, store, tenant, slot, now, client, monkeypatch):
-    """httpx limits each read, not the request: only the hard stop ends an answer that keeps trickling."""
-    monkeypatch.setattr("content_factory.publishers.telegram.SEND_LIMIT", 1.5, raising=False)
-    monkeypatch.setattr("content_factory.publishers.base.MIN_REQUEST_TIME", 0, raising=False)
-    tenant.channels[0].publisher = "telegram"
-    monkeypatch.setenv(tenant.channels[0].secret_ref, "test-token")
-    store.add_slot(slot)
-
-    def trickle(request):
-        started = time.monotonic()
-        try:
-            time.sleep(6)
-        finally:
-            took.append(time.monotonic() - started)
-        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
-    took = []
-    route = respx_mock.post(BASE + "/sendMessage").mock(side_effect=trickle)
-    handler = signal.getsignal(signal.SIGALRM)
-    assert tick(store, tenant, clock=lambda: now, client=client).unknown == 1
-    assert took[0] < 5
-    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0) and signal.getsignal(signal.SIGALRM) == handler
-    tick(store, tenant, clock=lambda: now, client=client)
-    assert route.call_count == 1 and store.deliveries(tenant.slug)[0].state == State.UNKNOWN
-
-
-def test_a_download_that_trickles_is_cut_and_nothing_is_uploaded(respx_mock, client, delivery, slot, tenant, photo, dns,
-                                                                 monkeypatch):
-    monkeypatch.setattr("content_factory.publishers.telegram.DOWNLOAD_TIMEOUT", 0.3)
-    route = respx_mock.post(BASE + "/sendPhoto").respond(400, json=REFUSED)
-
-    def trickle(request):
-        time.sleep(3)
-        return httpx.Response(200, content=b"x")
-    respx_mock.get(host=PUBLIC).mock(side_effect=trickle)
-    started = time.monotonic()
-    with pytest.raises(PublishRejected, match="media download"):
-        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
-    assert time.monotonic() - started < 2.5 and route.call_count == 1
+    assert text.call_count == 3 and media.call_count == 2 and clock[0] <= 420
 
 
 def test_a_request_without_time_left_is_not_made(respx_mock, client, delivery, slot, tenant, monkeypatch):
     monkeypatch.setattr("content_factory.publishers.telegram.SEND_LIMIT", 10, raising=False)
-    with pytest.raises(PublishRejected, match="was not made"):
+    with pytest.raises(PublishRejected, match="was not started"):
         TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant), [])
     assert len(respx_mock.calls) == 0
+
+
+def test_no_ffprobe_and_no_upload_start_without_time_left(respx_mock, client, delivery, slot, tenant, video, tmp_path,
+                                                          monkeypatch):
+    clock = [0.0]
+    for module in ("base", "telegram"):
+        monkeypatch.setattr(f"content_factory.publishers.{module}.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr("content_factory.publishers.telegram.SEND_LIMIT", 75, raising=False)
+    (tmp_path / "video.mp4").write_bytes(b"x")
+    media = [video.model_copy(update={"id": str(i), "source": str(tmp_path / "video.mp4"), "duration": None}) for i in range(10)]
+
+    def probe(args, **kwargs):
+        clock[0] += kwargs["timeout"]
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+    monkeypatch.setattr("content_factory.publishers.base.subprocess.run", probe)
+    with pytest.raises(PublishRejected, match="was not started"):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, *media), media)
+    assert clock[0] == 50 and len(respx_mock.calls) == 0
+
+
+def test_only_a_send_with_a_deadline_narrows_the_timeout_of_a_request(respx_mock, client):
+    route = respx_mock.post("https://provider.test/").respond(200, json={})
+    adapter = HttpPublisher(client)
+    adapter.request("POST", "https://provider.test/", timeout=None)
+    adapter.deadline = time.monotonic() + 60
+    adapter.request("POST", "https://provider.test/", timeout=300.0)
+    free, limited = [call.request.extensions["timeout"]["read"] for call in route.calls]
+    assert free is None and 30 < limited <= 60
 
 
 # --- what a stored error may hold, and where a download may go ------------------------------------------------------
@@ -376,6 +361,9 @@ def test_a_request_without_time_left_is_not_made(respx_mock, client, delivery, s
      "failed to get HTTP URL content"),
     ("Bad Request: " + "x" * 160 + " HTTPS://media.test/photo.jpg?key=hidden", "Bad Request"),  # cut inside the URL before
     ("Bad Request: " + "x" * 160 + " 1234567890:hidden-AbCdEfGhIjKlMnOpQrStUvWx", "Bad Request"),
+    ("Bad Request: (https://media.test/photo.jpg?key=hidden):EXTERNAL_URL_INVALID", "(***):EXTERNAL_URL_INVALID"),
+    # The code is a part of the URL for the mask, and still known as a refusal of the URL: the download was tried.
+    ("Bad Request: https://media.test/photo.jpg?key=hidden:EXTERNAL_URL_INVALID", "media host has no public address"),
 ])
 def test_the_stored_error_holds_no_url_and_no_token(respx_mock, store, tenant, slot, photo, now, client, monkeypatch, dns,
                                                     status, description, kept):
@@ -393,6 +381,14 @@ def test_the_stored_error_holds_no_url_and_no_token(respx_mock, store, tenant, s
     stored = " ".join([delivery.error, *lines, *(row[0] for row in store.db.execute(
         "SELECT details FROM event_log WHERE delivery_id=?", (delivery.id,)))])
     assert not re.search("media.test|hidden|test-token|1234567890", stored, re.IGNORECASE)
+
+
+def test_an_error_code_that_is_not_a_number_is_not_stored(respx_mock, client, delivery, slot, tenant):
+    respx_mock.post(BASE + "/sendMessage").respond(200, json={
+        "ok": False, "error_code": "https://media.test/?key=hidden test-token", "description": "refused"})
+    with pytest.raises(PublishRejected) as error:
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant), [])
+    assert str(error.value) == "Telegram error unknown: refused"
 
 
 @pytest.mark.parametrize("address,public", [

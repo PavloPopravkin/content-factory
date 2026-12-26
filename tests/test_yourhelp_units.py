@@ -6,7 +6,7 @@ import re
 
 import pytest
 
-from content_factory import cli
+from content_factory import cli, scheduler
 from content_factory.health import HealthConfig
 from content_factory.publishers import telegram
 
@@ -48,11 +48,12 @@ def test_a_busy_tick_lock_is_the_only_failure_without_an_alert():
     assert "SuccessExitStatus" not in unit("cf-yourhelp-health.service")["Service"]
 
 
-def test_one_upload_fits_the_limit_of_the_tick_unit():
-    """A long text before the album, ffprobe, the wait for Telegram's answer. The rest is left for sending the bytes."""
+def test_the_slowest_tick_fits_the_limit_of_the_tick_unit():
+    """A send that starts last, all its waits, the bytes of an upload (50 MB at 3.5 Mbit/s: no httpx timeout counts them).
+    A minute is left for the start of the process and the database."""
     limit = int(unit("cf-yourhelp-tick.service")["Service"]["TimeoutStartSec"].removesuffix("s"))
-    text_message, ffprobe = 30, 10
-    assert limit - (text_message + ffprobe + telegram.UPLOAD_TIMEOUT) >= 120
+    upload_bytes, margin = 120, 60
+    assert scheduler.LAST_SEND_START + telegram.SEND_LIMIT + upload_bytes + margin <= limit
 
 
 def test_alert_unit_does_not_depend_on_the_factory_environment():

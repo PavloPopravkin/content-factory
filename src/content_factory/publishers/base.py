@@ -1,5 +1,5 @@
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -8,10 +8,8 @@ import json
 import math
 import mimetypes
 from pathlib import Path
-import signal
 import socket
 import subprocess
-import threading
 import time
 from typing import Any, Protocol
 
@@ -32,7 +30,7 @@ class PublisherError(RuntimeError):
 
 
 class PublishRejected(PublisherError):
-    pass
+    raw = ""  # the provider's own words before redaction: to decide by, never to store or show
 
 
 class PublishDeferred(PublisherError):
@@ -59,31 +57,9 @@ class Publisher(Protocol):
     def delete(self, part: Part) -> None: ...
 
 
-@contextmanager
-def hard_stop(deadline: float) -> Iterator[None]:
-    """Interrupt the network call inside at `deadline` (`time.monotonic`) with `httpx.ReadTimeout`.
-
-    An httpx timeout limits one connect, read or write, so a slow peer can stretch a request far past it. Keep the body to
-    network and files: the exception can come at any point. Only the main thread gets signals (`cf tick` runs there);
-    elsewhere the httpx timeouts remain."""
-    if deadline == math.inf or threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def expired(signum: int, frame: Any) -> None:
-        raise httpx.ReadTimeout("deadline of the whole send")
-    previous = signal.signal(signal.SIGALRM, expired)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, max(deadline - time.monotonic(), 0.001))
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-
-
 class HttpPublisher:
     token = ""
-    deadline = math.inf  # `time.monotonic` when the current send must be over; an adapter with a limit sets it
+    deadline = math.inf  # `time.monotonic` after which the current send starts nothing; an adapter with a limit sets it
 
     def __init__(self, client: httpx.Client, *, gate: Callable[[], None] = lambda: None,
                  checkpoint: Callable[[Result], None] = lambda result: None):
@@ -91,22 +67,29 @@ class HttpPublisher:
         self.gate = gate
         self.checkpoint = checkpoint
 
-    def reason(self, why: object) -> str:
-        """The provider's own words for an error text. It can quote the media URL or the token back."""
+    def rejected(self, what: str, why: object) -> PublishRejected:
+        """A refusal with the provider's own words, which can quote the media URL or the token back."""
         if not why:
-            return ""
+            return PublishRejected(what)
         text = str(why).replace(self.token, "***") if self.token else str(why)
-        return f": {redact(text)[:200]}"  # cut last: half a token would not be recognised
+        error = PublishRejected(f"{what}: {redact(text)[:200]}")  # cut last: half a token would not be recognised
+        error.raw = f"{what}: {why}"
+        return error
+
+    def time_left(self) -> float:
+        left = self.deadline - time.monotonic()
+        if left < MIN_REQUEST_TIME:
+            raise PublishRejected("no time left in this send; the next step was not started")
+        return left
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         self.gate()
-        left = self.deadline - time.monotonic()
-        if left < MIN_REQUEST_TIME:
-            raise PublishRejected("no time left in this send; the request was not made")
-        kwargs["timeout"] = min(kwargs.get("timeout", 30.0), left)
+        kwargs.setdefault("timeout", 30.0)
+        left = self.time_left()
+        if left < math.inf:  # httpx applies it to each connect, read and write, not to the whole request
+            kwargs["timeout"] = min(kwargs["timeout"] or left, left)
         try:
-            with hard_stop(self.deadline):
-                response = self.client.request(method, url, **kwargs)
+            response = self.client.request(method, url, **kwargs)
         except httpx.RequestError as exc:
             # Deliberately omit request URLs and bodies: Telegram URLs contain the bot token.
             raise UnknownResult(f"transport {type(exc).__name__}; verify externally before retry") from None
@@ -142,7 +125,7 @@ class HttpPublisher:
         if response.is_error:
             # Telegram says in `description` what it refused.
             why = body.get("description") if isinstance(body, dict) and body.get("ok") is False else None
-            raise PublishRejected(f"provider HTTP {response.status_code}{self.reason(why)}")
+            raise self.rejected(f"provider HTTP {response.status_code}", why)
         try:
             return response.json()
         except (ValueError, UnicodeError):
@@ -157,37 +140,35 @@ class HttpPublisher:
             hop = httpx.URL(url)
             for _ in range(MAX_REDIRECTS + 1):
                 self.gate()
-                if time.monotonic() > deadline:
-                    raise PublishRejected("media download took too long")
+                self.time_left()
                 if hop.scheme != "https" or not hop.host or hop.userinfo:
                     raise PublishRejected("media download needs an https URL without credentials")
                 host = hop.raw_host.decode("ascii")
-                with hard_stop(deadline):
-                    request = self.client.build_request(
-                        "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=30.0,
-                        headers={"Host": hop.netloc.decode("ascii"), "Accept-Encoding": "identity"},
-                        extensions={"sni_hostname": host})
-                    response = self.client.send(request, stream=True, follow_redirects=False)
-                    try:
-                        if response.has_redirect_location:
-                            hop = hop.join(response.headers["Location"])
-                            continue
-                        if response.status_code != 200:
-                            raise PublishRejected(f"media download HTTP {response.status_code}")
-                        size = 0
-                        with target.open("wb") as file:
-                            for chunk in response.iter_bytes(65536):
-                                size += len(chunk)
-                                if size > limit:
-                                    raise PublishRejected(f"media download is over {limit // 1024 ** 2} MB")
-                                if time.monotonic() > deadline:
-                                    raise PublishRejected("media download took too long")
-                                file.write(chunk)
-                        if not size:
-                            raise PublishRejected("media download is empty")
-                        return
-                    finally:
-                        response.close()
+                request = self.client.build_request(
+                    "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=30.0,
+                    headers={"Host": hop.netloc.decode("ascii"), "Accept-Encoding": "identity"},
+                    extensions={"sni_hostname": host})
+                response = self.client.send(request, stream=True, follow_redirects=False)
+                try:
+                    if response.has_redirect_location:
+                        hop = hop.join(response.headers["Location"])
+                        continue
+                    if response.status_code != 200:
+                        raise PublishRejected(f"media download HTTP {response.status_code}")
+                    size = 0
+                    with target.open("wb") as file:
+                        for chunk in response.iter_bytes(65536):
+                            size += len(chunk)
+                            if size > limit:
+                                raise PublishRejected(f"media download is over {limit // 1024 ** 2} MB")
+                            if time.monotonic() > deadline:
+                                raise PublishRejected("media download took too long")
+                            file.write(chunk)
+                    if not size:
+                        raise PublishRejected("media download is empty")
+                    return
+                finally:
+                    response.close()
             raise PublishRejected("media download has too many redirects")
         except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
             raise PublishRejected(f"media download failed ({type(exc).__name__})") from None

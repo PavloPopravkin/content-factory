@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 
 import httpx
 
@@ -19,6 +20,10 @@ from .storage import Store, YOURHELP_TGCAMP, utc_text
 
 log = logging.getLogger(__name__)
 BEAT_SERVICE = "tick"  # service_beat.service of this loop; health.py reads it (PLAN 7.5 item 6, T5.3)
+# Seconds of a tick after which it starts no further send. The slowest send is taken as 540 s: `telegram.SEND_LIMIT` and
+# 120 s for the bytes of an upload, so a tick ends within 600 s and systemd kills it at 660 s (cf-yourhelp-tick.service).
+# An httpx timeout limits one read or write, not a request: a peer that trickles can still outlast this and be killed.
+LAST_SEND_START = 60.0
 
 
 @dataclass
@@ -463,6 +468,7 @@ def _repair_terminal_postiz_deliveries(store: Store, tenant_slug: str) -> None:
 def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: Factory,
           client: httpx.Client, emit: Callable[[str], None], wire: Callable[[Publisher], None]) -> TickReport:
     report = TickReport()
+    started, sent = time.monotonic(), False
     slug, managed = YOURHELP_TGCAMP
     if (slug == tenant.slug and any(c.id == managed and c.publisher == "dry" for c in tenant.channels)
             and store.active_publisher(slug, managed) == ActivePublisher.FACTORY):
@@ -520,6 +526,11 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             previous = deliveries.get(channel_id)
             if previous and (previous.state != State.DEFERRED or previous.next_attempt_at > clock()):
                 report.skipped += 1
+                continue
+            if sent and time.monotonic() - started > LAST_SEND_START:
+                # Nothing is written: the next tick finds the slot as it is.
+                report.skipped += 1
+                emit(f"next tick {slot.id}/{channel_id}: no time for another send in this one")
                 continue
             delivery: Delivery | None = None
             fingerprint: str | None = None
@@ -604,6 +615,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                     delivery = store.retry_delivery(previous, at=clock(), keep_external_ids=keep_ids)
                 else:
                     delivery = store.begin_delivery(slot, channel_id, at=clock())
+                sent = True
                 result = adapter.publish(delivery, slot, channel, media)
                 if result.state == State.SUBMITTING:
                     raise ValueError("publisher returned nonterminal submitting result")

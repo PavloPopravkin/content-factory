@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -106,6 +107,26 @@ def test_committed_before_external_call(respx_mock, store, tenant, slot, now, cl
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
     respx_mock.post(TG + "/sendMessage").mock(side_effect=response)
     assert tick(store, tenant, clock=lambda: now, client=client).published == 1
+
+
+def test_a_further_slot_waits_untouched_when_a_full_send_no_longer_fits_the_tick(respx_mock, store, tenant, slot, now, client,
+                                                                                monkeypatch):
+    telegram(tenant, monkeypatch)
+    spent = [0.0]
+    monkeypatch.setattr("content_factory.scheduler.time", SimpleNamespace(monotonic=lambda: spent[0]), raising=False)
+    store.add_slot(slot.model_copy(update={"id": "first", "at": now - timedelta(minutes=1)}))
+    store.add_slot(slot.model_copy(update={"id": "later"}))
+
+    def slow(request):
+        spent[0] += 61
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+    send = respx_mock.post(TG + "/sendMessage").mock(side_effect=slow)
+    traces = lambda: store.db.execute("SELECT count(*) FROM event_log WHERE slot_id='later'").fetchone()[0]  # noqa: E731
+    before = traces()
+    assert tick(store, tenant, clock=lambda: now, client=client).published == 1
+    assert send.call_count == 1 and traces() == before
+    assert [d.slot_id for d in store.deliveries(tenant.slug)] == ["first"]
+    assert tick(store, tenant, clock=lambda: now, client=client).published == 1 and send.call_count == 2
 
 
 def test_partial_album_retains_caption_message(respx_mock, store, tenant, slot, photo, now, client, monkeypatch):

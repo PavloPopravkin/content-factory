@@ -158,7 +158,7 @@ class HealthConfig:
     policy_secret: str | None = field(default=None, repr=False)
     postiz_url: str | None = None
     max_tick_lag: timedelta = timedelta(seconds=120)
-    stuck_tick: timedelta = timedelta(minutes=10)
+    stuck_tick: timedelta = timedelta(minutes=12)  # systemd ends a tick before: 660 s and 20 s to stop
     probe_timeout_s: float = 5.0
     guard_digest_gap: timedelta = timedelta(minutes=15)
     alert_retries: int = 5
