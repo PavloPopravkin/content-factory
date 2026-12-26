@@ -106,6 +106,7 @@ works while a tick is in an HTTP call. CLI writes use short SQLite transactions.
 `tenant_slug NOT NULL`; all domain links use composite tenant FKs.
 `schema_migrations` is global metadata with reserved scope `__schema__`.
 Migration 002 retains the delivery/part/event ledger and clears legacy approvals that had no content hash.
+Migration 003 indexes the slot cursor and both time and slot lookups for admission history.
 
 A committed `submitting` delivery with a unique key is written **before** the adapter's first HTTP request.
 The `(tenant, slot, channel)` fence also prevents a later version from silently republishing the same slot.

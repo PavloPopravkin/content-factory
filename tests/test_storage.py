@@ -11,7 +11,7 @@ def test_migrations_wal_idempotence_and_tenant_columns(store):
     store.migrate()
     assert store.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert store.db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    assert store.db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 2
+    assert store.db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 3
     tables = [r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
     for table in tables:
         columns = {r[1]: r for r in store.db.execute(f"PRAGMA table_info({table})")}
@@ -205,3 +205,32 @@ def test_due_pages_keep_ties_and_exclude_closed_slots(store, slot, now, monkeypa
         store.miss(item)
     assert seen == list("abde")
     assert not list(store.slots_with_deliveries(tenant, due=now))
+
+
+def test_history_work_excludes_old_backlog(store, slot, now):
+    tenant = slot.tenant_slug
+    store.add_slot(slot)
+    store.begin_delivery(slot, slot.channel_ids[0], at=now)
+
+    def history_cost():
+        steps = 0
+
+        def count():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        store.db.set_progress_handler(count, 1)
+        try:
+            assert [s.id for s in store.history(tenant, now, now + timedelta(hours=1))] == [slot.id]
+        finally:
+            store.db.set_progress_handler(None, 0)
+        return steps
+
+    baseline = history_cost()
+    for i in range(200):
+        old = slot.model_copy(update={"id": f"old-{i}", "at": now - timedelta(days=2)})
+        store.add_slot(old)
+        store.begin_delivery(old, old.channel_ids[0], at=old.at)
+    # Allow for B-tree depth changes but catch scans of unrelated deliveries.
+    assert history_cost() < baseline * 3
