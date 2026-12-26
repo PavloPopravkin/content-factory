@@ -1,18 +1,46 @@
-from contextlib import ExitStack
-from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
 import hashlib
 import os
+from collections.abc import Callable
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import filetype  # type: ignore[import-untyped]  # filetype 1.2 has no type metadata
 import httpx
 
 from ..config import Channel
 from ..models import Asset, Delivery, Kind, Part, Result, Slot, State
-from .base import HttpPublisher, PublishRejected, UnknownResult, UnsupportedOperation, media_file, remote_url, validate_context
+from .base import (
+    HttpPublisher,
+    PublishRejected,
+    UnknownResult,
+    UnsupportedOperation,
+    media_file,
+    remote_url,
+    validate_context,
+)
 
 PROVIDERS = {"fb_page": "facebook", "ig": "instagram", "tg_channel": "telegram",
              "yt": "youtube", "tiktok": "tiktok", "linkedin": "linkedin"}
+
+
+PHOTO_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp", "image/tiff"}
+
+
+def upload_type(asset: Asset) -> str | None:
+    limit = 10 * 1024**2 if asset.kind == "photo" else 1024**3
+    if asset.source.startswith(("http://", "https://")):
+        remote_url(asset)
+        if asset.size is not None and not 0 < asset.size <= limit:
+            raise PublishRejected(f"Postiz {asset.kind} size must be 1–{limit} bytes")
+        return None  # Remote bytes are checked by Postiz.
+    with open(asset.source, "rb") as stream:
+        if not 0 < os.fstat(stream.fileno()).st_size <= limit:
+            raise PublishRejected(f"Postiz {asset.kind} size must be 1–{limit} bytes")
+        mime: str | None = filetype.guess_mime(stream)
+    if mime is None or mime not in (PHOTO_TYPES if asset.kind == "photo" else {"video/mp4"}):
+        raise PublishRejected(f"unsupported Postiz {asset.kind} MIME type")
+    return mime
 
 
 def validate_media(provider: str, slot: Slot, media: list[Asset]) -> None:
@@ -69,12 +97,14 @@ class PostizPublisher(HttpPublisher):
         if channel.type == "tiktok" and settings.get("content_posting_method") != "DIRECT_POST":
             raise PublishRejected("Postiz TikTok requires settings.content_posting_method=DIRECT_POST")
         images = []
-        for asset in media:
-            if asset.source.startswith(("http://", "https://")):
+        upload_types = [upload_type(asset) for asset in media]
+        for asset, mime in zip(media, upload_types, strict=True):
+            if mime is None:
                 uploaded = self._call("POST", "/upload-from-url", json={"url": remote_url(asset), "adjust": False})
             else:
                 with ExitStack() as stack:
-                    uploaded = self._call("POST", "/upload", files={"file": media_file(stack, asset)})
+                    name, stream, _ = media_file(stack, asset)
+                    uploaded = self._call("POST", "/upload", files={"file": (name, stream, mime)})
             if not isinstance(uploaded, dict) or not uploaded.get("id") or not uploaded.get("path"):
                 raise UnknownResult("Postiz upload response missing id/path")
             images.append({"id": uploaded["id"], "path": uploaded["path"]})

@@ -1,11 +1,15 @@
-from datetime import timedelta
 import json
+from datetime import timedelta
 
 import httpx
 import pytest
 
 from content_factory.models import State
-from content_factory.publishers.base import PublishRejected, UnknownResult, UnsupportedOperation
+from content_factory.publishers.base import (
+    PublishRejected,
+    UnknownResult,
+    UnsupportedOperation,
+)
 from content_factory.publishers.postiz import PostizPublisher
 
 BASE = "https://postiz.test/api/public/v1"
@@ -43,14 +47,15 @@ def test_upload_create_now_and_reconcile(respx_mock, client, delivery, slot, ten
 
 def test_upload_local_mime(respx_mock, client, delivery, slot, tenant, video, tmp_path):
     path = tmp_path / "clip.mp4"
-    path.write_bytes(b"fake-video")
+    header = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42"
+    path.write_bytes(header)
     video.source = str(path)
     channel = setup(slot, tenant, video)
     upload = respx_mock.post(BASE + "/upload").respond(200, json={"id": "u1", "path": "https://postiz.test/u.mp4"})
     respx_mock.post(BASE + "/posts").respond(200, json=[{"postId": "p1", "integration": channel.external_id}])
     PostizPublisher(client, "key", "https://postiz.test/").publish(delivery, slot, channel, [video])
     assert b"Content-Type: video/mp4" in upload.calls[0].request.content
-    assert b"fake-video" in upload.calls[0].request.content
+    assert header in upload.calls[0].request.content
 
 
 @pytest.mark.parametrize("remote,state", [("QUEUE", State.ACCEPTED), ("PENDING", State.ACCEPTED),
@@ -162,3 +167,33 @@ def test_telegram_album_boundaries(respx_mock, client, delivery, slot, tenant, p
     respx_mock.post(BASE + "/upload-from-url").respond(200, json={"id": "u", "path": "/u"})
     respx_mock.post(BASE + "/posts").respond(200, json=[{"postId": "p", "integration": channel.external_id}])
     assert adapter.publish(delivery, slot, channel, media).state == State.ACCEPTED
+
+
+@pytest.mark.parametrize("kind,limit", [("photo", 10 * 1024**2), ("video", 1024**3)])
+def test_upload_size_boundaries(respx_mock, client, delivery, slot, tenant, photo, video, kind, limit):
+    asset = photo if kind == "photo" else video
+    channel = setup(slot, tenant, asset)
+    adapter = PostizPublisher(client, "", "https://postiz.test")
+    asset.size = limit + 1
+    with pytest.raises(PublishRejected, match="size"):
+        adapter.publish(delivery, slot, channel, [asset])
+    assert not respx_mock.calls
+    asset.size = limit
+    respx_mock.post(BASE + "/upload-from-url").respond(200, json={"id": "u", "path": "/u"})
+    respx_mock.post(BASE + "/posts").respond(200, json=[{"postId": "p", "integration": channel.external_id}])
+    assert adapter.publish(delivery, slot, channel, [asset]).state == State.ACCEPTED
+
+
+@pytest.mark.parametrize("oversized", [True, False])
+def test_local_upload_checks_entire_batch_before_http(respx_mock, client, delivery, slot, tenant, photo,
+                                                     tmp_path, oversized):
+    path = tmp_path / "second.jpg"
+    path.write_bytes(b"%PDF-1.7")
+    if oversized:
+        with path.open("ab") as stream:
+            stream.truncate(10 * 1024**2 + 1)
+    second = photo.model_copy(update={"id": "second", "source": str(path), "size": 8})
+    channel = setup(slot, tenant, photo, second)
+    with pytest.raises(PublishRejected, match="size" if oversized else "MIME"):
+        PostizPublisher(client, "", "https://postiz.test").publish(delivery, slot, channel, [photo, second])
+    assert not respx_mock.calls
