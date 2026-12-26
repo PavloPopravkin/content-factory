@@ -143,6 +143,10 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                     adapter.reserve_post = reserve_post
                 delivery = (store.retry_delivery(previous, at=clock()) if previous
                             else store.begin_delivery(slot, channel_id, at=clock()))
+                if (previous and channel.type == "ig" and isinstance(adapter, MetaPublisher)
+                        and previous.external_ids.get("container_hash") == fingerprint):
+                    # Only resume private staging for the same approved content and destination.
+                    checkpoint(Result(state=State.SUBMITTING, external_ids=previous.external_ids))
                 result = adapter.publish(delivery, slot, channel, media)
                 if result.state == State.SUBMITTING:
                     raise ValueError("publisher returned nonterminal submitting result")
@@ -157,6 +161,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                     result = Result(state=State.UNKNOWN, error=str(exc))
                     store.checkpoint(delivery, result)
                 else:
+                    if isinstance(adapter, MetaPublisher) and "containers" in delivery.external_ids:
+                        checkpoint(Result(state=State.SUBMITTING, external_ids={"container_hash": fingerprint}))
                     store.defer(delivery, at=clock() + timedelta(seconds=exc.retry_after), error=str(exc))
                     result = Result(state=State.DEFERRED, error=str(exc))
             except (PublisherError, ValueError, OSError) as exc:

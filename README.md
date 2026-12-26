@@ -118,7 +118,8 @@ an incomplete multi-request publication. Event records and checkpoints commit at
 - An interrupted `submitting` fence becomes `unknown` on the next tick.
 - `failed`, `unknown`, `accepted` and `published` deliveries are never automatically submitted again.
 - An explicit rate-limit rejection without public parts becomes `deferred` with a persisted `next_attempt_at`.
-  A due retry retains the unique fence, increments attempts, rechecks all policy and restages private uploads.
+  A due retry retains the unique fence, increments attempts, rechecks all policy and restages private uploads
+  except for matching IG containers.
   If earlier steps already produced public parts, the delivery stays `unknown` and is never replayed.
 - Tick reconciles `accepted`/`unknown` through read-only adapter hooks when it can identify the external job.
   Telegram lost responses and Meta responses without final IDs need manual verification. No ID is invented.
@@ -150,8 +151,11 @@ Telegram albums require 2-10 items; one item uses `sendPhoto`/`sendVideo`. Capti
 sent first as separate plain-text messages (split at 4096). Every message ID is recorded. Video dimensions and
 duration use stored metadata or local `ffprobe` when available. Remote media is not probed over the network.
 
-Meta video upload sessions and IG containers are checkpointed before proceeding. IG defaults to five polls at
-60-second intervals; exhaustion stops with `unknown`. FB video upload/finish returns `accepted`; reconciliation
+Meta video upload sessions and IG containers are checkpointed before proceeding. An IG container still in progress
+defers the delivery until a later tick, releasing the tick lock between polls. The next eligible tick
+resumes the same container only if the content and channel configuration still match. Each container
+gets up to five polls by default, at least 60 seconds apart. Exhaustion stops with `unknown`.
+FB video upload/finish returns `accepted`; reconciliation
 requires explicit publication status, rather than treating a merely processed video as published. IG Reel/Story
 uses one media item per slot; FB supports multiple stories and records each part. Meta URL-based photo/IG uploads
 need externally accessible publishing derivatives. This package does not expose local originals publicly.

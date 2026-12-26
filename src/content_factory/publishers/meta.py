@@ -1,15 +1,22 @@
-from pathlib import Path
-from contextlib import ExitStack
 import json
 import re
-import time
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from ..config import Channel
 from ..models import Asset, Delivery, Kind, Part, Result, Slot, State
-from .base import HttpPublisher, PublishRejected, UnknownResult, media_file, remote_url, validate_context
+from .base import (
+    HttpPublisher,
+    PublishDeferred,
+    PublishRejected,
+    UnknownResult,
+    media_file,
+    remote_url,
+    validate_context,
+)
 
 
 class MetaPublisher(HttpPublisher):
@@ -124,26 +131,33 @@ class MetaPublisher(HttpPublisher):
         return self.save(delivery, state=State.PUBLISHED, ids={"network": "facebook", "page_id": page, "post_id": post_id},
                          parts=[self.part(delivery, "post", post_id)])
 
-    def _wait_container(self, container_id: str) -> None:
-        for attempt in range(self.poll_attempts):
-            data = self._call("GET", container_id, params={"fields": "status_code,status"})
-            state = data.get("status_code")
-            if state == "FINISHED":
-                return
-            if state in ("ERROR", "EXPIRED"):
-                raise PublishRejected(f"Instagram container {state}")
-            if state != "IN_PROGRESS":
-                raise UnknownResult(f"unexpected Instagram container status {state!r}")
-            if attempt + 1 < self.poll_attempts:
-                time.sleep(self.poll_interval)
-        raise UnknownResult("Instagram container polling exhausted; verify before any new publication")
+    def _container(self, delivery: Delivery, ig_id: str, index: int, payload: dict) -> str:
+        # Containers are staged in order, with the carousel parent last.
+        ids = delivery.external_ids
+        containers = ids.get("containers", [])
+        if index < len(containers):
+            container_id = containers[index]
+            if index < ids.get("ready_count", 0):
+                return container_id
+        else:
+            container_id = self._id(self._call("POST", f"{ig_id}/media", data=payload))
+            self.save(delivery, ids={"network": "instagram", "ig_id": ig_id,
+                                     "containers": [*containers, container_id]})
 
-    def _container(self, delivery: Delivery, ig_id: str, payload: dict) -> str:
-        response = self._call("POST", f"{ig_id}/media", data=payload)
-        container_id = self._id(response)
-        self.save(delivery, ids={"network": "instagram", "ig_id": ig_id, "containers": delivery.external_ids.get("containers", []) + [container_id]})
-        self._wait_container(container_id)
-        return container_id
+        data = self._call("GET", container_id, params={"fields": "status_code,status"})
+        state = data.get("status_code")
+        if state == "FINISHED":
+            self.save(delivery, ids={"ready_count": index + 1, "poll_count": 0})
+            return container_id
+        if state in ("ERROR", "EXPIRED"):
+            raise PublishRejected(f"Instagram container {state}")
+        if state != "IN_PROGRESS":
+            raise UnknownResult(f"unexpected Instagram container status {state!r}")
+        polls = ids.get("poll_count", 0) + 1
+        if polls >= self.poll_attempts:
+            raise UnknownResult("Instagram container polling exhausted; verify before any new publication")
+        self.save(delivery, ids={"poll_count": polls})
+        raise PublishDeferred("Instagram container still processing", self.poll_interval)
 
     def _instagram(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
         if not 1 <= len(media) <= 10:
@@ -153,7 +167,7 @@ class MetaPublisher(HttpPublisher):
         if slot.kind == Kind.REEL and media[0].kind != "video":
             raise PublishRejected("Instagram reel requires a video")
         ig_id = channel.external_id
-        children = []
+        children: list[str] = []
         for asset in media:
             payload = {"video_url" if asset.kind == "video" else "image_url": remote_url(asset)}
             if len(media) > 1:
@@ -166,9 +180,9 @@ class MetaPublisher(HttpPublisher):
                     payload["media_type"] = "STORIES"
                 elif asset.kind == "video":
                     payload["media_type"] = "REELS"
-            children.append(self._container(delivery, ig_id, payload))
+            children.append(self._container(delivery, ig_id, len(children), payload))
         if len(children) > 1:
-            container_id = self._container(delivery, ig_id, {"media_type": "CAROUSEL",
+            container_id = self._container(delivery, ig_id, len(children), {"media_type": "CAROUSEL",
                                             "children": ",".join(children), "caption": slot.caption})
         else:
             container_id = children[0]

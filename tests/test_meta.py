@@ -1,12 +1,19 @@
 import json
+from datetime import timedelta
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
 
 from content_factory.models import Kind, State
-from content_factory.publishers.base import PolicyBlocked, PublishRejected, UnknownResult
+from content_factory.publishers.base import (
+    PolicyBlocked,
+    PublishDeferred,
+    PublishRejected,
+    UnknownResult,
+)
 from content_factory.publishers.meta import MetaPublisher
+from content_factory.scheduler import tick
 
 BASE = "https://graph.facebook.com/v25.0"
 UPLOAD = "https://rupload.facebook.com/video-upload/v25.0/v1"
@@ -109,7 +116,10 @@ def test_ig_single_media(respx_mock, client, delivery, slot, tenant, photo, vide
     create = respx_mock.post(BASE + "/account/media").respond(200, json={"id": "c1"})
     respx_mock.get(BASE + "/c1").mock(side_effect=[httpx.Response(200, json={"status_code": "IN_PROGRESS"}), httpx.Response(200, json={"status_code": "FINISHED"})])
     publish = respx_mock.post(BASE + "/account/media_publish").respond(200, json={"id": "m1"})
+    with pytest.raises(PublishDeferred):
+        adapter(client).publish(delivery, slot, channel, [asset])
     result = adapter(client).publish(delivery, slot, channel, [asset])
+    assert create.call_count == 1
     assert body(create).get("media_type") == expected_type
     assert body(publish)["creation_id"] == "c1"
     assert result.parts[0].external_id == "m1" and result.state == State.PUBLISHED
@@ -134,6 +144,9 @@ def test_ig_polling_failure(respx_mock, client, delivery, slot, tenant, photo, s
     channel = setup(slot, tenant, photo, network="ig")
     respx_mock.post(BASE + "/account/media").respond(200, json={"id": "c1"})
     respx_mock.get(BASE + "/c1").respond(200, json={"status_code": status})
+    if status == "IN_PROGRESS":
+        with pytest.raises(PublishDeferred):
+            adapter(client).publish(delivery, slot, channel, [photo])
     with pytest.raises(error):
         adapter(client).publish(delivery, slot, channel, [photo])
     assert not any(call.request.url.path.endswith("media_publish") for call in respx_mock.calls)
@@ -217,3 +230,68 @@ def test_video_story_retains_returned_post_id(respx_mock, client, delivery, slot
     result = adapter(client, checkpoint=checkpoints.append).publish(delivery, slot, channel, [video])
     assert [(p.kind, p.external_id) for p in result.parts] == [("video", "v1"), ("story", "story1")]
     assert checkpoints[-1].external_ids["video_post_ids"] == {"v1": "story1"}
+
+
+def test_ig_carousel_resumes_on_due_tick(respx_mock, store, client, slot, tenant, photo, video, now):
+    setup(slot, tenant, photo, video, network="ig")
+    store.register(tenant)
+    for asset in (photo, video):
+        store.add_asset(asset)
+    store.add_slot(slot)
+    create = respx_mock.post(BASE + "/account/media").mock(side_effect=[
+        httpx.Response(200, json={"id": key}) for key in ("first", "second", "parent")
+    ])
+    first = respx_mock.get(BASE + "/first").respond(200, json={"status_code": "FINISHED"})
+    second = respx_mock.get(BASE + "/second").mock(side_effect=[
+        httpx.Response(200, json={"status_code": state}) for state in ("IN_PROGRESS", "FINISHED")
+    ])
+    respx_mock.get(BASE + "/parent").respond(200, json={"status_code": "FINISHED"})
+    publish = respx_mock.post(BASE + "/account/media_publish").respond(200, json={"id": "m1"})
+
+    def run(seconds):
+        return tick(store, tenant, clock=lambda: now + timedelta(seconds=seconds), client=client,
+                    factory=lambda channel, session, gate, checkpoint: MetaPublisher(
+                        session, "", gate=gate, checkpoint=checkpoint))
+
+    assert run(0).deferred == 1
+    pending, = store.deliveries(tenant.slug)
+    assert pending.next_attempt_at == now + timedelta(seconds=60)
+    assert run(59).skipped == 1
+    assert second.call_count == 1 and not publish.called
+    assert run(60).published == 1
+    done, = store.deliveries(tenant.slug)
+    assert done.id == pending.id and done.attempts == 2
+    assert first.call_count == 1 and second.call_count == 2
+    assert create.call_count == 3 and body(create, 2)["children"] == "first,second"
+    assert publish.call_count == 1 and body(publish)["creation_id"] == "parent"
+
+
+@pytest.mark.parametrize("change", ["destination", "cancel", "exhaust"])
+def test_ig_pending_rechecks_context(respx_mock, store, client, slot, tenant, photo, now, change):
+    channel = setup(slot, tenant, photo, network="ig")
+    store.register(tenant)
+    store.add_asset(photo)
+    store.add_slot(slot)
+    create = respx_mock.post(BASE + "/account/media").respond(200, json={"id": "c1"})
+    poll = respx_mock.get(BASE + "/c1").respond(200, json={"status_code": "IN_PROGRESS"})
+
+    def run(seconds):
+        return tick(store, tenant, clock=lambda: now + timedelta(seconds=seconds), client=client,
+                    factory=lambda channel, session, gate, checkpoint: MetaPublisher(
+                        session, "", gate=gate, checkpoint=checkpoint, poll_attempts=2))
+
+    assert run(0).deferred == 1
+    if change == "destination":
+        channel.external_id = "other"
+        respx_mock.post(BASE + "/other/media").respond(200, json={"id": "c2"})
+        respx_mock.get(BASE + "/c2").respond(200, json={"status_code": "FINISHED"})
+        publish = respx_mock.post(BASE + "/other/media_publish").respond(200, json={"id": "m2"})
+        assert run(60).published == 1
+        assert body(publish)["creation_id"] == "c2" and poll.call_count == 1
+    elif change == "cancel":
+        store.cancel(tenant.slug, slot.id)
+        assert run(60).published == 0 and poll.call_count == 1
+    else:
+        assert run(60).unknown == 1
+        assert run(120).skipped == 1 and poll.call_count == 2
+    assert create.call_count == 1
