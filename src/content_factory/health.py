@@ -60,6 +60,7 @@ from .bot.outbox import FlushReport, Outbox
 from .bot.telegram_io import TelegramIO
 from .config import ShabbatLocation, Tenant
 from .models import SECRET_REF, ActivePublisher
+from .redact import redact
 from .storage import LockedError, Store, YOURHELP_TGCAMP, lock_is_held, migration_files, utc_text
 from .yourhelp_handoff import media_problems
 
@@ -84,7 +85,6 @@ SLOTS_SHOWN = 10                   # slots named in one message, newest first
 # The parts of a stored reason that mean "Shabbat holds it", from `shabbat.Verdict.reasons` and `planner`. A window that
 # cannot be computed (`shabbat_unknown`) is a fault, not a hold.
 SHABBAT_HOLD = ("shabbat_window", "shabbat_deadline", "blackout: sunset_shabbat")
-BOT_TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")  # no stored reason holds one; a message to a person must not either way
 # What a person reads. Russian on purpose: the reader is Pavel. Details after it are short English facts from the check.
 LABEL = {"db": "база фабрики", "ticks": "tick планировщика", "slots": "отправка постов по плану", "media": "файлы постов канала табора", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
 CONSEQUENCE = {
@@ -313,15 +313,17 @@ def _held(reason: str | None) -> bool:
 
 
 def _unsent(row: sqlite3.Row, tenant: Tenant, since: str) -> str | None:
-    """Why this due slot needs a person, None when it does not."""
+    """Why this due slot needs a person, None when it does not. Shabbat excuses only a post whose send never began: with a
+    delivery the factory had taken it, so its loss is reported whatever stopped it."""
+    begun = row["state"] is not None
     if row["state"] in ("failed", "unknown"):
         # No record of that state: a person closed the delivery (`delivery_resolved`), or it is an imported legacy receipt.
-        if (row["ended_at"] or "") < since or (row["state"] == "failed" and _held(row["ended_error"])):
+        if (row["ended_at"] or "") < since:
             return None
         return f"{row['state']}, {row['ended_error'] or 'no reason recorded'}"
     if row["missed"]:
         reason = row["reason"] or row["error"]
-        if (row["missed_at"] or "") < since or _held(reason):
+        if (row["missed_at"] or "") < since or (_held(reason) and not begun):
             return None
         if reason is None:  # no tick looked at it in time; one that did would have recorded the hold
             verdict = shabbat.check(datetime.fromisoformat(row["at"]), tenant.shabbat_locations)
@@ -330,7 +332,7 @@ def _unsent(row: sqlite3.Row, tenant: Tenant, since: str) -> str | None:
         return f"missed, {reason or 'no tick tried to send it in time'}"
     if row["fenced"]:
         return "waits for the recovery of its Postiz draft"
-    return None if _held(row["reason"]) else row["reason"]
+    return None if _held(row["reason"]) and not begun else row["reason"]
 
 
 def check_slots(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: datetime) -> CheckResult:
@@ -343,7 +345,7 @@ def check_slots(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
             if why is not None:
                 due = datetime.fromisoformat(row["at"]).strftime("%Y-%m-%d %H:%M")
                 problems.append(f"{tenant.slug}: slot {row['id']} of {due} UTC, channel {row['channel_id']}: "
-                                f"{BOT_TOKEN.sub('***', why)[:200]}")
+                                f"{redact(why)[:200]}")
                 subjects.append(f"{tenant.slug}/{row['id']}/{row['channel_id']}")
     if problems:
         rest = len(problems) - SLOTS_SHOWN

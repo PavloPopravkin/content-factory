@@ -449,9 +449,11 @@ def test_window_opening_during_a_request_gate_read_sends_nothing(respx_mock, sto
     # Quick until the fence is written: only the gate of the adapter's own request reads slowly.
     crossing_read(monkeypatch, moment, inside, "history", when=lambda s: bool(s.deliveries(tenant.slug)))
     report = tick(store, tenant, clock=lambda: moment[0], client=client)
-    assert report.failed == 1 and provider.call_count == 0
+    assert report.deferred == 1 and provider.call_count == 0
     [delivery] = store.deliveries(tenant.slug)
-    assert delivery.state == State.FAILED and "shabbat_window" in delivery.error
+    assert delivery.state == State.DEFERRED and "shabbat_window" in delivery.error
+    late = slot.at + timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+    assert tick(store, tenant, clock=lambda: late, client=client).missed == 1 and provider.call_count == 0
 
 
 def accepted_postiz_delivery(store, tenant, slot, monkeypatch, at):

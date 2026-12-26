@@ -1,5 +1,5 @@
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -8,8 +8,10 @@ import json
 import math
 import mimetypes
 from pathlib import Path
+import signal
 import socket
 import subprocess
+import threading
 import time
 from typing import Any, Protocol
 
@@ -17,8 +19,12 @@ import httpx
 
 from ..config import Channel
 from ..models import Asset, Delivery, Part, Result, Slot, State
+from ..redact import redact
 
 MAX_REDIRECTS = 3
+MIN_REQUEST_TIME = 30.0  # seconds; a request that starts with less would likely end `unknown`, so it does not start
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
+NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 
 
 class PublisherError(RuntimeError):
@@ -53,18 +59,54 @@ class Publisher(Protocol):
     def delete(self, part: Part) -> None: ...
 
 
+@contextmanager
+def hard_stop(deadline: float) -> Iterator[None]:
+    """Interrupt the network call inside at `deadline` (`time.monotonic`) with `httpx.ReadTimeout`.
+
+    An httpx timeout limits one connect, read or write, so a slow peer can stretch a request far past it. Keep the body to
+    network and files: the exception can come at any point. Only the main thread gets signals (`cf tick` runs there);
+    elsewhere the httpx timeouts remain."""
+    if deadline == math.inf or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum: int, frame: Any) -> None:
+        raise httpx.ReadTimeout("deadline of the whole send")
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(deadline - time.monotonic(), 0.001))
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 class HttpPublisher:
+    token = ""
+    deadline = math.inf  # `time.monotonic` when the current send must be over; an adapter with a limit sets it
+
     def __init__(self, client: httpx.Client, *, gate: Callable[[], None] = lambda: None,
                  checkpoint: Callable[[Result], None] = lambda result: None):
         self.client = client
         self.gate = gate
         self.checkpoint = checkpoint
 
+    def reason(self, why: object) -> str:
+        """The provider's own words for an error text. It can quote the media URL or the token back."""
+        if not why:
+            return ""
+        text = str(why).replace(self.token, "***") if self.token else str(why)
+        return f": {redact(text)[:200]}"  # cut last: half a token would not be recognised
+
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         self.gate()
-        kwargs.setdefault("timeout", 30.0)
+        left = self.deadline - time.monotonic()
+        if left < MIN_REQUEST_TIME:
+            raise PublishRejected("no time left in this send; the request was not made")
+        kwargs["timeout"] = min(kwargs.get("timeout", 30.0), left)
         try:
-            response = self.client.request(method, url, **kwargs)
+            with hard_stop(self.deadline):
+                response = self.client.request(method, url, **kwargs)
         except httpx.RequestError as exc:
             # Deliberately omit request URLs and bodies: Telegram URLs contain the bot token.
             raise UnknownResult(f"transport {type(exc).__name__}; verify externally before retry") from None
@@ -100,7 +142,7 @@ class HttpPublisher:
         if response.is_error:
             # Telegram says in `description` what it refused.
             why = body.get("description") if isinstance(body, dict) and body.get("ok") is False else None
-            raise PublishRejected(f"provider HTTP {response.status_code}" + (f": {str(why)[:200]}" if why else ""))
+            raise PublishRejected(f"provider HTTP {response.status_code}{self.reason(why)}")
         try:
             return response.json()
         except (ValueError, UnicodeError):
@@ -115,34 +157,37 @@ class HttpPublisher:
             hop = httpx.URL(url)
             for _ in range(MAX_REDIRECTS + 1):
                 self.gate()
+                if time.monotonic() > deadline:
+                    raise PublishRejected("media download took too long")
                 if hop.scheme != "https" or not hop.host or hop.userinfo:
                     raise PublishRejected("media download needs an https URL without credentials")
                 host = hop.raw_host.decode("ascii")
-                request = self.client.build_request(
-                    "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=30.0,
-                    headers={"Host": hop.netloc.decode("ascii"), "Accept-Encoding": "identity"},
-                    extensions={"sni_hostname": host})
-                response = self.client.send(request, stream=True, follow_redirects=False)
-                try:
-                    if response.has_redirect_location:
-                        hop = hop.join(response.headers["Location"])
-                        continue
-                    if response.status_code != 200:
-                        raise PublishRejected(f"media download HTTP {response.status_code}")
-                    size = 0
-                    with target.open("wb") as file:
-                        for chunk in response.iter_bytes(65536):
-                            size += len(chunk)
-                            if size > limit:
-                                raise PublishRejected(f"media download is over {limit // 1024 ** 2} MB")
-                            if time.monotonic() > deadline:
-                                raise PublishRejected("media download took too long")
-                            file.write(chunk)
-                    if not size:
-                        raise PublishRejected("media download is empty")
-                    return
-                finally:
-                    response.close()
+                with hard_stop(deadline):
+                    request = self.client.build_request(
+                        "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=30.0,
+                        headers={"Host": hop.netloc.decode("ascii"), "Accept-Encoding": "identity"},
+                        extensions={"sni_hostname": host})
+                    response = self.client.send(request, stream=True, follow_redirects=False)
+                    try:
+                        if response.has_redirect_location:
+                            hop = hop.join(response.headers["Location"])
+                            continue
+                        if response.status_code != 200:
+                            raise PublishRejected(f"media download HTTP {response.status_code}")
+                        size = 0
+                        with target.open("wb") as file:
+                            for chunk in response.iter_bytes(65536):
+                                size += len(chunk)
+                                if size > limit:
+                                    raise PublishRejected(f"media download is over {limit // 1024 ** 2} MB")
+                                if time.monotonic() > deadline:
+                                    raise PublishRejected("media download took too long")
+                                file.write(chunk)
+                        if not size:
+                            raise PublishRejected("media download is empty")
+                        return
+                    finally:
+                        response.close()
             raise PublishRejected("media download has too many redirects")
         except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
             raise PublishRejected(f"media download failed ({type(exc).__name__})") from None
@@ -184,10 +229,23 @@ def remote_url(asset: Asset) -> str:
     return str(url)
 
 
+def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """An IPv6 address that carries an IPv4 one leads to it (NAT64, 6to4, IPv4-mapped), so both must be public."""
+    if address.version == 6:
+        if address in NAT64_LOCAL:  # RFC 8215: never global, and where the IPv4 sits is the operator's choice
+            return False
+        inner = address.ipv4_mapped or address.sixtofour
+        if address in NAT64:
+            inner = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if inner is not None and not _is_public(inner):
+            return False
+    return address.is_global and not address.is_multicast
+
+
 def public_address(host: str, port: int) -> str:
     """An address of `host` to connect to, IPv4 first. One private address among its answers refuses the host."""
     found = [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
-    if not found or any(not a.is_global or a.is_multicast for a in found):
+    if not found or not all(map(_is_public, found)):
         raise PublishRejected("media host has no public address")
     return str(min(found, key=lambda a: a.version))
 

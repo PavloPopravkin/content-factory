@@ -492,6 +492,8 @@ def test_a_shabbat_hold_never_alarms_even_when_the_slot_ends_missed(live):
                                           ("shabbat_unknown, shabbat_error:error_internal", Status.FAIL)])
 @pytest.mark.parametrize("after_the_fence", [False, True])
 def test_only_a_real_shabbat_hold_is_silent(live, error, status, after_the_fence):
+    """After the fence nothing is a hold: a `failed` delivery is never sent again, so a person must hear of it."""
+    status = Status.FAIL if after_the_fence else status
     slot = plan(live)
     channel = slot.channel_ids[0]
     if after_the_fence:
@@ -500,6 +502,55 @@ def test_only_a_real_shabbat_hold_is_silent(live, error, status, after_the_fence
         stamped(live, lambda: live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id,
                                                details={"channel_id": channel, "error": error}))
     assert by_name(live.run())["slots"].status is status
+
+
+def test_a_window_that_opens_during_the_upload_fallback_is_reported_and_nothing_is_sent_after_it(
+        live, respx_mock, monkeypatch):
+    w, address = live.window(), "93.184.215.14"
+    monkeypatch.setattr("content_factory.publishers.base.socket.getaddrinfo",
+                        lambda host, port, **kwargs: [(2, 1, 6, "", (address, port))])
+    photo = Asset(tenant_slug=live.tenant.slug, source="https://media.test/a.jpg", kind="photo")
+    live.store.add_asset(photo)
+    slot = Slot(id="slot-a", tenant_slug=live.tenant.slug, at=w.start - 40 * MIN, kind="post", media_ids=[photo.id],
+                channel_ids=[live.tenant.channels[0].id], caption="slot-a")
+    live.store.add_slot(slot)
+    send = respx_mock.post(SEND.replace("sendMessage", "sendPhoto")).respond(
+        400, json={"ok": False, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"})
+
+    def download(request):
+        live.at(w.start + MIN)
+        return httpx.Response(200, content=b"x")
+    file = respx_mock.get(host=address).mock(side_effect=download)
+    result = minute(live, slot.at)
+    [delivery] = live.store.deliveries(slot.tenant_slug)
+    assert delivery.state == State.DEFERRED and send.call_count == file.call_count == 1
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "shabbat_window" in result.detail
+    late = max(live.clock.now, slot.at + timedelta(minutes=live.tenant.schedule.max_lateness_minutes)) + MIN
+    result = minute(live, late)
+    assert live.store.get_slot(slot.tenant_slug, slot.id).missed
+    assert result.status is Status.FAIL and "missed, " in result.detail
+    assert live.io.sent == []                                         # the alert itself waits for the end of the window
+    minute(live, w.end + MIN)
+    assert any("slot-a" in text for text in live.texts())
+    assert send.call_count == file.call_count == 1
+
+
+def test_a_rate_limited_post_that_the_window_then_holds_is_reported(live, respx_mock):
+    w = live.window()
+    plan(live, w.start - 2 * MIN)
+    respx_mock.post(SEND).respond(429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": 60}})
+    assert minute(live, w.start - 2 * MIN).status is Status.OK        # Telegram asked to wait, the tick will retry
+    result = minute(live, w.start + MIN)
+    assert result.status is Status.FAIL and "shabbat_window" in result.detail
+
+
+def test_a_stored_reason_with_a_media_url_is_shown_without_it(live):
+    slot = plan(live)
+    stamped(live, lambda: live.store.checkpoint(live.store.begin_delivery(slot, slot.channel_ids[0], at=WED), Result(
+        state=State.FAILED, error="provider HTTP 400: Bad Request: https://media.test/a.jpg?key=hidden")))
+    result = by_name(live.run())["slots"]
+    assert result.status is Status.FAIL and "provider HTTP 400: Bad Request: ***" in result.detail
+    assert "media.test" not in " ".join([result.detail, *live.texts()])
 
 
 def test_a_reason_older_than_the_deferral_or_the_new_slot_time_is_not_reported(live):

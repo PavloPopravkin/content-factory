@@ -635,9 +635,17 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                     continue
                 uncertain = (getattr(exc, "uncertain", False) or bool(delivery.external_ids)
                              or bool(store.parts(tenant.slug, delivery.id)))
-                state = State.UNKNOWN if uncertain else State.FAILED
-                store.checkpoint(delivery, Result(state=state, error=str(exc)))
-                result = Result(state=state, error=str(exc))
+                if isinstance(exc, PolicyBlocked) and not uncertain:
+                    # The gate stopped the send and nothing public came before it: the same as a refusal before the fence.
+                    # The next tick asks the gate again, `missed` ends it. Health reports it: the send had begun.
+                    store.event(tenant.slug, "publish_blocked", slot_id=slot.id, delivery_id=delivery.id,
+                                details={"channel_id": channel_id, "error": str(exc)})
+                    store.defer(delivery, at=clock(), error=str(exc))
+                    result = Result(state=State.DEFERRED, error=str(exc))
+                else:
+                    state = State.UNKNOWN if uncertain else State.FAILED
+                    store.checkpoint(delivery, Result(state=state, error=str(exc)))
+                    result = Result(state=state, error=str(exc))
             except Exception:
                 if delivery is not None:
                     store.checkpoint(delivery, Result(state=State.UNKNOWN, error="unexpected publisher failure"))

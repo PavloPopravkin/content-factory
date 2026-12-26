@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 import json
+import math
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -12,8 +13,9 @@ from ..config import Channel
 from ..models import Asset, Delivery, Part, Result, Slot, State
 from .base import HttpPublisher, PublishRejected, UnknownResult, media_file, validate_context, video_metadata
 
-UPLOAD_TIMEOUT = 300.0  # seconds; Telegram answers after it has processed the file. The tick unit allows 480 s in all
+UPLOAD_TIMEOUT = 300.0  # seconds; Telegram answers after it has processed the file
 DOWNLOAD_TIMEOUT = 120.0  # seconds for all files of one post
+SEND_LIMIT = 420.0  # seconds for one `publish`, every request in it included; systemd kills the tick at 480 s
 # Telegram answered 400 because it could not take a file by its URL: nothing was posted, and an upload may still pass.
 URL_REFUSED = re.compile(r"(?:provider HTTP|Telegram error) 400: .*(?:failed to get HTTP URL content"
                          r"|wrong file identifier/HTTP URL specified|wrong type of the web page content"
@@ -29,6 +31,7 @@ def _is_url(asset: Asset) -> bool:
 class TelegramPublisher(HttpPublisher):
     def __init__(self, client: httpx.Client, token: str, chat_id: str, *, base_url: str = "https://api.telegram.org", **kwargs: Any) -> None:
         super().__init__(client, **kwargs)
+        self.token = token
         self.base = f"{base_url.rstrip('/')}/bot{token}"
         self.chat_id = chat_id
 
@@ -37,8 +40,7 @@ class TelegramPublisher(HttpPublisher):
         if not isinstance(data, dict) or "ok" not in data:
             raise UnknownResult("Telegram response missing ok")
         if not data["ok"]:
-            why = data.get("description")
-            raise PublishRejected(f"Telegram error {data.get('error_code', 'unknown')}" + (f": {str(why)[:200]}" if why else ""))
+            raise PublishRejected(f"Telegram error {data.get('error_code', 'unknown')}{self.reason(data.get('description'))}")
         if "result" not in data:
             raise UnknownResult("Telegram response missing result")
         return data["result"]
@@ -90,7 +92,7 @@ class TelegramPublisher(HttpPublisher):
     def _downloaded(self, stack: ExitStack, media: list[Asset]) -> list[Asset]:
         """The same media with every URL fetched into a temporary directory that `stack` removes."""
         folder = Path(stack.enter_context(TemporaryDirectory(prefix="cf-telegram-")))
-        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+        deadline = min(time.monotonic() + DOWNLOAD_TIMEOUT, self.deadline)
         local = []
         for i, asset in enumerate(media):
             if _is_url(asset):
@@ -104,6 +106,7 @@ class TelegramPublisher(HttpPublisher):
 
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
         validate_context(delivery, slot, channel, media)
+        self.deadline = time.monotonic() + SEND_LIMIT
         if len(media) > 10:
             raise PublishRejected("Telegram album requires 2-10 items")
         # Validate files before sending a separate long caption.
@@ -147,4 +150,5 @@ class TelegramPublisher(HttpPublisher):
                       error="Telegram needs manual channel-history verification; never resend automatically")
 
     def delete(self, part: Part) -> None:
+        self.deadline = math.inf  # the limit belongs to one `publish`
         self._call("deleteMessage", json={"chat_id": self.chat_id, "message_id": part.external_id})

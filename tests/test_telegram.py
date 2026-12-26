@@ -1,11 +1,15 @@
 import json
+from pathlib import Path
+import re
+import signal
+import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from content_factory.models import State
-from content_factory.publishers.base import PolicyBlocked, PublishRejected, UnknownResult
+from content_factory.publishers.base import PolicyBlocked, PublishRejected, UnknownResult, public_address
 from content_factory.publishers.telegram import TelegramPublisher
 from content_factory.scheduler import tick
 
@@ -286,6 +290,125 @@ def test_a_gate_that_closes_during_the_recovery_stops_it(respx_mock, client, del
     with pytest.raises(PolicyBlocked):
         TelegramPublisher(client, "test-token", "chat", gate=gate).publish(delivery, slot, setup(slot, tenant, photo), [photo])
     assert len(respx_mock.calls) == sent
+
+
+# --- the time of one send ----------------------------------------------------------------------------------------
+
+def test_the_slowest_send_ends_a_minute_before_systemd_kills_the_tick(respx_mock, client, delivery, slot, tenant, photo, dns,
+                                                                     monkeypatch):
+    """Every request takes all the time it is given, the download almost all of its own."""
+    clock = [0.0]
+    for module in ("base", "telegram"):
+        monkeypatch.setattr(f"content_factory.publishers.{module}.time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def taking(seconds, answer):
+        def respond(request):
+            clock[0] += seconds or request.extensions["timeout"]["read"]
+            if isinstance(answer, Exception):
+                raise answer
+            return httpx.Response(answer[0], **answer[1])
+        return respond
+    text = respx_mock.post(BASE + "/sendMessage").mock(
+        side_effect=taking(None, (200, {"json": {"ok": True, "result": {"message_id": 1}}})))
+    answers = [taking(None, (400, {"json": REFUSED})), taking(None, httpx.ReadTimeout("lost"))]
+    media = respx_mock.post(BASE + "/sendPhoto").mock(side_effect=lambda request: answers.pop(0)(request))
+    respx_mock.get(host=PUBLIC).mock(side_effect=taking(110, (200, {"content": b"x"})))
+    slot.caption = "x" * (2 * 4096 + 1)
+    with pytest.raises(UnknownResult):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
+    assert text.call_count == 3 and media.call_count == 2
+    unit = (Path(__file__).parents[1] / "deploy/yourhelp/cf-yourhelp-tick.service").read_text(encoding="utf-8")
+    assert clock[0] <= int(re.search(r"^TimeoutStartSec=(\d+)s$", unit, re.MULTILINE)[1]) - 60
+
+
+def test_a_request_that_outlasts_the_send_is_cut_and_stays_unknown(respx_mock, store, tenant, slot, now, client, monkeypatch):
+    """httpx limits each read, not the request: only the hard stop ends an answer that keeps trickling."""
+    monkeypatch.setattr("content_factory.publishers.telegram.SEND_LIMIT", 1.5, raising=False)
+    monkeypatch.setattr("content_factory.publishers.base.MIN_REQUEST_TIME", 0, raising=False)
+    tenant.channels[0].publisher = "telegram"
+    monkeypatch.setenv(tenant.channels[0].secret_ref, "test-token")
+    store.add_slot(slot)
+
+    def trickle(request):
+        started = time.monotonic()
+        try:
+            time.sleep(6)
+        finally:
+            took.append(time.monotonic() - started)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+    took = []
+    route = respx_mock.post(BASE + "/sendMessage").mock(side_effect=trickle)
+    handler = signal.getsignal(signal.SIGALRM)
+    assert tick(store, tenant, clock=lambda: now, client=client).unknown == 1
+    assert took[0] < 5
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0) and signal.getsignal(signal.SIGALRM) == handler
+    tick(store, tenant, clock=lambda: now, client=client)
+    assert route.call_count == 1 and store.deliveries(tenant.slug)[0].state == State.UNKNOWN
+
+
+def test_a_download_that_trickles_is_cut_and_nothing_is_uploaded(respx_mock, client, delivery, slot, tenant, photo, dns,
+                                                                 monkeypatch):
+    monkeypatch.setattr("content_factory.publishers.telegram.DOWNLOAD_TIMEOUT", 0.3)
+    route = respx_mock.post(BASE + "/sendPhoto").respond(400, json=REFUSED)
+
+    def trickle(request):
+        time.sleep(3)
+        return httpx.Response(200, content=b"x")
+    respx_mock.get(host=PUBLIC).mock(side_effect=trickle)
+    started = time.monotonic()
+    with pytest.raises(PublishRejected, match="media download"):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
+    assert time.monotonic() - started < 2.5 and route.call_count == 1
+
+
+def test_a_request_without_time_left_is_not_made(respx_mock, client, delivery, slot, tenant, monkeypatch):
+    monkeypatch.setattr("content_factory.publishers.telegram.SEND_LIMIT", 10, raising=False)
+    with pytest.raises(PublishRejected, match="was not made"):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant), [])
+    assert len(respx_mock.calls) == 0
+
+
+# --- what a stored error may hold, and where a download may go ------------------------------------------------------
+
+@pytest.mark.parametrize("status", [400, 200])
+@pytest.mark.parametrize("description,kept", [
+    ('Bad Request: failed to get HTTP URL content "https://media.test/photo.jpg?key=hidden" test-token',
+     "failed to get HTTP URL content"),
+    ("Bad Request: " + "x" * 160 + " HTTPS://media.test/photo.jpg?key=hidden", "Bad Request"),  # cut inside the URL before
+    ("Bad Request: " + "x" * 160 + " 1234567890:hidden-AbCdEfGhIjKlMnOpQrStUvWx", "Bad Request"),
+])
+def test_the_stored_error_holds_no_url_and_no_token(respx_mock, store, tenant, slot, photo, now, client, monkeypatch, dns,
+                                                    status, description, kept):
+    dns["media.test"] = ["10.0.0.5"]
+    tenant.channels[0].publisher = "telegram"
+    monkeypatch.setenv(tenant.channels[0].secret_ref, "test-token")
+    respx_mock.post(BASE + "/sendPhoto").respond(status, json={**REFUSED, "description": description})
+    store.add_asset(photo)
+    slot.media_ids = [photo.id]
+    store.add_slot(slot)
+    lines = []
+    tick(store, tenant, clock=lambda: now, client=client, emit=lines.append)
+    [delivery] = store.deliveries(tenant.slug)
+    assert delivery.state == State.FAILED and kept in delivery.error
+    stored = " ".join([delivery.error, *lines, *(row[0] for row in store.db.execute(
+        "SELECT details FROM event_log WHERE delivery_id=?", (delivery.id,)))])
+    assert not re.search("media.test|hidden|test-token|1234567890", stored, re.IGNORECASE)
+
+
+@pytest.mark.parametrize("address,public", [
+    ("64:ff9b::a00:5", False), ("64:ff9b::7f00:1", False), ("64:ff9b::a9fe:a9fe", False),       # NAT64
+    ("64:ff9b:1::a00:5", False), ("64:ff9b:1:a00:0:500::", False),                              # local NAT64
+    ("2002:a00:5::1", False), ("2002:a9fe:a9fe::1", False),                                     # 6to4
+    ("::ffff:10.0.0.5", False), ("::ffff:127.0.0.1", False),                                    # IPv4-mapped
+    ("64:ff9b::5db8:d70e", True), ("2606:4700::1111", True), (PUBLIC, True),
+])
+def test_an_ipv6_address_is_as_public_as_the_ipv4_inside_it(dns, address, public):
+    dns["media.test"] = [address]
+    if public:
+        assert public_address("media.test", 443) == address
+    else:
+        with pytest.raises(PublishRejected, match="no public address"):
+            public_address("media.test", 443)
 
 
 def test_gate_before_every_call(respx_mock, client, delivery, slot, tenant, photo):
