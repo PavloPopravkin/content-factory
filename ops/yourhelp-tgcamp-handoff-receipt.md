@@ -142,7 +142,7 @@ export CF_TENANTS_ROOT=<рабочий каталог тенантов на /sec
 7. **Издатель, пока владелец legacy.**
    - В рабочей копии `$CF_TENANTS_ROOT/yourhelp/tenant.yaml` на `/secure` у `yourhelp-tgcamp` поставить `publisher: telegram`, `external_id` (ID канала, как `TG_CAMP` у legacy) и `secret_ref` (имя переменной). Токен того же бота лежит под этим именем в `tick.env`. Репозиторный `tenant.yaml` остаётся `dry`.
    - `cf tenant validate "$CF_TENANTS_ROOT/yourhelp/tenant.yaml"`, затем `deploy/yourhelp/README.md`, "До включения", пункты 5 и 6: скопировать юниты и сделать один ручной тик. Тик переносит настройку в базу. Таймеры пока не включать.
-   - Проверка токена и канала без сети (root). Передача их не проверяет, а тик без токена даёт код 0 и пост не шлёт. Тревогу `slots` даст health, но уже после времени слота. Скрипт А ниже печатает только "равно", "отличается", "есть", "нет". Любой код, кроме 0: передачу не делать.
+   - Проверка токена и канала без сети (root). Передача их не проверяет, а тик без токена даёт код 0 и пост не шлёт. Тревогу `slots` даст health, но уже после времени слота. Скрипт А ниже печатает только "равно", "отличается", "есть", "нет". Любой код, кроме 0: передачу не делать. `TG_BOT_TOKEN` в кроне или `/etc/environment`: legacy берёт его раньше `.env`, строку убрать.
    - Передача на `factory` отказывает до записи, если в базе `dry`, пустой `external_id` или пустой `secret_ref`. Откат на legacy этой проверки не делает.
 8. **Таймеры и health до передачи.** Включить оба таймера по `deploy/yourhelp/README.md`, "До включения", пункт 7. Юниты уже стоят с шага 7. Передача работающий тик не проверяет: без него пост не отправит никто.
    - `systemctl is-active cf-yourhelp-tick.timer cf-yourhelp-health.timer` печатает `active` дважды.
@@ -180,8 +180,9 @@ export CF_TENANTS_ROOT=<рабочий каталог тенантов на /sec
 Скрипт А, шаг 7: издатель, канал и токен, от root, без сети.
 
 ```bash
-sudo -n python3 -I - "$CF_DB" "$L" /secure/automation/content-factory/yourhelp/tick.env <<'PY'
-import ast, hashlib, json, sqlite3, sys
+sudo -n python3 -I - "$CF_DB" "$L" /secure/automation/content-factory/yourhelp/tick.env \
+  /var/spool/cron/crontabs/root /etc/crontab /etc/environment /etc/cron.d <<'PY'
+import ast, hashlib, json, re, sqlite3, sys
 from pathlib import Path
 
 def env(path):  # как load_env в legacy: действует первое присваивание
@@ -193,6 +194,11 @@ def env(path):  # как load_env в legacy: действует первое п�
                 repeated.add(key.strip())
             values.setdefault(key.strip(), value.strip().strip('"').strip("'"))
     return values, repeated
+
+def sets_token(path):  # значение из окружения legacy ставит выше .env; нет файла: ошибка, передачу не делать
+    files = [file for file in path.iterdir() if file.is_file()] if path.is_dir() else [path]
+    return any(re.search(r"""(?<!\w)TG_BOT_TOKEN["']?\s*=""", line) for file in files
+               for line in file.read_text(errors="replace").splitlines() if not line.lstrip().startswith("#"))
 
 root = Path(sys.argv[2])
 (tick, tick_repeated), (legacy, legacy_repeated) = env(sys.argv[3]), env(root / ".env")
@@ -209,7 +215,8 @@ checks = [("издатель telegram", config["publisher"] == "telegram", "ес
           ("переменная из secret_ref в tick.env", bool(mine), "есть", "нет"),
           ("повтор токена в .env legacy", "TG_BOT_TOKEN" not in legacy_repeated, "нет", "есть"),
           ("повтор токена в tick.env", config["secret_ref"] not in tick_repeated, "нет", "есть"),
-          ("sha256 токена и токена legacy", bool(token) and sha(mine) == sha(token), "равно", "отличается")]
+          ("sha256 токена и токена legacy", bool(token) and sha(mine) == sha(token), "равно", "отличается"),
+          *((f"TG_BOT_TOKEN в {path}", not sets_token(Path(path)), "нет", "есть") for path in sys.argv[4:])]
 for name, good, yes, no in checks:
     print(f"{name}: {yes if good else no}")
 sys.exit(not all(good for _, good, *_ in checks))
@@ -280,42 +287,55 @@ chmod -R go-w,a+rX "$KEEP"; echo "оба набора совпали с табл
 SH
 ```
 
-Скрипт Д, шаг 10: живые процессы legacy, запущенные до патча, от root, только чтение. Печатает PID и имя скрипта.
+Скрипт Д, шаг 10: живые процессы, запущенные до патча и связанные с каталогом legacy, от root, только чтение. Попадание: в каталог ведёт рабочий каталог процесса, слово его команды или значение в его окружении. Вид программы не важен. Печатает PID и имя программы, команду и окружение не печатает.
 
 ```bash
 sudo -n python3 -I - "$L" "$KEEP/installed" /proc <<'PY'
 import os, re, sys
 from pathlib import Path
 
-root, proc = os.path.realpath(sys.argv[1]), Path(sys.argv[3])
+roots, proc = {os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[1])}, Path(sys.argv[3])
 boot, patched = Path(sys.argv[2]).read_text().split()[:2]  # нет отметки шага 6: ошибка, передачу не делать
 same_boot = boot == (proc / "sys/kernel/random/boot_id").read_text().strip()
-scripts = {os.path.realpath(f"{root}/{name}"): name for name in ("slots.py", "autopost.py", "post-adhoc.py")}
+
+def stat(pid):  # имя программы, PID родителя, старт в секундах от загрузки сервера
+    name, rest = (proc / pid / "stat").read_text(errors="replace").split("(", 1)[1].rsplit(")", 1)
+    return name, rest.split()[1], int(rest.split()[19]) / os.sysconf("SC_CLK_TCK")
+
+def inside(path):
+    places = os.path.normpath(path), os.path.realpath(path)
+    return any(f"{place}/".startswith(f"{root}/") for place in places for root in roots)
+
+mine, pid = set(), str(os.getpid())
+while (proc / pid).is_dir():  # сам скрипт и его предки: оболочка оператора может стоять в каталоге
+    mine.add(pid)
+    pid = stat(pid)[1]
 old = []
 for entry in proc.iterdir():
-    if not entry.name.isdigit():
+    if not entry.name.isdigit() or entry.name in mine or not same_boot:
         continue
     try:
-        # Обёртки (flock, sudo, sh -c "cd ... && python3 slots.py") несут имя скрипта внутри своих аргументов.
-        words = set(re.split(r"[\s\0;&|()<>=\"']+", os.fsdecode((entry / "cmdline").read_bytes()))) - {""}
-        named = {word for word in words if os.path.basename(word) in scripts.values()}
-        if not named:
+        name, _, started = stat(entry.name)
+        if started > float(patched):
             continue
         cwd = os.readlink(entry / "cwd")
-        started = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+        words = os.fsdecode((entry / "cmdline").read_bytes() + b"\0" + (entry / "environ").read_bytes())
     except (FileNotFoundError, ProcessLookupError):
         continue  # процесс уже завершился
-    places = {cwd, *(os.path.join(cwd, word) for word in words)}
-    found = {scripts.get(os.path.realpath(os.path.join(place, word))) for place in places for word in named} - {None}
-    if found and same_boot and started <= float(patched):
-        old.append(f"{entry.name} {' '.join(sorted(found))}")
+    except OSError as error:
+        old.append(f"{entry.name} не прочитан: {type(error).__name__}")
+        continue
+    # Путь бывает внутри слова: sh -c "cd ... && python3 -m slots", PYTHONPATH=/a:/b.
+    if any(inside(os.path.join(cwd, word)) for word in {"", *re.split(r"[\s\0;&|()<>=:,\"'`]+", words)}):
+        old.append(f"{entry.name} {name}")
 print("\n".join(old) or "процессов со старым кодом нет")
 sys.exit(bool(old))
 PY
 ```
 
 - Код 0: можно передавать. Есть PID: подождать минуту и повторить скрипт, процесс не убивать: он может быть посреди отправки.
-- Другая ошибка или нет `$KEEP/installed`: передачу не делать. Обёртка, запущенная до патча, тоже считается, даже если скрипт в ней ещё не начался.
+- Известные ложные попадания: `tail`, редактор, оболочка в этом каталоге, а также всё, что запущено из неё или с `CF_YOURHELP_HANDOFF_CONFIG` в окружении. Дождаться конца или закрыть штатно, не убивать: процесс может быть посреди отправки.
+- "не прочитан", другая ошибка или нет `$KEEP/installed`: передачу не делать. Обёртка, запущенная до патча, тоже считается, даже если скрипт в ней ещё не начался.
 
 ### Однокомандный откат
 

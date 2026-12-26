@@ -272,11 +272,11 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
             if not reason and now - at > limit:
                 reason = "expired_for_reconciliation"
             if not reason:
-                if at > slot.at:
-                    raise ValueError(f"{source} tgcamp pending slot {ident}: time differs across plans at the handoff. "
-                                     f"{TIME_WAY_OUT}")
                 state = "due" if at <= now else "future"
-                raise ValueError(f"{source} tgcamp pending {state} slot {ident} at {timestamp} must be resolved first")
+                problem = f"{source} tgcamp pending {state} slot {ident} at {timestamp} must be resolved first"
+                if len({row[1] for row in candidates}) > 1:
+                    problem += f". {ident}: time differs across the plans. {TIME_WAY_OUT}"
+                raise ValueError(problem)
             held.append({"slot_id": ident, "source": source, "at": timestamp, "reason": reason})
     return held, unmatched, shared
 

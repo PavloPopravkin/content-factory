@@ -1524,7 +1524,7 @@ def test_command_reports_and_audits_later_slots_known_to_one_side(rehearsal, exp
 
 
 @pytest.mark.parametrize("expected,owner", [(FACTORY, LEGACY), (LEGACY, FACTORY)])
-@pytest.mark.parametrize("position", ["later in both", "before the boundary in the plan"])
+@pytest.mark.parametrize("position", ["later in both", "before the boundary in the plan", "before the boundary in SQLite"])
 @pytest.mark.parametrize("way_out", ["move back", "cancel"])
 def test_a_slot_moved_in_one_plan_blocks_the_handoff_in_either_direction(rehearsal, expected, owner, position, way_out):
     clock, tenant, root, target, _, _, selected, final = rehearsal
@@ -1532,11 +1532,12 @@ def test_a_slot_moved_in_one_plan_blocks_the_handoff_in_either_direction(rehears
         assert run_handoff(target, root, selected).exit_code == 0
         write_json(root / "slots-state.json", {selected.caption: {"result": {"tgcamp": "receipt"}}})
         clock.at, selected = selected.at, final
-    planned_at = selected.at + timedelta(minutes=5 if position == "later in both" else -5)
+    planned_at = selected.at + timedelta(minutes=-5 if position == "before the boundary in the plan" else 5)
+    moved_to = selected.at + timedelta(minutes=-5 if position == "before the boundary in SQLite" else 10)
     slot, item = scheduled("moved-slot", planned_at)
     with Store(target) as store:
         store.add_slot(slot)
-        store.revise(tenant.slug, slot.id, caption=None, at=selected.at + timedelta(minutes=10))
+        store.revise(tenant.slug, slot.id, caption=None, at=moved_to)
     plan = root / "slots.json"
     write_json(plan, [*json.loads(plan.read_text()), item])
     before = db_dump(target)
@@ -1551,8 +1552,9 @@ def test_a_slot_moved_in_one_plan_blocks_the_handoff_in_either_direction(rehears
         else:
             store.revise(tenant.slug, slot.id, caption=None, at=planned_at)
     result = run_handoff(target, root, selected, expected=expected, owner=owner)
-    if way_out == "move back" and position != "later in both":  # agreed again, but now it is the next slot to resolve
+    if way_out == "move back" and planned_at < selected.at:  # agreed again, but now it is the next slot to resolve
         assert result.exit_code == 1 and "must be resolved first" in result.output, result.output
+        assert "time" not in result.output and "cf slot move" not in result.output, result.output
     else:
         assert result.exit_code == 0, result.output
 
@@ -2430,17 +2432,57 @@ def test_receipt_release_block_stops_with_an_error(operator, tmp_path, fault):
     (["TG_BOT_TOKEN=one", "TG_BOT_TOKEN=two"], ["CF_HANDOFF_FIXTURE_TOKEN=one"], "повтор токена в .env legacy: есть"),
     (["TG_BOT_TOKEN=one"], ["CF_HANDOFF_FIXTURE_TOKEN=one"] * 2, "повтор токена в tick.env: есть"),
 ])
-def test_receipt_token_check_reads_the_token_as_legacy_does(rehearsal, operator, tmp_path, legacy, tick, fault):
+def test_receipt_token_check_reads_the_token_as_legacy_does(token_check, legacy, tick, fault):
+    result, words = token_check(legacy, tick)
+    assert result.returncode == (fault is not None) and not result.stderr, (result.stdout, result.stderr)
+    assert fault is None or fault in words, words
+    assert "one" not in words and "two" not in words
+
+
+@pytest.fixture
+def token_check(rehearsal, operator, tmp_path):
+    """Script А over synthetic files: its result and its output without the temporary path."""
     _, _, root, target, *_ = rehearsal
     with closing(sqlite3.connect(target)) as db, db:
         db.execute("UPDATE channel SET active_publisher=? WHERE id=?", (LEGACY, TARGET))
     (root / "slots.py").write_text('TG_CAMP = "-1000000000001"\n', encoding="utf-8")
-    (root / ".env").write_text("\n".join(["OTHER=1", "OTHER=2", *legacy]), encoding="utf-8")
-    (tmp_path / "tick.env").write_text("\n".join(tick), encoding="utf-8")
-    result = operator(receipt_block("Скрипт А, шаг 7"), replace=[(TICK_ENV, tmp_path / "tick.env")], CF_DB=target, L=root)
-    assert result.returncode == (fault is not None) and not result.stderr, (result.stdout, result.stderr)
-    assert fault is None or fault in result.stdout, result.stdout
-    assert "one" not in result.stdout and "two" not in result.stdout
+
+    def run(legacy, tick, cron=()):
+        (root / ".env").write_text("\n".join(["OTHER=1", "OTHER=2", *legacy]), encoding="utf-8")
+        (tmp_path / "tick.env").write_text("\n".join(tick), encoding="utf-8")
+        for name, line in {"cron/crontab-root": "", "etc/crontab": "", "etc/environment": "PATH=/usr/bin",
+                           "etc/cron.d/other": "", **dict(cron)}.items():
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            if line is not None:
+                (tmp_path / name).write_text(f"MAILTO=nobody\n{line}\n", encoding="utf-8")
+        result = operator(receipt_block("Скрипт А, шаг 7"), CF_DB=target, L=root, replace=[
+            (TICK_ENV, tmp_path / "tick.env"), ("/var/spool/cron/crontabs/root", tmp_path / "cron/crontab-root"),
+            (" /etc/", f" {tmp_path}/etc/")])
+        return result, result.stdout.replace(str(tmp_path), "")
+
+    return run
+
+
+@pytest.mark.parametrize(("name", "line", "found"), [
+    ("cron/crontab-root", "TG_BOT_TOKEN=one", True), ("cron/crontab-root", "\"TG_BOT_TOKEN\" = 'one'", True),
+    ("cron/crontab-root", "*/10 * * * * cd /srv && TG_BOT_TOKEN=one python3 slots.py", True),
+    ("etc/crontab", "TG_BOT_TOKEN=two", True), ("etc/environment", "export TG_BOT_TOKEN=two", True),
+    ("etc/cron.d/legacy", "TG_BOT_TOKEN=two", True),
+    ("etc/crontab", " # TG_BOT_TOKEN=two", False), ("etc/cron.d/legacy", "OTHER_TG_BOT_TOKEN=two", False),
+])
+def test_receipt_token_check_refuses_a_token_from_the_cron_environment(token_check, name, line, found):
+    result, words = token_check(["TG_BOT_TOKEN=one"], ["CF_HANDOFF_FIXTURE_TOKEN=one"], {name: line})
+    assert result.returncode == found and not result.stderr, (result.stdout, result.stderr)
+    source = "/etc/cron.d" if "cron.d" in name else f"/{name}"
+    assert [row for row in words.splitlines() if row.startswith("TG_BOT_TOKEN в ")] == [
+        f"TG_BOT_TOKEN в {path}: {'есть' if found and path == source else 'нет'}"
+        for path in ("/cron/crontab-root", "/etc/crontab", "/etc/environment", "/etc/cron.d")]
+    assert "one" not in words and "two" not in words
+
+
+def test_receipt_token_check_stops_without_the_root_crontab(token_check):
+    result, _ = token_check(["TG_BOT_TOKEN=one"], ["CF_HANDOFF_FIXTURE_TOKEN=one"], {"cron/crontab-root": None})
+    assert result.returncode != 0 and "crontab-root" in result.stderr, (result.stdout, result.stderr)
 
 
 @pytest.fixture
@@ -2464,68 +2506,121 @@ def patched(operator, tmp_path):
         result = operator(receipt_block("6. **Патч legacy (root)"), L=root, KEEP=keep)
         assert result.returncode == 0, (result.stdout, result.stderr)
 
-    def gate():
-        return operator(receipt_block("Скрипт Д, шаг 10"), replace=[(" /proc <<", f" {proc} <<")], L=root, KEEP=keep)
+    def gate(*, given=root, before="", stubs=()):
+        return operator(before + receipt_block("Скрипт Д, шаг 10"), replace=[(" /proc <<", f" {proc} <<")], stubs=stubs,
+                        L=given, KEEP=keep)
 
-    return SimpleNamespace(root=root, keep=keep, proc=proc, install=install, gate=gate)
+    def process(argv=("python3",), cwd="/", env=None, started=1):
+        """A synthetic /proc/4242; {root} stands for the legacy directory and {link} for a symlink to it."""
+        fill = {"root": root, "link": tmp_path / "link"}
+        entry = proc / "4242"
+        shutil.rmtree(entry, ignore_errors=True)
+        entry.mkdir()
+        rows = [f"{key}={value}" for key, value in {"TG_BOT_TOKEN": "synthetic-secret", **(env or {})}.items()]
+        for name, values in (("cmdline", [*argv, "--token=synthetic-secret"]), ("environ", rows)):
+            (entry / name).write_bytes(b"".join(value.format(**fill).encode() + b"\0" for value in values))
+        (entry / "cwd").symlink_to(cwd.format(**fill))
+        (entry / "stat").write_text(f"4242 (a) name) S {' '.join(['0'] * 18)} {started} 0 0\n")
+        return entry
+
+    (tmp_path / "link").symlink_to(root)
+    return SimpleNamespace(root=root, keep=keep, proc=proc, install=install, gate=gate, process=process)
 
 
-def test_receipt_gate_finds_a_live_process_started_before_the_patch(patched):
-    old = subprocess.Popen([sys.executable, "-I", "slots.py"], cwd=patched.root)
-    (patched.proc / str(old.pid)).symlink_to(f"/proc/{old.pid}")
+CLEAR = (0, "процессов со старым кодом нет\n")
+
+
+@pytest.mark.parametrize(("argv", "inside", "path"), [
+    (["-I", "slots.py"], True, False), (["-m", "slots"], True, False), (["-m", "slots"], False, True)])
+def test_receipt_gate_finds_a_live_process_started_before_the_patch(patched, tmp_path, argv, inside, path):
+    def start():
+        process = subprocess.Popen([sys.executable, *argv], cwd=patched.root if inside else tmp_path,
+                                   env={"PYTHONPATH": str(patched.root)} if path else {})
+        (patched.proc / str(process.pid)).unlink(missing_ok=True)
+        (patched.proc / str(process.pid)).symlink_to(f"/proc/{process.pid}")
+        return process
+
+    old = start()
     try:
         missing = patched.gate()
         assert missing.returncode != 0 and "installed" in missing.stderr, (missing.stdout, missing.stderr)
         patched.install()
         assert "new" in (patched.root / "slots.py").read_text()
         result = patched.gate()
-        assert (result.returncode, result.stdout) == (1, f"{old.pid} slots.py\n"), result.stderr
+        program = Path(f"/proc/{old.pid}/comm").read_text()
+        assert (result.returncode, result.stdout) == (1, f"{old.pid} {program}"), result.stderr
     finally:
         old.kill()
         old.wait()
     result = patched.gate()
-    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert (result.returncode, result.stdout) == CLEAR, result.stderr
     # A tick of the process clock is 10 ms, and a process of the same tick counts as an old one.
     time.sleep(0.05)
-    new = subprocess.Popen([sys.executable, "-I", "slots.py"], cwd=patched.root)
-    (patched.proc / str(new.pid)).unlink(missing_ok=True)
-    (patched.proc / str(new.pid)).symlink_to(f"/proc/{new.pid}")
+    new = start()
     try:
         result = patched.gate()
-        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert (result.returncode, result.stdout) == CLEAR, result.stderr
     finally:
         new.kill()
         new.wait()
 
 
-@pytest.mark.parametrize(("argv", "cwd", "found"), [
-    (["python3", "{root}/slots.py"], "/", "slots.py"),
-    (["python3", "-I", "{root}/autopost.py", "--status"], "/", "autopost.py"),
-    (["python3", "slots.py"], "{root}", "slots.py"),
-    (["python3", "./autopost/post-adhoc.py", "spec.json"], "{root}/..", "post-adhoc.py"),
-    (["flock", "-n", "/tmp/lock", "python3", "{root}/slots.py"], "/", "slots.py"),
-    (["/bin/sh", "-c", "cd {root} && python3 slots.py >> cron.log 2>&1"], "/", "slots.py"),
-    (["bash", "-c", "cd '{root}'; python3 slots.py; python3 autopost.py"], "/", "autopost.py slots.py"),
-    (["sudo", "-n", "bash", "-c", "cd {root} && python3 slots.py --status"], "/", "slots.py"),
-    (["sudo", "-n", "python3", "-I", "{root}/post-adhoc.py"], "/", "post-adhoc.py"),
-    (["python3", "/srv/other/slots.py"], "/", None),
-    (["python3", "slots.py"], "/", None),
-    (["python3", "{root}/delivery.py"], "{root}", None),
-    (["python3", "{root}/old-slots.py"], "{root}", None),
+@pytest.mark.parametrize(("argv", "cwd", "env", "found"), [
+    (["python3", "{root}/slots.py"], "/", {}, True),
+    (["python3", "{link}/slots.py"], "/", {}, True),
+    (["python3", "slots.py"], "{root}", {}, True),
+    (["python3", "-m", "slots"], "{root}", {}, True),
+    (["python3", "-m", "slots"], "/", {"PYTHONPATH": "/srv/lib:{root}"}, True),
+    (["python3", "-m", "slots"], "{root}/..", {"PYTHONPATH": "autopost"}, True),
+    (["python3", "-c", "import sys; sys.path.insert(0,'{root}'); import slots"], "/", {}, True),
+    (["python3", "./autopost/post-adhoc.py", "spec.json"], "{root}/..", {}, True),
+    (["flock", "-n", "/tmp/lock", "python3", "{root}/slots.py"], "/", {}, True),
+    (["/bin/sh", "-c", "cd {root} && python3 -m slots >> cron.log 2>&1"], "/", {}, True),
+    (["sudo", "-n", "bash", "-c", "cd '{root}'; python3 slots.py --status"], "/", {}, True),
+    (["bash"], "{root}", {}, True),  # from here the known false hits
+    (["bash"], "{root}/media", {}, True),
+    (["tail", "-f", "{root}/slots.log"], "/", {}, True),
+    (["sleep", "60"], "/", {"CF_YOURHELP_HANDOFF_CONFIG": "{root}/.tgcamp-handoff.json"}, True),
+    (["python3", "/srv/other/slots.py"], "/srv/other", {"PYTHONPATH": "/srv/other"}, False),
+    (["python3", "-m", "slots"], "/", {}, False),
+    (["python3", "{root}-patch/after/slots.py"], "{root}-patch", {"PYTHONPATH": "{root}-patch"}, False),
 ])
-def test_receipt_gate_sees_through_wrappers_and_leaves_other_projects_alone(patched, argv, cwd, found):
+def test_receipt_gate_counts_every_old_process_that_points_into_the_legacy_directory(patched, argv, cwd, env, found):
     patched.install()
-    entry = patched.proc / "4242"
-    entry.mkdir()
-    fill = {"root": patched.root}
-    (entry / "cmdline").write_bytes(b"".join(arg.format(**fill).encode() + b"\0" for arg in argv))
-    (entry / "cwd").symlink_to(cwd.format(**fill))
-    (entry / "stat").write_text(f"4242 (a) name) S {' '.join(['0'] * 18)} 1 0 0\n")
-    result = patched.gate()
-    expected = f"4242 {found}\n" if found else "процессов со старым кодом нет\n"
-    assert (result.returncode, result.stdout) == (int(found is not None), expected), result.stderr
+    patched.process(argv, cwd, env)
+    for given in (patched.root, patched.root.parent / "link"):
+        result = patched.gate(given=given)  # the exact output leaves no place for a secret of the process
+        assert (result.returncode, result.stdout) == ((1, "4242 a) name\n") if found else CLEAR), result.stderr
+        assert not result.stderr
+    patched.process(argv, cwd, env, started=10**12)
+    assert patched.gate().returncode == 0
+    patched.process(argv, cwd, env)
     (patched.proc / "sys/kernel/random/boot_id").write_text("another boot\n")  # the patch is older than every process
     assert patched.gate().returncode == 0
+
+
+@pytest.mark.parametrize("name", ["cmdline", "environ"])
+def test_receipt_gate_refuses_an_unreadable_process_and_skips_a_finished_one(patched, name):
+    patched.install()
+    entry = patched.process(cwd="{root}")
+    (entry / name).unlink()
+    result = patched.gate()
+    assert (result.returncode, result.stdout) == CLEAR, result.stderr
+    (entry / name).mkdir()  # a read error for any user, root included
+    result = patched.gate()
+    assert (result.returncode, result.stdout) == (1, "4242 не прочитан: IsADirectoryError\n"), result.stderr
+    assert "synthetic-secret" not in result.stdout + result.stderr
+
+
+def test_receipt_gate_leaves_out_itself_and_the_shell_it_was_started_from(patched):
+    patched.install()
+    boot = (patched.keep / "installed").read_text().split()[0]
+    (patched.keep / "installed").write_text(f"{boot}\n1e12 0\n")  # every process below is older than the patch
+    patched.process(cwd="{root}")
+    link = "".join(f'ln -s "/proc/{pid}" "{patched.proc}/{pid}"\n' for pid in ("$$", "$PPID"))
+    result = patched.gate(before='cd "$L"\n', stubs={"sudo": f'test "$1" = -n || exit 98\nshift\n{link}exec "$@"'})
+    assert (result.returncode, result.stdout) == (1, "4242 a) name\n"), result.stderr
+    assert len([entry for entry in patched.proc.iterdir() if entry.name.isdigit()]) == 3
 
 
 def test_receipt_handoff_step_requires_the_process_gate():
