@@ -278,6 +278,22 @@ def test_part_context_check(store, slot):
         store.checkpoint(delivery, Result(state=State.PUBLISHED, parts=[part]))
 
 
+def test_repeated_unknown_keeps_the_cause_and_records_new_evidence_once(store, slot):
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, slot.channel_ids[0])
+    store.checkpoint(delivery, Result(state=State.UNKNOWN, error="lost reply"))
+    store.checkpoint(delivery, Result(state=State.UNKNOWN))
+    for _ in range(2):
+        part = Part(tenant_slug=slot.tenant_slug, delivery_id=delivery.id, kind="post", external_id="42")
+        store.checkpoint(delivery, Result(state=State.UNKNOWN, parts=[part]))
+    store.checkpoint(delivery, Result(state=State.UNKNOWN, external_ids={"release_id": "42"}))
+    [saved] = store.deliveries(slot.tenant_slug)
+    assert saved.error == "lost reply" and saved.external_ids == {"release_id": "42"}
+    assert [p.external_id for p in store.parts(slot.tenant_slug, delivery.id)] == ["42"]
+    assert store.db.execute("SELECT COUNT(*) FROM event_log WHERE delivery_id=? AND event='unknown'",
+                            (delivery.id,)).fetchone()[0] == 3
+
+
 def test_file_lock(store):
     with Store(store.path) as other:
         with store.lock():

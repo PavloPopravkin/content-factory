@@ -24,7 +24,7 @@ from content_factory.curator import runner as cr
 from content_factory.curator.runner import (BatchKeyConflict, ContractError, CuratorConfig, CuratorConfigError,
                                             CuratorRunner, load_curator_config, parse_output, slot_id_for)
 from content_factory.facts import load_facts_policy
-from content_factory.models import Asset, BotBinding, Kind, Slot, new_id
+from content_factory.models import Asset, BotBinding, ChannelContent, Kind, Result, Slot, new_id
 from content_factory.storage import Store
 
 ROOT = Path(__file__).parents[1]
@@ -1230,6 +1230,22 @@ def test_a_published_frame_is_not_offered_again(make, store, tenant, photos, tmp
     again.enqueue("b", [photos[0].id])
     report = again.run_next()
     assert report.slots == [] and "media already published" in reasons_by_index(report)[0]
+
+
+def test_curator_respects_channel_reservations_and_copies_until_refusal(make, store, tenant, photos, tmp_path):
+    duplicate = Asset(tenant_slug=tenant.slug, source=photos[1].source, kind="photo")
+    store.add_asset(duplicate)
+    planned = Slot(tenant_slug=tenant.slug, at=WED + timedelta(days=1), kind="post", channel_ids=["demo-feed"],
+                   media_ids=[photos[0].id], channel_content={"demo-feed": ChannelContent(media_ids=[photos[1].id])})
+    store.add_slot(planned)
+    runner = make(emit(tmp_path, out(proposal(photos, 14, day=16, media=[duplicate.id]))))
+    assert runner._planned(WED)[0]["media"] == [photos[1].id]
+    runner.enqueue("copy", [duplicate.id])
+    assert "media already planned" in reasons_by_index(runner.run_next())[0]
+    store.checkpoint(store.begin_delivery(planned, "demo-feed"), Result(state="failed"))
+    runner = make(emit(tmp_path, out(proposal(photos, 14, day=16, media=[photos[1].id]))))
+    runner.enqueue("released", [photos[1].id])
+    assert len(runner.run_next().slots) == 1
 
 
 def test_a_reel_is_exactly_one_video(make, store, tenant, photos, tmp_path):

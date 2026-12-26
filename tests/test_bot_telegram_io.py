@@ -74,3 +74,22 @@ def test_telegram_says_file_is_too_big(io, respx_mock, tmp_path):
         400, json={"ok": False, "error_code": 400, "description": "Bad Request: file is too big"})
     with pytest.raises(FileTooLarge):
         io.download("7001", "fid", tmp_path / "a.mp4")
+
+
+@pytest.mark.parametrize("status,error", [(403, Rejected), (404, Rejected), (408, Uncertain),
+                                          (429, Rejected), (503, Uncertain)])
+def test_file_endpoint_refusals_do_not_disclose_the_url(tmp_path, status, error):
+    def handle(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "private/audio.ogg"}})
+        return httpx.Response(status, headers={"Retry-After": "9"}, text=str(request.url))
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        io = HttpTelegramIO(client, lambda _: TOKEN)
+        with pytest.raises(error) as caught:
+            io.download("7001", "fid", tmp_path / "voice.ogg")
+    assert str(caught.value) == f"download: HTTP {status}"
+    if error is Rejected:
+        assert caught.value.code == status
+        assert caught.value.retry_after == (9 if status == 429 else None)
+    assert not list(tmp_path.iterdir())

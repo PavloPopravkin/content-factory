@@ -395,8 +395,8 @@ def test_an_unknown_post_alarms_until_a_person_closes_it_and_a_reconciliation_do
     plan(live)
     respx_mock.post(SEND).mock(side_effect=httpx.ReadTimeout("lost"))
     minute(live, WED)
-    assert "unknown, transport ReadTimeout" in minute(live, WED + MIN).detail  # the first reason, not the reconciliation's
-    assert minute(live, WED + health.SLOT_ALARM + MIN).status is Status.OK  # `unknown` was written again a moment ago
+    assert "unknown, transport ReadTimeout" in minute(live, WED + MIN).detail
+    assert minute(live, WED + health.SLOT_ALARM + MIN).status is Status.OK
     plan(live, WED + health.SLOT_ALARM + 2 * MIN, "slot-b")
     assert "slot-b" in minute(live, WED + health.SLOT_ALARM + 2 * MIN).detail
     stamped(live, lambda: live.store.resolve_unknown(live.tenant.slug, "slot-b", live.tenant.channels[0].id, published=False,

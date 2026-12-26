@@ -79,6 +79,8 @@ def test_empty_text_and_empty_media_are_explicit(store, tenant, now, files):
     store.add_slot(slot)
     stored = store.get_slot(tenant.slug, slot.id)
     assert stored.model_dump() == slot.model_dump() and sent_by(store, stored)[TG] == ("", [])
+    store.checkpoint(store.begin_delivery(stored, TG, at=now), Result(state="published"))
+    assert store.delivered_asset_ids(tenant.slug) == set()
 
 
 def test_content_needs_a_value_unique_media_and_a_channel_of_the_slot(tenant, now):

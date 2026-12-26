@@ -15,7 +15,7 @@ from content_factory.library.catalog import (SAME_AS, available_assets, ensure_d
                                              published_asset_ids, stats)
 from content_factory.library.history import import_history
 from content_factory.library.import_manifest import import_manifest
-from content_factory.models import Asset, AssetOrigin, Part, Result, Slot, State
+from content_factory.models import Asset, AssetOrigin, ChannelContent, Part, Result, Slot, State
 from content_factory.storage import Store
 
 ASSET_DATE = 1696338854687
@@ -233,6 +233,47 @@ def test_digest_rejects_unvalidated_cache_and_propagates_missing_file(store, tmp
         ensure_digest(store, "demo", asset.id)
 
 
+@pytest.mark.parametrize("channel_only", [False, True])
+def test_digest_keeps_approved_bytes_and_continues_with_other_files(store, slot, approver, tmp_path, channel_only):
+    photo = local_file(tmp_path, "one.jpg", b"approved")
+    first, other = register_files(store, "demo", [photo, local_file(tmp_path, "two.jpg", b"other")])
+    if channel_only:
+        slot.channel_content = {slot.channel_ids[0]: ChannelContent(media_ids=[first.id])}
+    else:
+        slot.media_ids = [first.id]
+    store.add_slot(slot)
+    store.approve("demo", slot.id, actor=approver, via="cli")
+    pinned = store.get_asset("demo", first.id)
+    photo.write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="pinned"):
+        ensure_digest(store, "demo", first.id)
+    report = ensure_digests(store, "demo")
+    assert report.digested == 1 and len(report.problems) == 1 and first.id in report.problems[0]
+    assert store.get_asset("demo", first.id) == pinned
+    assert store.get_asset("demo", other.id).sha256 == hashlib.sha256(b"other").hexdigest()
+
+
+def test_digest_cannot_overwrite_approval_made_while_hashing(store, slot, approver, tmp_path, monkeypatch):
+    photo = local_file(tmp_path, "one.jpg", b"original")
+    asset, = register_files(store, "demo", [photo])
+    slot.media_ids = [asset.id]
+    store.add_slot(slot)
+    digest = hashlib.file_digest
+
+    def approve_during_hash(file, name):
+        result = digest(file, name)
+        monkeypatch.setattr(hashlib, "file_digest", digest)
+        photo.write_bytes(b"approved")
+        with Store(store.path) as other:
+            other.approve("demo", slot.id, actor=approver, via="cli")
+        return result
+
+    monkeypatch.setattr(hashlib, "file_digest", approve_during_hash)
+    with pytest.raises(ValueError, match="pinned"):
+        ensure_digest(store, "demo", asset.id)
+    assert store.get_asset("demo", asset.id).sha256 == hashlib.sha256(b"approved").hexdigest()
+
+
 def test_stats_separates_history_counts_origins_and_rejects_unknown_tenants(store, tmp_path):
     assert stats(store, "demo").by_origin == {}
     path, entries = write_manifest(tmp_path)
@@ -413,6 +454,48 @@ def test_available_assets_excludes_history_and_public_deliveries_but_keeps_faile
     assert [a.id for a in available_assets(store, tenant.slug)] == [a.id for a in library[2:]]
     assert [a.id for a in available_assets(store, tenant.slug, "photo")] == [library[2].id]
     assert [a.id for a in available_assets(store, tenant.slug, "video")] == [a.id for a in library[3:]]
+
+
+def test_available_assets_holds_pending_channels_without_calling_them_published(store, tenant, slot, now, tmp_path):
+    tenant.channels.append(tenant.channels[0].model_copy(update={"id": "second"}))
+    store.register(tenant)
+    shared, own = register_files(store, tenant.slug, [local_file(tmp_path, "one.jpg", b"one"),
+                                                     local_file(tmp_path, "two.jpg", b"two")])
+    slot.channel_ids.append("second")
+    slot.media_ids = [shared.id]
+    slot.channel_content = {"second": ChannelContent(media_ids=[own.id])}
+    store.add_slot(slot)
+    assert available_assets(store, tenant.slug) == []
+    assert published_asset_ids(store, tenant.slug) == set()
+    store.checkpoint(store.begin_delivery(slot, "second", at=now), Result(state=State.FAILED))
+    assert available_assets(store, tenant.slug) == [own]
+    store.cancel(tenant.slug, slot.id)
+    assert available_assets(store, tenant.slug) == [shared, own]
+
+
+def test_available_assets_releases_a_deferred_frame_when_the_slot_is_missed(store, slot, photo, now):
+    store.add_asset(photo)
+    slot.media_ids = [photo.id]
+    store.add_slot(slot)
+    store.defer(store.begin_delivery(slot, slot.channel_ids[0], at=now), at=now, error="wait")
+    assert published_asset_ids(store, "demo") == set()
+    assert available_assets(store, "demo") == []
+    store.miss(slot)
+    assert available_assets(store, "demo") == [photo]
+
+
+def test_available_assets_reserves_only_the_planned_frames_and_their_copies(store, slot, tmp_path):
+    shared, own, copy = register_files(store, "demo", [
+        local_file(tmp_path, "shared.jpg", b"one"), local_file(tmp_path, "own.jpg", b"two"),
+        local_file(tmp_path, "copy.jpg", b"two")])
+    ensure_digests(store, "demo")
+    slot.media_ids = [shared.id]
+    slot.channel_content = {slot.channel_ids[0]: ChannelContent(media_ids=[own.id])}
+    store.add_slot(slot)
+    assert [a.id for a in available_assets(store, "demo")] == [shared.id]
+    assert not published_asset_ids(store, "demo")
+    store.cancel("demo", slot.id)
+    assert [a.id for a in available_assets(store, "demo")] == [shared.id, own.id, copy.id]
 
 
 def test_importers_require_registered_tenants(store, tmp_path):

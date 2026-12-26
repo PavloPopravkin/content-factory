@@ -284,7 +284,7 @@ class Gateway:
                                       {m.tenant_slug: m for m in eligible}, finish_at=self._finish_at(row.bot_id, row.ts))
         if result.outcome == "chosen" and result.batch and result.member:
             batch, member = result.batch, result.member
-            counts = self.sessions.counts(batch.batch_id)
+            counts = self.sessions.counts(batch.batch_id, saved_voice_only=self.transcriber is not None)
             said = "" if batch.finish_requested else self._ack(member.language, counts, batch)
             reply_key = "chosen_finished" if batch.finish_requested else "chosen"
             self.outbox.enqueue(
@@ -360,12 +360,12 @@ class Gateway:
 
     def _acknowledge(self, bot_id: str, now: datetime) -> None:
         """One acknowledgement per burst: counts everything received since the person was last told."""
-        for batch in self.sessions.to_acknowledge(bot_id, now):
+        for batch in self.sessions.to_acknowledge(bot_id, now, saved_voice_only=self.transcriber is not None):
             session = self.sessions.session(bot_id, batch.tg_user_id)
             if session is None or batch.tenant_slug is None or batch.member_id is None:
                 continue
             member = self.store.get_member(batch.tenant_slug, batch.member_id)
-            counts = self.sessions.counts(batch.batch_id)
+            counts = self.sessions.counts(batch.batch_id, saved_voice_only=self.transcriber is not None)
             with immediate(self.store.db):
                 self.outbox.enqueue(bot_id=bot_id, chat_id=session.tg_chat_id, kind="reply",
                                     text=self._ack(member.language, counts, batch,
@@ -375,12 +375,13 @@ class Gateway:
 
     def _tell_rejected(self, row: IngressRow, reason: str) -> None:
         log.warning("media %s/%s not accepted: %s", row.bot_id, row.update_id, reason)
-        if reason not in ("too_large", "invalid_audio", "transcription_failed") or row.tenant_slug is None:
+        key = {"too_large": "file_too_large", "invalid_audio": "voice_unreadable",
+               "transcription_failed": "voice_unreadable", "voice_download_failed": "voice_download_failed"}.get(reason)
+        if key is None or row.tenant_slug is None:
             return
         member = self.store.member_by_tg(row.tenant_slug, row.tg_user_id)
         parsed = parse_update(self.ingress.raw(row))
         if member and parsed:
-            key = "file_too_large" if reason == "too_large" else "voice_unreadable"
             self._reply(row.bot_id, parsed.chat_id, member.language, key, f"media_error:{row.update_id}",
                         mb=MAX_DOWNLOAD_BYTES // (1024 * 1024))
 

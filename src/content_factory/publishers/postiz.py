@@ -347,9 +347,11 @@ class PostizPublisher(HttpPublisher):
                 existing = None
             else:
                 current_date = _postiz_minute(current.get("publishDate"))
-                if (existing.fingerprint is not None and existing.pending_date is None
-                        and fingerprint(current) != existing.fingerprint):
-                    raise PublishRejected("Postiz draft changed after it was recorded")
+                if existing.pending_date is None:
+                    if existing.fingerprint is not None and fingerprint(current) != existing.fingerprint:
+                        raise PublishRejected("Postiz draft changed after it was recorded")
+                    if showcase and existing.fingerprint is None:
+                        self.record_draft_fingerprint(existing.post_id, fingerprint(current))
         images = self._upload(media, note, uploaded_images)
         if existing is None:
             before_create()
@@ -357,6 +359,11 @@ class PostizPublisher(HttpPublisher):
             note({"post_id": post_id, "publish_date": date, "stage": STAGE_DRAFT})
             if missing_id is not None:
                 self.record_replacement(missing_id, post_id, date)
+            if showcase:
+                # The first update can be refused too. Keep Postiz's normalized draft as the baseline.
+                created = self._read_draft(post_id, date, channel)
+                assert created is not None
+                self.record_draft_fingerprint(post_id, fingerprint(created))
         else:
             post_id = existing.post_id
         # State-neutral update: the controller validates it as a real publication (provider rules, length).

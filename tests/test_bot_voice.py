@@ -11,13 +11,88 @@ from botkit import BOT, MULTI, SECRET, SINGLE, build_gateway, message, nonce_of,
 from content_factory.bot.gateway import Gateway
 from content_factory.bot.ingress import asset_id
 from content_factory.bot.sessions import BatchState
-from content_factory.bot.telegram_io import HttpTelegramIO
-from content_factory.bot.voice import LocalWhisper
+from content_factory.bot.telegram_io import HttpTelegramIO, Rejected
+from content_factory.bot.voice import InvalidAudio, LocalWhisper
 from content_factory.library.catalog import available_assets
 from content_factory.media.qa import DeadlineExceeded, ProviderError
+from content_factory.models import Asset
+from content_factory.storage import Store
 
 FINISHED = "Збір матеріалів завершено. Готую пост."
 UNREADABLE = "Не вдалося розшифрувати голосове. Продовжую без нього."
+NOT_DOWNLOADED = "Не вдалося завантажити голосове. Надішліть його ще раз."
+
+
+@pytest.mark.parametrize("retry_after", [1, 20])  # final refusal before or after the usual acknowledgement
+def test_telegram_refusal_of_voice_is_reported_once(world, retry_after):
+    world.gw.transcriber = object()  # no file ever reaches transcription
+    update = message(1, SINGLE, voice="gone")
+    world.post(update)
+    world.io.failures.append(Rejected("slow down", code=429, retry_after=retry_after))
+    world.gw.pump()
+    assert not world.io.sent
+    assert world.rows("SELECT media_error FROM ingress_update") == [(None,)]
+
+    world.clock.advance(seconds=retry_after + 1)
+    world.gw.pump()  # Telegram now refuses the file permanently
+    assert world.post(update).detail == "duplicate"
+    world.clock.advance(minutes=1)
+    world.gw.pump()
+    assert world.rows("SELECT media_error FROM ingress_update") == [("voice_download_failed",)]
+    replies = [m["text"] for m in world.io.sent]
+    assert replies == [NOT_DOWNLOADED]
+
+
+def test_restart_without_transcriber_does_not_acknowledge_a_rejected_voice(world):
+    world.gw.transcriber = object()
+    world.post(message(1, SINGLE, voice="gone"))
+    world.gw.pump()
+    world.gw = build_gateway(world.store, world.tenants, world.io, world.clock, world.media_dir)
+    world.clock.advance(seconds=11)
+    world.gw.pump()
+    assert [m["text"] for m in world.io.sent] == [NOT_DOWNLOADED]
+
+
+def test_saved_voice_does_not_confirm_a_later_rejected_one(world):
+    world.gw.transcriber = object()
+    world.post(message(1, SINGLE, voice="saved"))
+    audio = world.media_dir / "demo" / f"{BOT}-1.ogg"
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b"voice bytes")
+    world.store.add_asset(Asset(id=asset_id(BOT, 1), tenant_slug="demo", source=str(audio), kind="voice"))
+    world.gw.pump()
+    world.clock.advance(seconds=11)
+    world.gw.pump()
+    world.post(message(2, SINGLE, voice="gone"))
+    world.clock.advance(seconds=11)
+    world.io.failures.append(Rejected("slow down", code=429, retry_after=20))
+    world.gw.pump()
+    world.clock.advance(minutes=1)
+    world.gw.pump()
+    assert [m["text"] for m in world.io.sent] == ["Голосове записала.", NOT_DOWNLOADED]
+
+
+def test_voice_refusal_keeps_rate_limited_caption_ack(world):
+    world.gw.transcriber = object()
+    world.post(message(1, SINGLE, voice="gone"))
+    world.post(message(2, SINGLE, text="Підпис"))
+    world.clock.advance(seconds=11)
+    world.io.failures.append(Rejected("slow down", code=429, retry_after=20))  # ack, not download
+    world.gw.pump()
+    world.clock.advance(minutes=1)
+    world.gw.pump()
+    assert [m["text"] for m in world.io.sent] == [NOT_DOWNLOADED, "Записала підпис."]
+
+
+def test_voice_refusal_keeps_tenant_selection_in_delayed_reply(world):
+    world.gw.transcriber = object()
+    world.post(message(1, MULTI, voice="gone"))
+    world.post(tap(2, MULTI, "tc:" + nonce_of(world, "demo")))
+    world.io.failures.append(Rejected("slow down", code=429, retry_after=20))
+    world.gw.pump()
+    world.clock.advance(minutes=1)
+    world.gw.pump()
+    assert [m["text"] for m in world.io.sent] == [NOT_DOWNLOADED, f"Гаразд, це для {world.tenants['demo'].name}."]
 
 
 @pytest.mark.parametrize("attachment", ["voice", "audio"])
@@ -100,6 +175,7 @@ def test_undecodable_voice_is_rejected_without_retry(world):
         report = world.gw.pump()
         assert report.assets == 0
         assert world.rows("SELECT media_error FROM ingress_update") == [("invalid_audio",)]
+        assert not (world.media_dir / "demo" / f"{BOT}-1.ogg").exists()
         assert world.gw.ingress.batch_notes("demo", batch.batch_id) == "Інструкція"
         assert [m["text"] for m in world.io.sent] == [UNREADABLE]
         world.clock.advance(seconds=61)
@@ -130,6 +206,8 @@ def test_transcription_stops_after_three_attempts_across_restarts(world, error):
 
     world.gw.pump()
     assert len(whisper.attempts) == 1
+    audio = world.media_dir / "demo" / f"{BOT}-1.ogg"
+    assert audio.read_bytes() == b"voice bytes"
     assert world.gw.ingress.batch_notes("demo", batch.batch_id) is None
     photo = world.rows("SELECT data FROM asset WHERE id=?", asset_id(BOT, 2))[0][0]
     assert "transcript" not in json.loads(photo)
@@ -149,12 +227,57 @@ def test_transcription_stops_after_three_attempts_across_restarts(world, error):
     assert world.rows(
         "SELECT voice_attempts, media_error, asset_id, voice_retry_at FROM ingress_update WHERE update_id=1"
     ) == [(3, "transcription_failed", None, None)]
+    assert not audio.exists()
+    assert Path(world.store.get_asset("demo", asset_id(BOT, 2)).source).read_bytes() == b"photo bytes"
     assert world.gw.sessions.batch(batch.batch_id).state == BatchState.READY
     assert world.gw.ingress.batch_notes("demo", batch.batch_id) == "Інструкція"
     world.clock.advance(minutes=10)
     world.gw.pump()
     assert len(whisper.attempts) == 3
     assert [m["text"] for m in world.io.sent] == [FINISHED, UNREADABLE]
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_restart_after_last_attempt_only_removes_unclaimed_download(world, saved):
+    world.gw.transcriber = object()
+    world.post(message(1, SINGLE, voice="v1"))
+    audio = world.media_dir / "demo" / f"{BOT}-1.ogg"
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b"voice bytes")
+    with world.store.db:
+        world.store.db.execute("UPDATE ingress_update SET voice_attempts=3 WHERE update_id=1")
+    if saved:  # crashed between add_asset and _link
+        world.store.add_asset(Asset(id=asset_id(BOT, 1), tenant_slug="demo", source=str(audio), kind="voice"))
+    world.gw.pump()
+    if saved:
+        assert world.rows("SELECT asset_id,media_error FROM ingress_update") == [(asset_id(BOT, 1), None)]
+        assert audio.read_bytes() == b"voice bytes"
+        assert not world.io.sent
+        return
+    assert not audio.exists()
+    assert world.rows("SELECT media_error FROM ingress_update") == [("transcription_failed",)]
+    assert [m["text"] for m in world.io.sent] == [UNREADABLE]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_late_transcription_failure_preserves_successful_asset(world, linked):
+    class LateFailure:
+        def transcribe(self, audio, lease):
+            with Store(world.path) as other:
+                other.add_asset(Asset(id=asset_id(BOT, 1), tenant_slug="demo", source=str(audio),
+                                      kind="voice", transcript="Done"))
+                if linked:
+                    with other.db:
+                        other.db.execute("UPDATE ingress_update SET asset_id=?", (asset_id(BOT, 1),))
+            raise InvalidAudio("late rejection")
+
+    world.gw.transcriber = LateFailure()
+    world.io.files[(BOT, "v1")] = b"voice bytes"
+    world.post(message(1, SINGLE, voice="v1"))
+    world.gw.pump()
+    assert world.rows("SELECT asset_id,media_error FROM ingress_update") == [(asset_id(BOT, 1), None)]
+    assert Path(world.store.get_asset("demo", asset_id(BOT, 1)).source).read_bytes() == b"voice bytes"
+    assert not world.io.sent
 
 
 def test_done_with_no_batch_and_during_shabbat(world):

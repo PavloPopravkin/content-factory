@@ -35,6 +35,10 @@ class Rejected(TelegramError):
         self.retry_after = retry_after
 
 
+class DownloadRejected(Rejected):
+    """The file URL was refused after a successful getFile."""
+
+
 class FileTooLarge(Rejected):
     """The file is over the hosted Bot API limit. Permanent for this file."""
 
@@ -130,8 +134,14 @@ class HttpTelegramIO:
             if allow is not None and not allow():
                 raise WindowClosed("download: not allowed now")
             with self.client.stream("GET", f"{self.base_url}/file/bot{self.tokens(bot_id)}/{path}") as response:
-                if response.status_code != 200:
-                    raise Uncertain(f"download: HTTP {response.status_code}")
+                status = response.status_code
+                if 400 <= status < 500 and status not in (408, 425):
+                    # The error body or URL may contain the bot token. Keep only the status and retry delay.
+                    delay = response.headers.get("Retry-After", "") if status == 429 else ""
+                    retry = int(delay) if delay.isascii() and delay.isdigit() and len(delay) <= 8 else None
+                    raise DownloadRejected(f"download: HTTP {status}", code=status, retry_after=retry)
+                if status != 200:
+                    raise Uncertain(f"download: HTTP {status}")
                 with part.open("wb") as out:
                     for chunk in response.iter_bytes():
                         written += len(chunk)

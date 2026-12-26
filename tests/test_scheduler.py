@@ -91,8 +91,14 @@ def test_timeout_is_unknown_and_never_auto_retried(respx_mock, store, tenant, sl
     store.add_slot(slot)
     send = respx_mock.post(TG + "/sendMessage").mock(side_effect=httpx.ReadTimeout("lost"))
     assert tick(store, tenant, clock=lambda: now, client=client).unknown == 1
-    assert store.deliveries(tenant.slug)[0].state == State.UNKNOWN
-    assert tick(store, tenant, clock=lambda: now, client=client).skipped == 1
+    [original] = store.deliveries(tenant.slug)
+    assert original.state == State.UNKNOWN and "ReadTimeout" in original.error
+    for _ in range(2):
+        report = tick(store, tenant, clock=lambda: now, client=client)
+        assert report.skipped == 1 and report.reconciled == 0
+    assert store.deliveries(tenant.slug) == [original]
+    assert store.db.execute("SELECT COUNT(*) FROM event_log WHERE delivery_id=? AND event='unknown'",
+                            (original.id,)).fetchone()[0] == 1
     assert send.call_count == 1
 
 
@@ -191,6 +197,8 @@ def test_accepted_reconciles_without_post(respx_mock, store, tenant, slot, now, 
     store.add_slot(slot)
     fake = FakePostiz(respx_mock, {channel.external_id: "telegram"}, now)
     assert tick(store, tenant, clock=lambda: now, client=client).accepted == 1
+    assert tick(store, tenant, clock=lambda: now, client=client).reconciled == 1
+    assert store.db.execute("SELECT COUNT(*) FROM event_log WHERE event='accepted'").fetchone()[0] == 1
     fake.run_workflow(store.deliveries(tenant.slug)[0].external_ids["post_id"])
     report = tick(store, tenant, clock=lambda: now, client=client)
     # Reconcile only reads: the draft was created once and promoted once.

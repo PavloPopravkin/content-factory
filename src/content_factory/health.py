@@ -280,7 +280,7 @@ def check_ticks(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
 
 # One row per due slot and channel the factory answers for: no legacy owner, no dry channel, no slot outside the tgcamp
 # handoff window (the same rule as `Store.slot_in_publisher_window`). The tick writes the reason of a refusal every minute;
-# `unknown` is written again at every reconciliation, so its age and its reason are those of the first record.
+# Later evidence can add another `unknown` event. Use the first record for its age and reason.
 DUE_SLOTS = """
 WITH reason AS (SELECT tenant_slug,slot_id,json_extract(details,'$.channel_id') AS channel_id,
                        json_extract(details,'$.error') AS error,at,max(rowid)
