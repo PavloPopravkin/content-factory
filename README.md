@@ -128,9 +128,9 @@ an incomplete multi-request publication. Event records and checkpoints commit at
 For Python callers, `Store.slots(tenant)` now iterates all pages lazily. `Store.history(tenant, start, end)`
 requires a half-open time window and also returns an iterator.
 
-Status reads all slots in pages of 100 ordered by time and ID. After reconciliation, tick takes a due-time
-cutoff and pages through active slots with pending or deferred channels. Slots becoming due later wait for
-the next tick. Admission still runs at actual send time before **each HTTP request**. It reads first attempts
+Status reads all slots in pages of 100 ordered by time and ID. After reconciliation, tick pages
+through active slots with pending or deferred channels. It checks the clock as it reaches each slot
+and stops at the first future slot. Admission still runs at actual send time before **each HTTP request**. It reads first attempts
 within the local calendar day, extended on both sides as needed for the elapsed minimum gap.
 Attempted/uncertain/failed slots conservatively consume caps and gaps; queued slots do not deadlock one another.
 Read-only reconciliation also respects blackout. A policy stop before a request with only private

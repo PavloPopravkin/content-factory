@@ -89,9 +89,10 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             store.event(tenant.slug, "reconcile_error", slot_id=delivery.slot_id, delivery_id=delivery.id,
                         details={"error": str(exc)})
 
-    due = clock()
-    report.skipped = store.skipped_channels(tenant.slug, due)
-    for slot, attempts in store.slots_with_deliveries(tenant.slug, due=due):
+    report.skipped = store.skipped_channels(tenant.slug, clock())
+    for slot, attempts in store.slots_with_deliveries(tenant.slug, pending_only=True):
+        if slot.at > clock():
+            break
         deliveries = {d.channel_id: d for d in attempts}
         if clock() - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
             store.miss(slot)

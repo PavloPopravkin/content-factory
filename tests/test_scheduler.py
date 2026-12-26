@@ -280,3 +280,18 @@ def test_reconciliation_obeys_blackout(respx_mock, store, tenant, slot, client, 
     report = tick(store, tenant, clock=lambda: datetime.fromisoformat("2026-10-23T16:00:00+03:00"), client=client)
     assert report.reconciled == 0 and len(respx_mock.calls) == 0
     assert store.deliveries(tenant.slug)[0].state == State.ACCEPTED
+
+
+def test_slot_becoming_due_during_publication_runs_in_same_tick(store, tenant, slot, now, client):
+    tenant.schedule.daily_caps[Kind.POST] = 2
+    store.add_slot(slot)
+    store.add_slot(slot.model_copy(update={"id": "next", "at": now + timedelta(seconds=1)}))
+    moment = now
+
+    def advance_after_send(message):
+        nonlocal moment
+        moment += timedelta(seconds=2)
+
+    report = tick(store, tenant, clock=lambda: moment, client=client, emit=advance_after_send)
+    assert report.published == 2
+    assert store.deliveries(tenant.slug, "next")[0].created_at == moment - timedelta(seconds=2)

@@ -186,7 +186,7 @@ def test_history_uses_first_channel_even_outside_window(store, slot, tenant, now
     assert store.skipped_channels(tenant.slug, now) == 0
 
 
-def test_due_pages_keep_ties_and_exclude_closed_slots(store, slot, now, monkeypatch):
+def test_pending_pages_keep_ties_and_exclude_closed_slots(store, slot, now, monkeypatch):
     monkeypatch.setattr("content_factory.storage._PAGE_SIZE", 2)
     tenant = slot.tenant_slug
     for name in "edcba":
@@ -200,12 +200,12 @@ def test_due_pages_keep_ties_and_exclude_closed_slots(store, slot, now, monkeypa
     assert [s.id for s, _ in store.slots_with_deliveries(tenant)] == [*"abcde", "later"]
     assert store.skipped_channels(tenant, now) == 1
     seen = []
-    for item, attempts in store.slots_with_deliveries(tenant, due=now):
+    for item, attempts in store.slots_with_deliveries(tenant, pending_only=True):
         assert not attempts
         seen.append(item.id)
         store.miss(item)
-    assert seen == list("abde")
-    assert not list(store.slots_with_deliveries(tenant, due=now))
+    assert seen == [*"abde", "later"]
+    assert not list(store.slots_with_deliveries(tenant, pending_only=True))
 
 
 def test_history_work_excludes_old_backlog(store, slot, now):
