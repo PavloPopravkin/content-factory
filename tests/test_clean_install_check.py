@@ -195,6 +195,44 @@ def test_block_one_accepts_urls_without_a_secret(blocks, tmp_path, url):
     assert f"CF_FACTORY_SRC={url}" in (tmp_path / "cf-clean.rc").read_text().replace("\\", "")
 
 
+# --- cf-clean.rc: only values of this install -----------------------------------------------------------------------
+
+UNSET = re.search(r"^unset .+$", README.read_text(encoding="utf-8"), re.M)[0]  # the line block 1 writes to cf-clean.rc
+
+
+def test_nothing_that_a_later_block_records_is_taken_from_the_callers_shell(blocks, tmp_path):
+    recorded = set()
+    for number in range(2, len(STEPS) + 1):
+        text = (blocks / f"{number}.sh").read_text(encoding="utf-8")
+        for line in re.findall(r"printf '%s=%q\\n' (.+) >> cf-clean\.rc", text):
+            recorded.update(re.findall(r'(\w+) "\$', line))
+        recorded.update(re.findall(r"^send (\w+) ", text, re.M))
+    assert {"stt_image", "stt_image_id", "voice_update", "slot"} <= recorded
+    assert set(UNSET.split()[1:]) == recorded
+    inherited = {name: "inherited" for name in recorded}
+    made = run_block(blocks / "1.sh", tmp_path, {**inherited, "CF_FACTORY_SRC": GOOD_SOURCE, "CF_POSTIZ_SRC": GOOD_SOURCE})
+    assert made.returncode == 0, made.stderr
+    show = tmp_path / "show.sh"
+    show.write_text(". ./cf-clean.rc\nenv\nset -o posix\nset\n")
+    shown = run_block(show, tmp_path, inherited)
+    assert shown.returncode == 0 and "=inherited" not in shown.stdout
+
+
+def test_block_two_records_no_revision_that_git_did_not_give(blocks, tmp_path):
+    executable(tmp_path / "bin/git", 'case "$*" in *rev-parse*) exit 128 ;; esac')
+    executable(tmp_path / "bin/python3", ":")
+    executable(tmp_path / "venv/bin/python", ":")
+    note = tmp_path / "factory/examples/clean-install/materials/voice.ogg"
+    note.parent.mkdir(parents=True)
+    note.write_bytes(b"OggS")
+    rc = tmp_path / "cf-clean.rc"
+    rc.write_text(f"work={tmp_path}/work; factory={tmp_path}/factory; postiz={tmp_path}/postiz; venv={tmp_path}/venv\n"
+                  "CF_FACTORY_SRC=f; CF_POSTIZ_SRC=p\n")
+    result = run_block(blocks / "2.sh", tmp_path, {"PATH": f"{tmp_path}/bin:{os.environ['PATH']}"})
+    assert result.returncode != 0
+    assert "factory_rev=" not in rc.read_text() and "postiz_image=" not in rc.read_text()
+
+
 # --- block 7: the IDs are recorded even when `up` fails -----------------------------------------------------------
 
 def stand(tmp_path):
@@ -257,23 +295,26 @@ OWN_TAG = "postiz-cf-clean-stt:whisper-v1.8.2-0a1b2c3d"
 
 
 def images(tmp_path, present=()):
-    """A docker stub that keeps tags as files (content: the image ID) and logs its calls, as the fork's reset.sh does."""
+    """A docker stub that keeps tags as files (content: the image ID) and logs its calls, as the fork's reset.sh does.
+    DOCKER_DOWN: the daemon does not answer; INSPECT_FAILS: only `docker image inspect` fails."""
     tags, calls = tmp_path / "tags", tmp_path / "calls.log"
     tags.mkdir()
     calls.write_text("")
     for tag, ident in dict(present).items():
         (tags / tag).write_text(ident)
     executable(tmp_path / "bin/docker", f"""echo "docker $*" >> "{calls}"
+[ -z "$DOCKER_DOWN" ] || {{ echo "Cannot connect to the Docker daemon" >&2; exit 1; }}
 for last; do :; done
 case "$1 $2" in
-  "image inspect") cat "{tags}/$last" 2>/dev/null ;;
+  "image ls") [ ! -e "{tags}/$last" ] || cat "{tags}/$last" ;;
+  "image inspect") [ -z "$INSPECT_FAILS" ] || exit 42; cat "{tags}/$last" 2>/dev/null ;;
   "image rm") rm "{tags}/$last" ;;
   "build -t") printf sha256:built > "{tags}/$3" ;;
 esac""")
     executable(tmp_path / "bin/openssl", "echo 0a1b2c3d")
     executable(tmp_path / "postiz/deploy/stand/reset.sh", f'echo "reset.sh $*" >> "{calls}"')
     (tmp_path / "state").mkdir()
-    (tmp_path / "cf-clean.rc").write_text(f"state={tmp_path}/state; postiz={tmp_path}/postiz; factory=/factory\n")
+    (tmp_path / "cf-clean.rc").write_text(f"state={tmp_path}/state; postiz={tmp_path}/postiz; factory=/factory\n{UNSET}\n")
     return tags, calls, {"PATH": f"{tmp_path}/bin:{os.environ['PATH']}"}
 
 
@@ -295,9 +336,64 @@ def test_the_speech_image_has_a_tag_of_the_install_and_the_teardown_removes_only
 def test_block_four_never_builds_over_a_foreign_image(blocks, tmp_path):
     tags, calls, env = images(tmp_path, {OWN_TAG: "sha256:foreign"})
     result = run_block(blocks / "4.sh", tmp_path, env)
-    assert result.returncode != 0 and "was not built by this install" in result.stderr
+    assert result.returncode != 0 and "this install built nothing: not built over" in result.stderr
     assert "docker build" not in calls.read_text() and (tags / OWN_TAG).read_text() == "sha256:foreign"
-    assert "stt_image" not in (tmp_path / "cf-clean.rc").read_text()
+    assert "stt_image=" not in (tmp_path / "cf-clean.rc").read_text()
+
+
+def test_block_four_ignores_a_tag_inherited_from_the_shell(blocks, tmp_path):
+    tags, calls, env = images(tmp_path, {STAND_TAG: "sha256:stand"})
+    result = run_block(blocks / "4.sh", tmp_path, {**env, "stt_image": STAND_TAG, "stt_image_id": "sha256:stand"})
+    assert result.returncode == 0, result.stderr
+    assert STAND_TAG not in calls.read_text().split() and (tags / STAND_TAG).read_text() == "sha256:stand"
+    assert (tags / OWN_TAG).read_text() == "sha256:built"
+
+
+def test_a_second_run_of_block_four_builds_only_over_its_own_image(blocks, tmp_path):
+    tags, calls, env = images(tmp_path)
+    rc = tmp_path / "cf-clean.rc"
+    for _ in range(2):
+        assert run_block(blocks / "4.sh", tmp_path, env).returncode == 0
+    assert calls.read_text().count("docker build ") == 2
+    assert rc.read_text().count("\nstt_image=") == 1 and rc.read_text().count("\nstt_image_id=") == 1
+    (tags / OWN_TAG).write_text("sha256:foreign")
+    result = run_block(blocks / "4.sh", tmp_path, env)
+    assert result.returncode != 0 and "not built over" in result.stderr
+    assert calls.read_text().count("docker build ") == 2 and (tags / OWN_TAG).read_text() == "sha256:foreign"
+    (tags / OWN_TAG).unlink()  # a free tag is built again
+    assert run_block(blocks / "4.sh", tmp_path, env).returncode == 0
+
+
+def test_block_four_records_an_image_id_only_after_a_successful_inspect(blocks, tmp_path):
+    _, calls, env = images(tmp_path)
+    result = run_block(blocks / "4.sh", tmp_path, {**env, "INSPECT_FAILS": "1"})
+    assert "docker build" in calls.read_text() and result.returncode == 42
+    assert "stt_image_id=" not in (tmp_path / "cf-clean.rc").read_text()
+
+
+def test_blocks_four_and_thirteen_fail_when_the_daemon_does_not_answer(blocks, tmp_path):
+    tags, calls, env = images(tmp_path)
+    down = {**env, "DOCKER_DOWN": "1"}
+    assert run_block(blocks / "4.sh", tmp_path, down).returncode != 0
+    assert "docker build" not in calls.read_text()
+    assert run_block(blocks / "4.sh", tmp_path, env).returncode == 0
+    result = run_block(blocks / "13.sh", tmp_path, down)
+    assert result.returncode != 0 and "Cannot connect" in result.stderr and (tags / OWN_TAG).exists()
+    (tags / OWN_TAG).unlink()  # proven absent: nothing to remove, no error
+    assert run_block(blocks / "13.sh", tmp_path, env).returncode == 0
+    assert "docker image rm" not in calls.read_text()
+
+
+def test_the_check_does_not_call_a_project_empty_when_the_daemon_does_not_answer(tmp_path):
+    def left(body):
+        executable(tmp_path / "bin/docker", body)
+        return subprocess.run(["bash", "-c", 'source "$1"; project_left', "_", str(SCRIPT)], capture_output=True, text=True,
+                              timeout=60, env={**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"})
+    assert left(":").stdout == "0 containers, 0 volumes, 0 networks\n"
+    assert left('[ "$1" != ps ] || printf "a\\nb\\n"').stdout == "2 containers, 0 volumes, 0 networks\n"
+    for broken in ("exit 1", '[ "$1" != network ]'):
+        failed = left(broken)
+        assert failed.returncode != 0 and failed.stdout == "", broken
 
 
 def test_the_teardown_without_a_record_leaves_a_speech_tag_that_was_moved(blocks, tmp_path):
@@ -395,20 +491,44 @@ def test_the_batch_finished_phrase_is_still_what_the_bot_says():
     assert set(TEXTS) == {"uk", "ru", "en"} and all("batch_finished" in phrases for phrases in TEXTS.values())
 
 
+# --- block 8: every update is sent once ----------------------------------------------------------------------------
+
+def test_a_second_run_of_block_eight_sends_nothing_again(blocks, tmp_path):
+    text = (blocks / "8.sh").read_text(encoding="utf-8")
+    sends = tmp_path / "sends.sh"
+    sends.write_text(". ./cf-clean.rc\n" + text[text.index("send() {"):text.index('"$venv/bin/python" - "http://')], encoding="utf-8")
+    executable(tmp_path / "venv/bin/python", f'exec "{sys.executable}" "$@"')
+    executable(tmp_path / "bin/curl", '[ -z "$BOT_DOWN" ] || exit 22\n'
+               f'echo "$*" >> "{tmp_path}/curl.log"\nn=$(wc -l < "{tmp_path}/curl.log")\n'
+               'echo "{\\"ok\\": true, \\"update\\": {\\"update_id\\": $((100 + n))}}"')
+    rc = tmp_path / "cf-clean.rc"
+    rc.write_text(f"venv={tmp_path}/venv; factory=/factory; CFT_PORT=4057\n{UNSET}\n")
+    env = {"PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "voice_update": "7"}
+    refused = run_block(sends, tmp_path, {**env, "BOT_DOWN": "1"})
+    assert refused.returncode == 22 and "_update=" not in rc.read_text()
+    for _ in range(2):
+        done = run_block(sends, tmp_path, env)
+        assert done.returncode == 0, done.stderr
+    logged = (tmp_path / "curl.log").read_text().splitlines()
+    assert len(logged) == 3 and "photo=@" in logged[0] and "voice=@" in logged[1] and "готово" in logged[2]
+    assert rc.read_text().splitlines()[-3:] == ["photo_update=101", "voice_update=102", "close_update=103"]
+    assert "voice_update=102: sent before" in done.stdout
+
+
 # --- block 8: the voice note must come back as text -----------------------------------------------------------------
 
 SPOKEN = "Fresh rye bread is ready. Our bakery is open every morning."
 
 
-def voice_db(path, transcript=SPOKEN, media_error=None, asset=True, voice=True):
+def voice_db(path, transcript=SPOKEN, media_error=None, asset=True, update=2):
     con = sqlite3.connect(path)
     con.executescript("""
-        CREATE TABLE ingress_update(tenant_slug, update_id, kind, ts, asset_id, media_error, voice_attempts);
+        CREATE TABLE ingress_update(bot_id, tenant_slug, update_id, kind, ts, asset_id, media_error, voice_attempts);
         CREATE TABLE asset(id, tenant_slug, data);
     """)
-    if voice:
-        con.execute("INSERT INTO ingress_update VALUES('kolos',2,'voice','2026-12-15T10:00:00+00:00',?,?,1)",
-                    ("a1" if asset else None, media_error))
+    if update:
+        con.execute("INSERT INTO ingress_update VALUES('7001','kolos',?,'voice','2026-12-15T10:00:00+00:00',?,?,1)",
+                    (update, "a1" if asset else None, media_error))
         con.execute("INSERT INTO asset VALUES('a1','kolos',?)",
                     (json.dumps({"transcript": transcript} if transcript else {}),))
     con.commit()
@@ -419,8 +539,9 @@ def voice_db(path, transcript=SPOKEN, media_error=None, asset=True, voice=True):
 def wait_for_the_voice(blocks, tmp_path, **db):
     script = tmp_path / "voice.py"
     script.write_text(heredocs(blocks / "8.sh")[2], encoding="utf-8")
-    return subprocess.run([sys.executable, "-c", FAST_CLOCK, str(script), str(voice_db(tmp_path / "v.db", **db)),
-                           "bread bakery morning"], capture_output=True, text=True, timeout=60)
+    return subprocess.run([sys.executable, "-c", FAST_CLOCK, str(script), str(voice_db(tmp_path / "v.db", **db)), "2",
+                           "bread bakery morning"], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
 
 
 @pytest.mark.parametrize("transcript", [SPOKEN, "fresh RYE, bread is ready! our bakery is open"])
@@ -431,8 +552,9 @@ def test_block_eight_accepts_the_transcript_whatever_its_case_and_punctuation(bl
 
 
 @pytest.mark.parametrize("db, message", [
-    ({"asset": False}, "no transcript of the voice note within 480 s (1 attempts)"),
-    ({"voice": False}, "the bot stored no voice note"),
+    ({"asset": False}, "(1 attempts)"),
+    ({"update": None}, "the bot stored no voice note"),
+    ({"update": 9}, "the bot stored no voice note of kolos in update 2"),  # the same text in a note of another update
     ({"asset": False, "media_error": "transcription_failed"}, "not transcribed: transcription_failed"),
     ({"transcript": None}, "fewer than two of the words"),
     ({"transcript": "Thank you for watching."}, "fewer than two of the words"),
@@ -440,6 +562,19 @@ def test_block_eight_accepts_the_transcript_whatever_its_case_and_punctuation(bl
 def test_block_eight_fails_without_the_transcript(blocks, tmp_path, db, message):
     result = wait_for_the_voice(blocks, tmp_path, **db)
     assert result.returncode != 0 and message in result.stderr, result.stderr
+
+
+def test_block_eight_waits_as_long_as_the_bot_may_need(blocks, tmp_path):
+    from content_factory.bot.app import BotSettings
+    from content_factory.bot.ingress import RETRY_AFTER_S, VOICE_MAX_ATTEMPTS, VOICE_RETRY_STEP
+    from content_factory.bot.voice import VOICE_RUNTIME
+    worst = RETRY_AFTER_S  # one failed download
+    for attempt in range(1, VOICE_MAX_ATTEMPTS + 1):
+        worst += VOICE_RUNTIME.total_seconds() + BotSettings.pump_interval
+        if attempt < VOICE_MAX_ATTEMPTS:
+            worst += attempt * VOICE_RETRY_STEP.total_seconds()
+    result = wait_for_the_voice(blocks, tmp_path, asset=False)
+    assert int(re.search(r"within (\d+) s", result.stderr)[1]) > worst
 
 
 def test_the_voice_note_goes_before_the_batch_is_closed_and_its_text_has_the_words():
@@ -847,7 +982,8 @@ def test_the_bind_snippet_keeps_the_bind_list_and_none_of_the_secrets(tmp_path):
 
 
 def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True, status=None, version=2, approved=2,
-             approval_version=2, method="sendPhoto", transcript=SPOKEN, notes=None, voices=1):
+             approval_version=2, method="sendPhoto", transcript=SPOKEN, notes=None, voices=1,
+             batch="b1", job_batch="b1", jobs=1):
     path.mkdir()
     (path / "voice-words.txt").write_text("bread bakery morning\n")
     (path / "receipts.json").write_text(json.dumps({"provider_posts": receipts, "receipts": [
@@ -862,8 +998,8 @@ def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True
     (path / "db.json").write_text(json.dumps({
         "slot": [[version, approved]], "approvals": [[via, approval_version]],
         "deliveries": [["published", json.dumps(ids)]],
-        "kolos_drafts": [["p1"]], "demo_postiz": [[demo]], "voices": [[transcript, None]] * voices,
-        "curator_notes": [[f"caption\n\n{transcript}" if notes is None else notes]],
+        "kolos_drafts": [["p1"]], "demo_postiz": [[demo]], "voices": [[transcript, None, batch]] * voices,
+        "curator_jobs": [[job_batch, f"caption\n\n{transcript}" if notes is None else notes]] * jobs,
     }))
     return path
 
@@ -883,6 +1019,9 @@ def test_checks_of_the_receipt_status_audit_and_demo(tmp_path):
     ({"transcript": "Thank you for watching."}, "fewer than two of the words"),
     ({"notes": "caption"}, "not in the notes of the curator job"),
     ({"voices": 0}, "0 voice notes"),
+    ({"jobs": 0}, "0 curator jobs made slot slot1"),
+    ({"job_batch": "b2"}, "the voice note is in batch b1, slot slot1 was made from batch b2"),  # the text is equal
+    ({"batch": None, "job_batch": None}, "the voice note is in batch None"),
 ])
 def test_voice_ok_needs_the_transcript_in_the_curators_notes(tmp_path, kwargs, message):
     failed = call("check_result", str(evidence(tmp_path / "x", **kwargs)))
@@ -908,26 +1047,26 @@ def test_the_evidence_snippet_reads_the_voice_and_the_notes_of_the_slots_own_job
         con.execute(f"INSERT INTO {table}({','.join(known)}) VALUES({','.join('?' * len(known))})", list(known.values()))
 
     insert("asset", id="a1", tenant_slug="kolos", data=json.dumps({"transcript": SPOKEN}))
-    insert("ingress_update", bot_id="7001", update_id=2, tenant_slug="kolos", kind="voice", asset_id="a1",
-           ts="2026-12-15T10:00:00+00:00")
-    for number, slot in enumerate(("slot1", "slot2")):
-        insert("curator_job", id=f"j{number}", tenant_slug="kolos", batch_key=f"bot:{number}", state="done", finished_at="2026-12-15T10:01:00+00:00", output="{}",
+    for update, batch in ((2, "b0"), (3, "b1")):  # the same text twice: block 8 sent update 2
+        insert("ingress_update", bot_id="7001", update_id=update, tenant_slug="kolos", kind="voice", asset_id="a1",
+               batch_id=batch, ts="2026-12-15T10:00:00+00:00")
+    for number, (slot, key) in enumerate((("slot1", "bot:b0:attempt:2"), ("slot2", "bot:b1"))):
+        insert("curator_job", id=f"j{number}", tenant_slug="kolos", batch_key=key, state="done", finished_at="2026-12-15T10:01:00+00:00", output="{}",
                input=json.dumps({"notes": f"notes of {slot}"}), result=json.dumps({"slots": [{"slot_id": slot}]}))
     con.commit()
     con.close()
-    (tmp_path / "venv/bin").mkdir(parents=True)
-    (tmp_path / "venv/bin/python").symlink_to(sys.executable)
-    (tmp_path / "cf-clean.rc").write_text(f"""state={tmp_path}/state; venv={tmp_path}/venv; slot=slot1
+    executable(tmp_path / "venv/bin/python", f'exec "{sys.executable}" "$@"')
+    (tmp_path / "cf-clean.rc").write_text(f"""state={tmp_path}/state; venv={tmp_path}/venv; slot=slot1; voice_update=2
 voice_words="bread bakery morning"
 clean() {{ cat > /dev/null; echo '{{}}'; }}
 cf() {{ :; }}
 """)
     snippet = tmp_path / "checks.sh"
     assert call("write_checks", str(snippet)).returncode == 0
-    done = run_block(snippet, tmp_path)
+    done = run_block(snippet, tmp_path, {"PYTHONPATH": str(ROOT / "src")})
     assert done.returncode == 0, done.stderr
     got = json.loads((tmp_path / "check/db.json").read_text())
-    assert got["voices"] == [[SPOKEN, None]] and got["curator_notes"] == [["notes of slot1"]]
+    assert got["voices"] == [[SPOKEN, None, "b0"]] and got["curator_jobs"] == [["b0", "notes of slot1"]]
     assert (tmp_path / "check/voice-words.txt").read_text() == "bread bakery morning\n"
 
 

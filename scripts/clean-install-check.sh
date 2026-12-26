@@ -24,8 +24,9 @@
 # `docker compose config` lies under the root (only the bind list is kept, the config holds secrets); at the end no
 # credential file in $root/home. Checks: one receipt with a message_id in the stub, the slot's delivery published
 # with that release ID, shown by `cf status` under the slot's own line, the approval audit via=admin of the slot's
-# current version, no Postiz row of tenant demo, the transcript of the one voice note (with its key words) in the notes
-# of the curator job that made the slot. Every run includes voice: voice=ok is printed only after that check.
+# current version, no Postiz row of tenant demo, the slot made by the curator job of the batch of the voice note that
+# block 8 sent (by its update ID), with the transcript (and its key words) in that job's notes. Every run includes
+# voice: voice=ok is printed only after that check.
 # A relative --postiz-src, --factory-src or --dist-cache is resolved against the caller's cwd, not the root.
 # Without --keep the teardown block runs and a passing run removes its root; with --keep the install stays up.
 # Only the project of the README (postiz-cf-clean) is used; a block naming another project fails the preflight.
@@ -474,18 +475,24 @@ if not db["kolos_drafts"] or not db["kolos_drafts"][0][0]:
     fail("check-audit", "no Postiz DRAFT recorded for the slot")
 if db["demo_postiz"][0][0] != 0:
     fail("check-demo", f"tenant demo has {db['demo_postiz'][0][0]} Postiz rows")
-# Voice: what the bot stored for the note, and what the curator job of this slot was given to read.
-voices, notes = db["voices"], db["curator_notes"]
+# Voice: what the bot stored for the update block 8 sent, and what the curator job of this slot was given to read. The
+# two belong together by the batch: an equal text in the job of another batch proves nothing.
+voices, jobs = db["voices"], db["curator_jobs"]
 words = (check / "voice-words.txt").read_text(encoding="utf-8").split()
 if len(voices) != 1:
-    fail("check-voice", f"{len(voices)} voice notes of kolos in the database, expected 1")
-transcript, media_error = voices[0]
+    fail("check-voice", f"{len(voices)} voice notes of kolos for the update that block 8 sent, expected 1")
+transcript, media_error, batch = voices[0]
 if missing(transcript):
     fail("check-voice", f"the voice note has no transcript (media_error {media_error})")
 if len(set(re.findall(r"\w+", transcript.casefold())).intersection(words)) < 2:
     fail("check-voice", f"the transcript has fewer than two of the words {words}: {transcript!r}")
-if len(notes) != 1 or transcript not in (notes[0][0] or ""):
-    fail("check-voice", f"the transcript is not in the notes of the curator job of slot {slot} ({len(notes)} jobs)")
+if len(jobs) != 1:
+    fail("check-voice", f"{len(jobs)} curator jobs made slot {slot}, expected 1")
+job_batch, notes = jobs[0]
+if missing(batch) or job_batch != batch:
+    fail("check-voice", f"the voice note is in batch {batch}, slot {slot} was made from batch {job_batch}")
+if transcript not in (notes or ""):
+    fail("check-voice", f"the transcript is not in the notes of the curator job of slot {slot}")
 print(f"receipt message {message}, published, via=admin, demo untouched, voice in the curator's notes")
 PY
 }
@@ -506,13 +513,15 @@ PY
 cf status --tenant kolos > check/status.txt
 printf '%s\n' "$slot" > check/slot.txt
 printf '%s\n' "$voice_words" > check/voice-words.txt
-"$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" > check/db.json <<'PY'
+"$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" "$voice_update" > check/db.json <<'PY'
 import json
 import sqlite3
 import sys
 
+from content_factory.curator.runner import BOT_ATTEMPT_SUFFIX, BOT_BATCH_PREFIX
+
 con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
-slot = sys.argv[2]
+slot, voice_update = sys.argv[2], int(sys.argv[3])
 
 
 def rows(sql, *args):
@@ -527,14 +536,17 @@ print(json.dumps({
     "kolos_drafts": rows("SELECT post_id FROM postiz_draft WHERE tenant_slug='kolos' AND slot_id=?", slot),
     "demo_postiz": rows("""SELECT (SELECT count(*) FROM postiz_draft WHERE tenant_slug='demo')
                                 + (SELECT count(*) FROM postiz_post WHERE tenant_slug='demo')"""),
-    "voices": rows("""SELECT json_extract(a.data, '$.transcript'), u.media_error FROM ingress_update u
+    "voices": rows("""SELECT json_extract(a.data, '$.transcript'), u.media_error, u.batch_id FROM ingress_update u
                       LEFT JOIN asset a ON a.id=u.asset_id AND a.tenant_slug=u.tenant_slug
-                      WHERE u.tenant_slug='kolos' AND u.kind='voice'"""),
-    # A job's input is frozen when it is queued: these notes are what the runner wrote into the curator's input.json.
-    "curator_notes": rows("""SELECT json_extract(j.input, '$.notes') FROM curator_job j
-                             WHERE j.tenant_slug='kolos' AND j.state='done' AND EXISTS (
-                               SELECT 1 FROM json_each(j.result, '$.slots') s
-                               WHERE json_extract(s.value, '$.slot_id')=?)""", slot),
+                      WHERE u.tenant_slug='kolos' AND u.kind='voice' AND u.bot_id='7001' AND u.update_id=?""",
+                   voice_update),
+    # The batch of the job, from its key ("bot:<batch>", "bot:<batch>:attempt:<n>"), and its notes. A job's input is
+    # frozen when it is queued: these notes are what the runner wrote into the curator's input.json.
+    "curator_jobs": [[key.removeprefix(BOT_BATCH_PREFIX).partition(BOT_ATTEMPT_SUFFIX)[0], notes] for key, notes in rows(
+        """SELECT j.batch_key, json_extract(j.input, '$.notes') FROM curator_job j
+           WHERE j.tenant_slug='kolos' AND j.state='done' AND EXISTS (
+             SELECT 1 FROM json_each(j.result, '$.slots') s
+             WHERE json_extract(s.value, '$.slot_id')=?)""", slot)],
 }))
 PY
 SH
@@ -565,6 +577,16 @@ dist_used() {
   local last
   last=$(sed -n 's/^dist=//p' "$1" 2>/dev/null | tail -n 1) || last=
   if [[ $last == cache ]]; then echo cache; else echo build; fi
+}
+
+# project_left: what Docker still holds of the install's project; exit 1 when the daemon does not answer, because an
+# empty list proves nothing then.
+project_left() {
+  local label="label=com.docker.compose.project=$PROJECT" containers volumes networks
+  containers=$(docker ps -aq --filter "$label") || return 1
+  volumes=$(docker volume ls -q --filter "$label") || return 1
+  networks=$(docker network ls -q --filter "$label") || return 1
+  echo "$(wc -w <<<"$containers") containers, $(wc -w <<<"$volumes") volumes, $(wc -w <<<"$networks") networks"
 }
 
 # run_clean ROOT LOG FILE [VAR=VALUE...]: one block or snippet from the root, with nothing of this environment.
@@ -698,9 +720,10 @@ main() {
     run_step ${#STEPS[@]} || return 1
     # The teardown block exits 0: the project must also be empty and the port free.
     local left
-    left="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | wc -l) containers,"
-    left+=" $(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l) volumes,"
-    left+=" $(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l) networks"
+    if ! left=$(project_left); then
+      failed_reason="docker does not answer after the teardown: $PROJECT is not proven empty"
+      return 1
+    fi
     if [[ $left != "0 containers, 0 volumes, 0 networks" ]] || [[ -n $(ss -Hltn "sport = :$port") ]]; then
       failed_reason="after the teardown $PROJECT still has $left; port $port: $(ss -Hltn "sport = :$port" | wc -l) listeners"
       return 1
