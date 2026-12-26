@@ -331,13 +331,30 @@ class Store:
                             (result.state, json.dumps(merged), result.error, delivery.tenant_slug, delivery.id))
             for part in result.parts:
                 self.db.execute("""INSERT INTO part VALUES(?,?,?,?,?,?)
-                    ON CONFLICT(tenant_slug,delivery_id,kind,external_id) DO NOTHING""",
+                    ON CONFLICT(tenant_slug,delivery_id,kind,external_id)
+                    DO UPDATE SET url=excluded.url WHERE part.url IS NULL AND excluded.url IS NOT NULL""",
                     (part.id, part.tenant_slug, part.delivery_id, part.kind, part.external_id, part.url))
             self._event(delivery.tenant_slug, result.state, slot_id=delivery.slot_id,
                         delivery_id=delivery.id, details={"error": result.error, "external_ids": merged})
         delivery.external_ids = merged
         delivery.state = result.state
         delivery.error = result.error
+
+    def record_reconciliation(self, delivery: Delivery, result: Result) -> bool:
+        """Apply new evidence to the current delivery under the tick lock."""
+        if result.state in (State.UNKNOWN, State.ACCEPTED) and delivery.error:
+            result = result.model_copy(update={"error": delivery.error})
+        if (result.state == delivery.state and result.error == delivery.error
+                and delivery.external_ids | result.external_ids == delivery.external_ids):
+            if not result.parts:
+                return False
+            known = {(p.kind, p.external_id): p.url for p in self.parts(delivery.tenant_slug, delivery.id)}
+            if all(p.tenant_slug == delivery.tenant_slug and p.delivery_id == delivery.id
+                   and (p.kind, p.external_id) in known
+                   and (p.url is None or known[p.kind, p.external_id] is not None) for p in result.parts):
+                return False
+        self.checkpoint(delivery, result)
+        return True
 
     def resolve_unknown(self, tenant: str, delivery_id: str, outcome: State,
                         evidence: str, external_ids: list[str]) -> None:

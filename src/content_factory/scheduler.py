@@ -22,6 +22,7 @@ class TickReport:
     blocked: int = 0
     skipped: int = 0
     reconciled: int = 0
+    stuck: int = 0
     deferred: int = 0
     missed: int = 0
 
@@ -84,15 +85,21 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             if isinstance(adapter, PostizPublisher):
                 adapter.clock = clock
             result = adapter.reconcile(delivery)
-            store.checkpoint(delivery, result)
-            report.reconciled += 1
-            emit(f"reconcile {delivery.id} {result.state}")
+            if store.record_reconciliation(delivery, result):
+                report.reconciled += 1
+                emit(f"reconcile {delivery.id} {result.state}")
         except PolicyBlocked:
-            continue
+            pass
         except (PublisherError, ValueError) as exc:
             # Failure of a read cannot prove that an accepted write failed.
             store.event(tenant.slug, "reconcile_error", slot_id=delivery.slot_id, delivery_id=delivery.id,
                         details={"error": str(exc)})
+
+        if (delivery.state in (State.ACCEPTED, State.UNKNOWN) and delivery.created_at is not None
+                and clock() - delivery.created_at >= timedelta(hours=1)):
+            report.stuck += 1
+            emit(f"stuck {delivery.id} channel={delivery.channel_id} state={delivery.state} "
+                 f"since={delivery.created_at.isoformat()} requires review")
 
     for slot in store.slots(tenant.slug):
         if slot.cancelled or slot.missed or slot.at > clock():

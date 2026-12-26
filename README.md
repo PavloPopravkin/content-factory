@@ -123,6 +123,9 @@ an incomplete multi-request publication. Event records and checkpoints commit at
 - Tick reconciles `accepted`/`unknown` through read-only adapter hooks when it can identify the external job.
   Telegram lost responses and Meta responses without final IDs need manual verification. No ID is invented.
   A failed reconciliation read records an event and preserves the delivery state and original error.
+  Unchanged results do not rewrite deliveries or add checkpoints. The original error stays visible
+  while unresolved. The tick summary counts changed results in `reconciled`. Each tick reports
+  unresolved attempts aged one hour or more as `stuck`, even during blackout or a read failure.
 
 Admission runs at actual send time, against attempted publication history, before **each HTTP request**.
 Attempted/uncertain/failed slots conservatively consume caps and gaps; queued slots do not deadlock one another.

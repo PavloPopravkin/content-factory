@@ -191,7 +191,8 @@ def test_reconcile_never_turns_read_error_into_failed(respx_mock, store, tenant,
     delivery = store.begin_delivery(slot, slot.channel_ids[0], at=now)
     store.checkpoint(delivery, Result(state=State.ACCEPTED, external_ids={"post_id": "p1"}))
     respx_mock.get("https://postiz.test/api/public/v1/posts").respond(401, json={})
-    tick(store, tenant, clock=lambda: now, client=client)
+    report = tick(store, tenant, clock=lambda: now + timedelta(hours=1), client=client)
+    assert report.stuck == 1
     assert store.deliveries(tenant.slug)[0].state == State.ACCEPTED
 
 
@@ -255,5 +256,48 @@ def test_reconciliation_obeys_blackout(respx_mock, store, tenant, slot, client, 
     delivery = store.begin_delivery(slot, slot.channel_ids[0], at=slot.at)
     store.checkpoint(delivery, Result(state=State.ACCEPTED, external_ids={"post_id": "p1"}))
     report = tick(store, tenant, clock=lambda: datetime.fromisoformat("2026-10-23T16:00:00+03:00"), client=client)
+    assert report.stuck == 1
     assert report.reconciled == 0 and len(respx_mock.calls) == 0
     assert store.deliveries(tenant.slug)[0].state == State.ACCEPTED
+
+
+def test_repeated_unknown_keeps_cause_and_alerts_without_writes(store, tenant, slot, now, client, monkeypatch):
+    telegram(tenant, monkeypatch)
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, slot.channel_ids[0], at=now)
+    store.checkpoint(delivery, Result(state=State.UNKNOWN, error="original timeout"))
+    store.db.execute("""CREATE TEMP TRIGGER no_rewrite BEFORE UPDATE ON delivery
+                        BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END""")
+    messages = []
+    for minutes in (59, 60, 61):
+        report = tick(store, tenant, clock=lambda minutes=minutes: now + timedelta(minutes=minutes), client=client,
+                      emit=messages.append)
+        assert report.reconciled == 0
+        assert report.stuck == int(minutes >= 60)
+    assert sum(f"stuck {delivery.id}" in message for message in messages) == 2
+    assert store.deliveries(tenant.slug)[0].error == "original timeout"
+    assert store.db.execute("SELECT COUNT(*) FROM event_log WHERE event='unknown'").fetchone()[0] == 1
+
+
+def test_reconcile_tracks_new_evidence_once_and_resolves(respx_mock, store, tenant, slot, now, client, monkeypatch):
+    channel = tenant.channels[0]
+    channel.publisher = "postiz"
+    monkeypatch.setenv(channel.secret_ref, "placeholder")
+    monkeypatch.setenv("CF_POSTIZ_URL", "https://postiz.test")
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, channel.id, at=now)
+    store.checkpoint(delivery, Result(state=State.UNKNOWN, external_ids={"post_id": "p1"}, error="timeout"))
+    route = respx_mock.get("https://postiz.test/api/public/v1/posts")
+    post = {"id": "p1", "state": "ERROR", "releaseId": "r1"}
+    route.respond(200, json={"posts": [post]})
+    for expected in (1, 0):
+        report = tick(store, tenant, clock=lambda: now + timedelta(hours=1), client=client)
+        assert report.reconciled == expected and report.stuck == 1
+        assert store.deliveries(tenant.slug)[0].error == "timeout"
+    assert len(store.parts(tenant.slug, delivery.id)) == 1
+    url = "https://social.test/r1"
+    route.respond(200, json={"posts": [{**post, "state": "PUBLISHED", "releaseURL": url}]})
+    report = tick(store, tenant, clock=lambda: now + timedelta(hours=2), client=client)
+    assert report.reconciled == 1 and report.stuck == 0
+    assert store.parts(tenant.slug, delivery.id)[0].url == url
+    assert store.deliveries(tenant.slug)[0].error is None
