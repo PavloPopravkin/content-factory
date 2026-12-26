@@ -128,7 +128,7 @@ clean() {
     -f deploy/compose.test.yml -f deploy/compose.demo.yml "${ipam[@]}" -f deploy/compose.clean.yml "$@")
 }
 # Later blocks add these below. A value inherited from the caller's shell is dropped here, before any block reads it.
-unset factory_rev postiz_image stt_image stt_image_id photo_update voice_update close_update voice_words slot
+unset factory_rev postiz_image stt_image stt_image_id photo_update photo_message voice_update voice_message close_update close_message voice_words slot
 RC
 } > cf-clean.rc
 cat cf-clean.rc
@@ -301,11 +301,13 @@ clean logs --tail 5 cft-tick
 **8. Materials into the bot.** A synthetic photo (drawn here, no camera, no stock) with a caption, a synthetic voice
 note ([examples/clean-install/materials](examples/clean-install/materials/README.md)), then "готово", which closes the
 batch. The simulator turns each request into a real Telegram update for the bot. The block keeps the ID of each update in
-`cf-clean.rc`: a second run sends nothing again and goes on waiting for the same updates. It waits for the bot's success
-reply to "готово" (`batch_finished` in `src/content_factory/bot/texts.py`, in any of its languages) and fails after
-180 s with the bot's answers when any other reply, an error text included, came instead. Then it waits for the
-transcript of `cft-stt`: at least two of the three key words of the note, whatever the case and the punctuation. That
-limit is the bot's own worst case, about ten minutes, computed from its constants.
+`cf-clean.rc`: a second run sends nothing again and goes on waiting for the same updates. A send whose answer was lost
+stays there as `unconfirmed`: the bot may already have that update, so the next run sends nothing and stops; remove the
+install with block 13 and start a new one. The block waits for the bot's success reply after this "готово"
+(`batch_finished` in `src/content_factory/bot/texts.py`, in any of its languages) and fails with the bot's answers when
+only other replies, an error text included, came within the limit. Then it waits for the transcript of `cft-stt`: at
+least two of the three key words of the note, whatever the case and the punctuation. Both limits are estimates from the
+bot's constants with half as much again on top: about five minutes for the reply, about fifteen for the transcript.
 
 <!-- clean-install:8 -->
 ```bash
@@ -323,20 +325,27 @@ for x in (330, 470, 610, 750):
     draw.arc((x - 60, 560, x + 60, 820), 250, 290, fill="#f3d9a4", width=14)
 image.save(sys.argv[1], "JPEG", quality=88)
 PY
-send() {  # NAME CURL-ARGS...: one update to the bot, sent once; its ID is recorded under NAME
-  local name=$1 answer id
+send() {  # NAME_update CURL-ARGS...: one update to the bot, sent once; records its ID and its message's (NAME_message)
+  local name=$1 answer ids
   shift
+  if [ "${!name:-}" = unconfirmed ]; then
+    echo "$name is unconfirmed: the bot may already have this update, nothing is sent again; start a new install" >&2
+    exit 1
+  fi
   if [ -n "${!name:-}" ]; then echo "$name=${!name}: sent before"; return; fi
+  echo "$name=unconfirmed" >> cf-clean.rc  # before the send: a lost answer must not lead to a second one
   answer=$(curl -fsS "$@" "http://127.0.0.1:$CFT_PORT/sim/inject")
-  id=$("$venv/bin/python" -c 'import json, sys; print(int(json.loads(sys.argv[1])["update"]["update_id"]))' "$answer")
-  printf '%s=%q\n' "$name" "$id" >> cf-clean.rc
-  printf -v "$name" %s "$id"
-  echo "$name=$id"
+  ids=$("$venv/bin/python" -c 'import json, sys
+update = json.loads(sys.argv[1])["update"]
+print(int(update["update_id"]), int(update["message"]["message_id"]))' "$answer")
+  sed -i "s/^$name=unconfirmed\$/$name=${ids% *}\n${name%_update}_message=${ids#* }/" cf-clean.rc
+  . ./cf-clean.rc
+  echo "$name=${!name}"
 }
 send photo_update --form-string 'text=Свіжий житній хліб з печі' -F 'photo=@materials/kolos-bread.jpg;type=image/jpeg'
 send voice_update -F "voice=@$factory/examples/clean-install/materials/voice.ogg;type=audio/ogg"
 send close_update -H 'Content-Type: application/json' -d '{"text":"готово"}'
-"$venv/bin/python" - "http://127.0.0.1:$CFT_PORT/sim/log?wait=0" <<'PY'
+"$venv/bin/python" - "http://127.0.0.1:$CFT_PORT/sim/log?wait=0" "$close_message" <<'PY'
 import json
 import sys
 import time
@@ -347,14 +356,14 @@ from content_factory.bot.voice import VOICE_RUNTIME
 
 # The reply that closes a batch ("Сбор материалов завершён. Готовлю пост."): the same phrase of every language.
 success = {phrases["batch_finished"] for phrases in TEXTS.values()}
-# The bot may transcribe the voice note before it answers: one transcription (90 s) and 90 s for everything else.
-limit = int(VOICE_RUNTIME.total_seconds()) + 90
+# The bot may transcribe the voice note before it answers: one transcription (90 s) and 90 s for everything else, x 1.5.
+limit = int(1.5 * (VOICE_RUNTIME.total_seconds() + 90))
+close = int(sys.argv[2])  # the log numbers the messages of both sides in one sequence: later answers have a higher ID
 deadline = time.monotonic() + limit
 while True:
     with urllib.request.urlopen(sys.argv[1], timeout=30) as reply:
         messages = json.load(reply)["messages"]
-    done = [i for i, m in enumerate(messages) if m.get("side") != "bot" and m.get("text") == "готово"]
-    answers = [m.get("text", "") for m in messages[done[-1] + 1:] if m.get("side") == "bot"] if done else []
+    answers = [m.get("text", "") for m in messages if m.get("side") == "bot" and m["id"] > close]
     finished = any(answer in success for answer in answers)
     if finished or time.monotonic() > deadline:
         for message in messages:
@@ -377,12 +386,12 @@ from content_factory.bot.ingress import RETRY_AFTER_S, VOICE_MAX_ATTEMPTS, VOICE
 from content_factory.bot.voice import VOICE_RUNTIME
 
 db, update, words = sys.argv[1], int(sys.argv[2]), sys.argv[3].split()
-# The bot's worst case: one failed download and its pause (60 s), every transcription up to its limit (3 x 90 s), the
-# growing pauses between them (60 + 120 s), the wait for the bot's next round before each of these (4 x 2 s), and 60 s
-# for the HTTP calls around them (20 s timeout each: getFile, the file, a reply).
-limit = int(RETRY_AFTER_S + VOICE_MAX_ATTEMPTS * VOICE_RUNTIME.total_seconds()
-            + sum(n * VOICE_RETRY_STEP.total_seconds() for n in range(1, VOICE_MAX_ATTEMPTS))
-            + (VOICE_MAX_ATTEMPTS + 1) * BotSettings.pump_interval + 60)
+# An estimate, not a bound: one failed download and its pause (60 s), every transcription up to its limit (3 x 90 s),
+# the growing pauses between them (60 + 120 s), the wait for the bot's next round before each of these (4 x 2 s), and
+# 60 s for the HTTP calls around them. Half as much again on top covers what the sum leaves out.
+limit = int(1.5 * (RETRY_AFTER_S + VOICE_MAX_ATTEMPTS * VOICE_RUNTIME.total_seconds()
+                   + sum(n * VOICE_RETRY_STEP.total_seconds() for n in range(1, VOICE_MAX_ATTEMPTS))
+                   + (VOICE_MAX_ATTEMPTS + 1) * BotSettings.pump_interval + 60))
 deadline = time.monotonic() + limit
 while True:
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)

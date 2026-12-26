@@ -540,9 +540,10 @@ print(json.dumps({
                       LEFT JOIN asset a ON a.id=u.asset_id AND a.tenant_slug=u.tenant_slug
                       WHERE u.tenant_slug='kolos' AND u.kind='voice' AND u.bot_id='7001' AND u.update_id=?""",
                    voice_update),
-    # The batch of the job, from its key ("bot:<batch>", "bot:<batch>:attempt:<n>"), and its notes. A job's input is
-    # frozen when it is queued: these notes are what the runner wrote into the curator's input.json.
-    "curator_jobs": [[key.removeprefix(BOT_BATCH_PREFIX).partition(BOT_ATTEMPT_SUFFIX)[0], notes] for key, notes in rows(
+    # The batch of the job, from its key ("bot:<batch>", "bot:<batch>:attempt:<n>"; any other key names no batch), and
+    # its notes. A job's input is frozen when it is queued: these notes are what the runner wrote into input.json.
+    "curator_jobs": [[key.removeprefix(BOT_BATCH_PREFIX).partition(BOT_ATTEMPT_SUFFIX)[0]
+                      if key.startswith(BOT_BATCH_PREFIX) else None, notes] for key, notes in rows(
         """SELECT j.batch_key, json_extract(j.input, '$.notes') FROM curator_job j
            WHERE j.tenant_slug='kolos' AND j.state='done' AND EXISTS (
              SELECT 1 FROM json_each(j.result, '$.slots') s
@@ -583,9 +584,9 @@ dist_used() {
 # empty list proves nothing then.
 project_left() {
   local label="label=com.docker.compose.project=$PROJECT" containers volumes networks
-  containers=$(docker ps -aq --filter "$label") || return 1
-  volumes=$(docker volume ls -q --filter "$label") || return 1
-  networks=$(docker network ls -q --filter "$label") || return 1
+  containers=$(clean_docker ps -aq --filter "$label") || return 1
+  volumes=$(clean_docker volume ls -q --filter "$label") || return 1
+  networks=$(clean_docker network ls -q --filter "$label") || return 1
   echo "$(wc -w <<<"$containers") containers, $(wc -w <<<"$volumes") volumes, $(wc -w <<<"$networks") networks"
 }
 
@@ -704,7 +705,7 @@ main() {
   }
   snippet() {  # step writer
     "$2" "$root/check/$1.sh"
-    run_clean "$root" "$root/check/logs/$1.log" "$root/check/$1.sh" ||
+    run_clean "$root" "$root/check/logs/$1.log" "$root/check/$1.sh" DOCKER_HOST="unix://$DOCKER_SOCK" ||
       { fail_at "$1" "$(last_line "$root/check/logs/$1.log")"; return 1; }
   }
   rc_value() {  # name: a value of cf-clean.rc (its paths), read by bash itself

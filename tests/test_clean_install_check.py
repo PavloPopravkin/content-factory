@@ -206,8 +206,9 @@ def test_nothing_that_a_later_block_records_is_taken_from_the_callers_shell(bloc
         text = (blocks / f"{number}.sh").read_text(encoding="utf-8")
         for line in re.findall(r"printf '%s=%q\\n' (.+) >> cf-clean\.rc", text):
             recorded.update(re.findall(r'(\w+) "\$', line))
-        recorded.update(re.findall(r"^send (\w+) ", text, re.M))
-    assert {"stt_image", "stt_image_id", "voice_update", "slot"} <= recorded
+        for name in re.findall(r"^send (\w+)_update ", text, re.M):
+            recorded.update((f"{name}_update", f"{name}_message"))
+    assert {"stt_image", "stt_image_id", "voice_update", "close_message", "slot"} <= recorded
     assert set(UNSET.split()[1:]) == recorded
     inherited = {name: "inherited" for name in recorded}
     made = run_block(blocks / "1.sh", tmp_path, {**inherited, "CF_FACTORY_SRC": GOOD_SOURCE, "CF_POSTIZ_SRC": GOOD_SOURCE})
@@ -384,11 +385,33 @@ def test_blocks_four_and_thirteen_fail_when_the_daemon_does_not_answer(blocks, t
     assert "docker image rm" not in calls.read_text()
 
 
+def with_stub_docker(tmp_path, body, function, **env):
+    """A function of the script with a docker stub first on its CLEAN_PATH."""
+    executable(tmp_path / "bin/docker", body)
+    return subprocess.run(["bash", "-c", 'source "$1"; CLEAN_PATH=$2:$CLEAN_PATH; "$3"', "_", str(SCRIPT),
+                           str(tmp_path / "bin"), function], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, **env})
+
+
+def test_every_docker_call_of_the_check_uses_the_system_socket(tmp_path):
+    seen = tmp_path / "seen.log"
+    for function, calls in (("project_left", 3), ("docker_root_dir", 1)):
+        seen.write_text("")
+        done = with_stub_docker(tmp_path, f'echo "$DOCKER_HOST|$DOCKER_CONTEXT" >> "{seen}"', function,
+                                DOCKER_HOST="unix:///caller-side.sock", DOCKER_CONTEXT="caller")
+        assert done.returncode == 0, done.stderr
+        assert seen.read_text().splitlines() == ["unix:///var/run/docker.sock|"] * calls, function
+    # The CLI starts in clean_docker alone; the snippets (gate-binds, checks) get the same socket.
+    code = [line.strip() for line in SCRIPT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")]
+    assert [line for line in code if re.search(r"(^|[(|;&!] *|\b(if|then|do|env) +)docker ", line)] == []
+    assert [line for line in code if 'docker "$@"' in line] == [
+        'env -i PATH="$CLEAN_PATH" HOME=/nonexistent DOCKER_HOST="unix://$DOCKER_SOCK" docker "$@"']
+    assert any(line.endswith('"$root/check/$1.sh" DOCKER_HOST="unix://$DOCKER_SOCK" ||') for line in code)
+
+
 def test_the_check_does_not_call_a_project_empty_when_the_daemon_does_not_answer(tmp_path):
     def left(body):
-        executable(tmp_path / "bin/docker", body)
-        return subprocess.run(["bash", "-c", 'source "$1"; project_left', "_", str(SCRIPT)], capture_output=True, text=True,
-                              timeout=60, env={**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"})
+        return with_stub_docker(tmp_path, body, "project_left")
     assert left(":").stdout == "0 containers, 0 volumes, 0 networks\n"
     assert left('[ "$1" != ps ] || printf "a\\nb\\n"').stdout == "2 containers, 0 volumes, 0 networks\n"
     for broken in ("exit 1", '[ "$1" != network ]'):
@@ -443,26 +466,29 @@ def sim_log(messages):
     return server
 
 
-# The block waits 120 s: the clock of the run is sped up so that a refusal shows in a fraction of a second.
+# The block waits for minutes: the clock of the run is sped up so that a refusal shows in a fraction of a second.
 FAST_CLOCK = ("import sys, time\n_real, _sleep = time.monotonic, time.sleep\n"
               "time.monotonic = lambda: _real() * 5000\ntime.sleep = lambda s: _sleep(s / 5000)\n"
               "sys.argv = sys.argv[1:]\nexec(compile(open(sys.argv[0]).read(), sys.argv[0], 'exec'))\n")
 
 
-def wait_for_the_bot(blocks, tmp_path, messages):
+def wait_for_the_bot(blocks, tmp_path, messages, close=None):
+    """`close`: the message ID that the block recorded for its "готово"; by default the first one in the log."""
+    close = close or next(m["id"] for m in messages if m["side"] == "person")
     script = tmp_path / "wait.py"
     script.write_text(heredocs(blocks / "8.sh")[1], encoding="utf-8")
     server = sim_log(messages)
     try:
         return subprocess.run([sys.executable, "-c", FAST_CLOCK, str(script),
-                               f"http://127.0.0.1:{server.server_port}/sim/log?wait=0"],
+                               f"http://127.0.0.1:{server.server_port}/sim/log?wait=0", str(close)],
                               capture_output=True, text=True, timeout=60, env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
     finally:
         server.shutdown()
 
 
 def chat(*items):
-    return [{"side": side, "text": text} for side, text in items]
+    """Messages of /sim/log: both sides share one sequence of IDs (new_message_id in the fork's telegram_fake.py)."""
+    return [{"id": number, "side": side, "text": text} for number, (side, text) in enumerate(items, 1)]
 
 
 @pytest.mark.parametrize("reply", ["Сбор материалов завершён. Готовлю пост.", "Збір матеріалів завершено. Готую пост.",
@@ -486,6 +512,21 @@ def test_block_eight_fails_on_any_other_answer(blocks, tmp_path, name, messages)
     assert "batch-finished reply" in result.stderr
 
 
+def test_block_eight_counts_the_answers_after_its_own_close_not_after_the_last_one(blocks, tmp_path):
+    success = "Сбор материалов завершён. Готовлю пост."
+    log = chat(("bot", success), ("person", "готово"), ("bot", success), ("person", "готово"))
+    own = wait_for_the_bot(blocks, tmp_path, log, close=2)
+    assert own.returncode == 0, own.stderr
+    last = wait_for_the_bot(blocks, tmp_path, log, close=4)  # the answers before this close are not its answers
+    assert last.returncode != 0 and "(answers: [])" in last.stderr
+
+
+def test_block_eight_waits_for_the_reply_with_a_reserve(blocks, tmp_path):
+    result = wait_for_the_bot(blocks, tmp_path, chat(("person", "готово")))
+    # With the bot's own constants the reply can come at second 188 (review of 26.12.2026).
+    assert int(re.search(r"within (\d+) s", result.stderr)[1]) >= 188 + 60
+
+
 def test_the_batch_finished_phrase_is_still_what_the_bot_says():
     from content_factory.bot.texts import TEXTS
     assert set(TEXTS) == {"uk", "ru", "en"} and all("batch_finished" in phrases for phrases in TEXTS.values())
@@ -493,26 +534,45 @@ def test_the_batch_finished_phrase_is_still_what_the_bot_says():
 
 # --- block 8: every update is sent once ----------------------------------------------------------------------------
 
-def test_a_second_run_of_block_eight_sends_nothing_again(blocks, tmp_path):
-    text = (blocks / "8.sh").read_text(encoding="utf-8")
+def block_eight_sends(blocks, tmp_path):
+    """The sends of block 8 with a curl stub that logs what the bot got. LOST=<text>: the answer to that send is lost."""
+    text =(blocks / "8.sh").read_text(encoding="utf-8")
     sends = tmp_path / "sends.sh"
     sends.write_text(". ./cf-clean.rc\n" + text[text.index("send() {"):text.index('"$venv/bin/python" - "http://')], encoding="utf-8")
     executable(tmp_path / "venv/bin/python", f'exec "{sys.executable}" "$@"')
-    executable(tmp_path / "bin/curl", '[ -z "$BOT_DOWN" ] || exit 22\n'
-               f'echo "$*" >> "{tmp_path}/curl.log"\nn=$(wc -l < "{tmp_path}/curl.log")\n'
-               'echo "{\\"ok\\": true, \\"update\\": {\\"update_id\\": $((100 + n))}}"')
+    executable(tmp_path / "bin/curl", f'echo "$*" >> "{tmp_path}/curl.log"\nn=$(wc -l < "{tmp_path}/curl.log")\n'
+               '[ -z "$LOST" ] || case "$*" in *"$LOST"*) exit 52 ;; esac\n'
+               'echo "{\\"ok\\": true, \\"update\\": {\\"update_id\\": $((100 + n)), '
+               '\\"message\\": {\\"message_id\\": $((n))}}}"')
     rc = tmp_path / "cf-clean.rc"
     rc.write_text(f"venv={tmp_path}/venv; factory=/factory; CFT_PORT=4057\n{UNSET}\n")
-    env = {"PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "voice_update": "7"}
-    refused = run_block(sends, tmp_path, {**env, "BOT_DOWN": "1"})
-    assert refused.returncode == 22 and "_update=" not in rc.read_text()
+    return sends, rc, {"PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "voice_update": "7"}
+
+
+def test_a_second_run_of_block_eight_sends_nothing_again(blocks, tmp_path):
+    sends, rc, env = block_eight_sends(blocks, tmp_path)
     for _ in range(2):
         done = run_block(sends, tmp_path, env)
         assert done.returncode == 0, done.stderr
     logged = (tmp_path / "curl.log").read_text().splitlines()
     assert len(logged) == 3 and "photo=@" in logged[0] and "voice=@" in logged[1] and "готово" in logged[2]
-    assert rc.read_text().splitlines()[-3:] == ["photo_update=101", "voice_update=102", "close_update=103"]
+    assert rc.read_text().splitlines()[-6:] == ["photo_update=101", "photo_message=1", "voice_update=102",
+                                                "voice_message=2", "close_update=103", "close_message=3"]
     assert "voice_update=102: sent before" in done.stdout
+
+
+@pytest.mark.parametrize("name, sent, lost", [("photo_update", 1, "photo=@"), ("voice_update", 2, "voice=@"),
+                                              ("close_update", 3, "готово")])
+def test_an_update_whose_answer_was_lost_is_never_sent_again(blocks, tmp_path, name, sent, lost):
+    sends, rc, env = block_eight_sends(blocks, tmp_path)
+    first = run_block(sends, tmp_path, {**env, "LOST": lost})
+    assert first.returncode == 52 and rc.read_text().splitlines()[-1] == f"{name}=unconfirmed"
+    for _ in range(2):  # the answers come through again
+        again = run_block(sends, tmp_path, env)
+        assert again.returncode != 0
+        assert again.stderr == (f"{name} is unconfirmed: the bot may already have this update, nothing is sent again; "
+                                "start a new install\n")
+    assert len((tmp_path / "curl.log").read_text().splitlines()) == sent
 
 
 # --- block 8: the voice note must come back as text -----------------------------------------------------------------
@@ -574,7 +634,7 @@ def test_block_eight_waits_as_long_as_the_bot_may_need(blocks, tmp_path):
         if attempt < VOICE_MAX_ATTEMPTS:
             worst += attempt * VOICE_RETRY_STEP.total_seconds()
     result = wait_for_the_voice(blocks, tmp_path, asset=False)
-    assert int(re.search(r"within (\d+) s", result.stderr)[1]) > worst
+    assert int(re.search(r"within (\d+) s", result.stderr)[1]) >= 1.5 * worst
 
 
 def test_the_voice_note_goes_before_the_batch_is_closed_and_its_text_has_the_words():
@@ -1022,6 +1082,7 @@ def test_checks_of_the_receipt_status_audit_and_demo(tmp_path):
     ({"jobs": 0}, "0 curator jobs made slot slot1"),
     ({"job_batch": "b2"}, "the voice note is in batch b1, slot slot1 was made from batch b2"),  # the text is equal
     ({"batch": None, "job_batch": None}, "the voice note is in batch None"),
+    ({"job_batch": None}, "slot slot1 was made from batch None"),  # the job's key is not a batch key
 ])
 def test_voice_ok_needs_the_transcript_in_the_curators_notes(tmp_path, kwargs, message):
     failed = call("check_result", str(evidence(tmp_path / "x", **kwargs)))
@@ -1050,7 +1111,7 @@ def test_the_evidence_snippet_reads_the_voice_and_the_notes_of_the_slots_own_job
     for update, batch in ((2, "b0"), (3, "b1")):  # the same text twice: block 8 sent update 2
         insert("ingress_update", bot_id="7001", update_id=update, tenant_slug="kolos", kind="voice", asset_id="a1",
                batch_id=batch, ts="2026-12-15T10:00:00+00:00")
-    for number, (slot, key) in enumerate((("slot1", "bot:b0:attempt:2"), ("slot2", "bot:b1"))):
+    for number, (slot, key) in enumerate((("slot1", "bot:b0:attempt:2"), ("slot2", "bot:b1"), ("slot3", "b0"))):
         insert("curator_job", id=f"j{number}", tenant_slug="kolos", batch_key=key, state="done", finished_at="2026-12-15T10:01:00+00:00", output="{}",
                input=json.dumps({"notes": f"notes of {slot}"}), result=json.dumps({"slots": [{"slot_id": slot}]}))
     con.commit()
@@ -1068,6 +1129,12 @@ cf() {{ :; }}
     got = json.loads((tmp_path / "check/db.json").read_text())
     assert got["voices"] == [[SPOKEN, None, "b0"]] and got["curator_jobs"] == [["b0", "notes of slot1"]]
     assert (tmp_path / "check/voice-words.txt").read_text() == "bread bakery morning\n"
+    # A key without "bot:" is not a batch key, even when it equals the batch of the voice note.
+    rc = tmp_path / "cf-clean.rc"
+    rc.write_text(rc.read_text().replace("slot=slot1", "slot=slot3"))
+    bare = run_block(snippet, tmp_path, {"PYTHONPATH": str(ROOT / "src")})
+    assert bare.returncode == 0, bare.stderr
+    assert json.loads((tmp_path / "check/db.json").read_text())["curator_jobs"] == [[None, "notes of slot3"]]
 
 
 def test_an_id_that_is_missing_never_matches(tmp_path):
