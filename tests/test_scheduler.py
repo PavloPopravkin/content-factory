@@ -1,4 +1,6 @@
+import json
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -134,9 +136,14 @@ def test_recheck_blackout_between_meta_steps(respx_mock, store, tenant, slot, ph
     slot.media_ids = [photo.id]
     store.add_asset(photo)
     store.add_slot(slot)
+
+    photo_ids = iter(["uploaded-photo", "restaged-photo"])
+
     def response(request):
+        assert parse_qs(request.content.decode())["published"] == ["false"]
         moment[0] += timedelta(seconds=2)
-        return httpx.Response(200, json={"id": "uploaded-photo"})
+        return httpx.Response(200, json={"id": next(photo_ids)})
+
     respx_mock.post("https://graph.facebook.com/v25.0/page/photos").mock(side_effect=response)
     report = tick(store, tenant, clock=lambda: moment[0], client=client)
     assert report.deferred == 1
@@ -153,8 +160,10 @@ def test_recheck_blackout_between_meta_steps(respx_mock, store, tenant, slot, ph
     assert tick(store, tenant, clock=lambda: moment[0], client=client).published == 1
     retried, = store.deliveries(tenant.slug)
     assert retried.id == delivery.id and retried.attempts == 2
-    assert retried.external_ids["photo_uploads"] == ["uploaded-photo"]
+    assert retried.external_ids["photo_uploads"] == ["restaged-photo"]
     assert feed.call_count == 1
+    form = parse_qs(feed.calls[0].request.content.decode())
+    assert json.loads(form["attached_media"][0]) == [{"media_fbid": "restaged-photo"}]
 
 
 def test_gate_blocks_first_request_after_fence(store, tenant, slot, now, client):
@@ -180,6 +189,11 @@ def test_recheck_cancellation_between_requests(respx_mock, store, tenant, slot, 
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
     respx_mock.post(TG + "/sendMessage").mock(side_effect=response)
     assert tick(store, tenant, clock=lambda: now, client=client).unknown == 1
+    delivery, = store.deliveries(tenant.slug)
+    assert delivery.state == State.UNKNOWN and delivery.next_attempt_at is None
+    part, = store.parts(tenant.slug, delivery.id)
+    assert part.external_id == "1"
+    assert tick(store, tenant, clock=lambda: now, client=client).reconciled == 1
     assert len(respx_mock.calls) == 1
 
 
