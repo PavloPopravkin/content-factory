@@ -147,28 +147,30 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 if result.state == State.SUBMITTING:
                     raise ValueError("publisher returned nonterminal submitting result")
                 store.checkpoint(delivery, result)
-            except PublishDeferred as exc:
+            except (PublishDeferred, PolicyBlocked) as exc:
                 if delivery is None:
-                    raise
-                if isinstance(adapter, PostizPublisher):
+                    if isinstance(exc, PublishDeferred):
+                        raise
+                    report.blocked += 1
+                    emit(f"blocked {slot.id}/{channel_id}: {exc}")
+                    continue
+                if isinstance(exc, PublishDeferred) and isinstance(adapter, PostizPublisher):
                     store.postpone_postiz(tenant.slug, adapter.rate_scope, adapter.api_limit, clock(), exc.retry_after)
                 if store.parts(tenant.slug, delivery.id):
                     # Earlier public effects cannot be replayed with a fresh publish call.
                     result = Result(state=State.UNKNOWN, error=str(exc))
                     store.checkpoint(delivery, result)
                 else:
-                    store.defer(delivery, at=clock() + timedelta(seconds=exc.retry_after), error=str(exc))
+                    # A local gate stops before the request. Recheck policy on the next tick.
+                    delay = exc.retry_after if isinstance(exc, PublishDeferred) else 0
+                    store.defer(delivery, at=clock() + timedelta(seconds=delay), error=str(exc))
                     result = Result(state=State.DEFERRED, error=str(exc))
             except (PublisherError, ValueError, OSError) as exc:
                 if delivery is None:
-                    if isinstance(exc, PolicyBlocked):
-                        report.blocked += 1
-                        emit(f"blocked {slot.id}/{channel_id}: {exc}")
-                    else:
-                        report.failed += 1
-                        store.event(tenant.slug, "preflight_failed", slot_id=slot.id,
-                                    details={"channel_id": channel_id, "error": str(exc)})
-                        emit(f"preflight failed {slot.id}/{channel_id}: {exc}")
+                    report.failed += 1
+                    store.event(tenant.slug, "preflight_failed", slot_id=slot.id,
+                                details={"channel_id": channel_id, "error": str(exc)})
+                    emit(f"preflight failed {slot.id}/{channel_id}: {exc}")
                     continue
                 uncertain = (getattr(exc, "uncertain", False) or bool(delivery.external_ids)
                              or bool(store.parts(tenant.slug, delivery.id)))

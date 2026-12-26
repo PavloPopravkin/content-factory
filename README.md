@@ -126,8 +126,9 @@ an incomplete multi-request publication. Event records and checkpoints commit at
 
 Admission runs at actual send time, against attempted publication history, before **each HTTP request**.
 Attempted/uncertain/failed slots conservatively consume caps and gaps; queued slots do not deadlock one another.
-Read-only reconciliation also respects blackout. If blackout or cancellation interrupts a sequence, known parts
-remain in the journal and the delivery stays uncertain. A remote job already accepted may finish independently;
+Read-only reconciliation also respects blackout. A policy stop before a request with only private
+uploads or no effects defers the delivery until the next eligible tick. Cancelled slots stay excluded.
+If any public part exists, it remains in the journal and the delivery stays uncertain. A remote job already accepted may finish independently;
 the factory cannot recall it by applying a later blackout.
 
 A verified failed publication can be replaced by a new slot after operator review. There is deliberately no

@@ -139,11 +139,34 @@ def test_recheck_blackout_between_meta_steps(respx_mock, store, tenant, slot, ph
         return httpx.Response(200, json={"id": "uploaded-photo"})
     respx_mock.post("https://graph.facebook.com/v25.0/page/photos").mock(side_effect=response)
     report = tick(store, tenant, clock=lambda: moment[0], client=client)
-    assert report.unknown == 1
+    assert report.deferred == 1
     assert len(respx_mock.calls) == 1
     delivery = store.deliveries(tenant.slug)[0]
     assert delivery.external_ids["photo_uploads"] == ["uploaded-photo"]
     assert "blackout" in delivery.error
+    assert delivery.next_attempt_at == moment[0]
+    assert tick(store, tenant, clock=lambda: moment[0], client=client).blocked == 1
+    assert len(respx_mock.calls) == 1
+
+    tenant.schedule.blackout = []
+    feed = respx_mock.post("https://graph.facebook.com/v25.0/page/feed").respond(200, json={"id": "post"})
+    assert tick(store, tenant, clock=lambda: moment[0], client=client).published == 1
+    retried, = store.deliveries(tenant.slug)
+    assert retried.id == delivery.id and retried.attempts == 2
+    assert retried.external_ids["photo_uploads"] == ["uploaded-photo"]
+    assert feed.call_count == 1
+
+
+def test_gate_blocks_first_request_after_fence(store, tenant, slot, now, client):
+    def factory(channel, session, gate, checkpoint):
+        store.cancel(tenant.slug, slot.id)
+        return DryPublisher(session, gate=gate, checkpoint=checkpoint)
+
+    store.add_slot(slot)
+    assert tick(store, tenant, clock=lambda: now, client=client, factory=factory).deferred == 1
+    assert tick(store, tenant, clock=lambda: now, client=client).published == 0
+    delivery, = store.deliveries(tenant.slug)
+    assert delivery.state == State.DEFERRED and delivery.attempts == 1
 
 
 def test_recheck_cancellation_between_requests(respx_mock, store, tenant, slot, photo, now, client, monkeypatch):
