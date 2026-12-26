@@ -124,7 +124,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             delivery: Delivery | None = None
             fingerprint: str | None = None
 
-            def send_gate() -> None:
+            def send_gate(slot: Slot = slot, channel_id: str = channel_id) -> None:
                 fresh = store.get_slot(tenant.slug, slot.id)
                 require_tenant(fresh)
                 if fresh.id != slot.id:
