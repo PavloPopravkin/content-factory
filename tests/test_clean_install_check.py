@@ -18,7 +18,7 @@ README = ROOT / "README.md"
 STEPS = ["inputs", "clone", "build-postiz", "build-stt", "reset", "tenants", "overlay", "bot", "curator", "approve",
          "wait", "receipt", "teardown"]
 TUESDAY = "2026-12-15T10:00:00+00:00"
-RESULT = re.compile(r"^(PASS curator=(offline|custom) voice=(ok|skipped) dist=(build|cache) t=\d+s"
+RESULT = re.compile(r"^(PASS curator=(offline|custom) voice=ok dist=(build|cache) t=\d+s"
                     r"|FAIL [a-z][a-z0-9-]* \S.*|HOLD shabbat \S+ window=\S+ resume=\S+ horizon=\d+min)$")
 
 
@@ -207,6 +207,7 @@ def stand(tmp_path):
                '  [ "$a" = -D ] && { echo "Content-Security-Policy: frame-ancestors \'self\'"; exit 0; }\n'
                'done\nprintf 200')
     (tmp_path / "cf-clean.rc").write_text(f"""root={tmp_path}; state={tmp_path}/state; postiz={tmp_path}/postiz; CFT_PORT=4057
+stt_image=postiz-cf-clean-stt:own
 clean() {{
   echo "clean $*" >> "{calls}"
   case "$1" in
@@ -214,6 +215,7 @@ clean() {{
     port) echo 127.0.0.1:4057 ;;
     logs) [ "$2" = cft-seed ] && echo "Web fixture user (ADMIN)" || true ;;
     ps) echo cid ;;
+    config) [ "$2" != --images ] || echo "${{CLEAN_STT_IMAGE:-postiz-cf-clean-stt:own}}" ;;
   esac
 }}
 """)
@@ -239,6 +241,78 @@ def test_block_seven_still_runs_to_the_end_when_up_succeeds(blocks, tmp_path):
     logged = calls.read_text().splitlines()
     assert any(line.startswith("reset.sh --record ") for line in logged)
     assert any(line.startswith("clean restart cft-bot") for line in logged)
+
+
+def test_block_seven_refuses_a_fork_that_runs_another_speech_image(blocks, tmp_path):
+    calls, env = stand(tmp_path)
+    result = run_block(blocks / "7.sh", tmp_path, {**env, "CLEAN_STT_IMAGE": "cft-stt:whisper-v1.8.2"})
+    assert result.returncode != 0 and "does not run postiz-cf-clean-stt:own" in result.stderr
+    assert "clean up" not in calls.read_text()
+
+
+# --- blocks 4 and 13: the speech image belongs to this install ------------------------------------------------------
+
+STAND_TAG = "cft-stt:whisper-v1.8.2"
+OWN_TAG = "postiz-cf-clean-stt:whisper-v1.8.2-0a1b2c3d"
+
+
+def images(tmp_path, present=()):
+    """A docker stub that keeps tags as files (content: the image ID) and logs its calls, as the fork's reset.sh does."""
+    tags, calls = tmp_path / "tags", tmp_path / "calls.log"
+    tags.mkdir()
+    calls.write_text("")
+    for tag, ident in dict(present).items():
+        (tags / tag).write_text(ident)
+    executable(tmp_path / "bin/docker", f"""echo "docker $*" >> "{calls}"
+for last; do :; done
+case "$1 $2" in
+  "image inspect") cat "{tags}/$last" 2>/dev/null ;;
+  "image rm") rm "{tags}/$last" ;;
+  "build -t") printf sha256:built > "{tags}/$3" ;;
+esac""")
+    executable(tmp_path / "bin/openssl", "echo 0a1b2c3d")
+    executable(tmp_path / "postiz/deploy/stand/reset.sh", f'echo "reset.sh $*" >> "{calls}"')
+    (tmp_path / "state").mkdir()
+    (tmp_path / "cf-clean.rc").write_text(f"state={tmp_path}/state; postiz={tmp_path}/postiz; factory=/factory\n")
+    return tags, calls, {"PATH": f"{tmp_path}/bin:{os.environ['PATH']}"}
+
+
+def test_the_speech_image_has_a_tag_of_the_install_and_the_teardown_removes_only_it(blocks, tmp_path):
+    tags, calls, env = images(tmp_path, {STAND_TAG: "sha256:built"})  # the same image under the stand's tag stays
+    built = run_block(blocks / "4.sh", tmp_path, env)
+    assert built.returncode == 0, built.stderr
+    assert f"docker build -t {OWN_TAG} /factory/deploy/stt" in calls.read_text()
+    (tmp_path / "state/objects.json").write_text("{}")
+    removed = run_block(blocks / "13.sh", tmp_path, env)
+    assert removed.returncode == 0, removed.stderr
+    logged = calls.read_text().splitlines()
+    assert not any(STAND_TAG in line.split() for line in logged)
+    assert [line for line in logged if " rm" in line] == [f"docker image rm {OWN_TAG}"]
+    assert logged.index(f"reset.sh --teardown {tmp_path}/state --apply") < logged.index(f"docker image rm {OWN_TAG}")
+    assert [path.name for path in tags.iterdir()] == [STAND_TAG]
+
+
+def test_block_four_never_builds_over_a_foreign_image(blocks, tmp_path):
+    tags, calls, env = images(tmp_path, {OWN_TAG: "sha256:foreign"})
+    result = run_block(blocks / "4.sh", tmp_path, env)
+    assert result.returncode != 0 and "was not built by this install" in result.stderr
+    assert "docker build" not in calls.read_text() and (tags / OWN_TAG).read_text() == "sha256:foreign"
+    assert "stt_image" not in (tmp_path / "cf-clean.rc").read_text()
+
+
+def test_the_teardown_without_a_record_leaves_a_speech_tag_that_was_moved(blocks, tmp_path):
+    tags, calls, env = images(tmp_path)
+    assert run_block(blocks / "4.sh", tmp_path, env).returncode == 0
+    (tags / OWN_TAG).write_text("sha256:other")
+    result = run_block(blocks / "13.sh", tmp_path, env)  # no objects.json: the install stopped before the stand
+    assert result.returncode != 0 and "left alone" in result.stderr
+    assert "reset.sh" not in calls.read_text() and (tags / OWN_TAG).exists()
+
+
+def test_clean_env_hands_the_speech_tag_to_compose():
+    text = README.read_text(encoding="utf-8")
+    block = text[text.index("<!-- clean-install:6 -->"):text.index("<!-- /clean-install:6 -->")]
+    assert '"$factory_rev" "$stt_image" >' in block and 'print(f"CFT_STT_IMAGE={stt_image}")' in block
 
 
 def test_block_five_pulls_images_before_the_stand_and_nothing_else_does():
@@ -319,6 +393,74 @@ def test_block_eight_fails_on_any_other_answer(blocks, tmp_path, name, messages)
 def test_the_batch_finished_phrase_is_still_what_the_bot_says():
     from content_factory.bot.texts import TEXTS
     assert set(TEXTS) == {"uk", "ru", "en"} and all("batch_finished" in phrases for phrases in TEXTS.values())
+
+
+# --- block 8: the voice note must come back as text -----------------------------------------------------------------
+
+SPOKEN = "Fresh rye bread is ready. Our bakery is open every morning."
+
+
+def voice_db(path, transcript=SPOKEN, media_error=None, asset=True, voice=True):
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE ingress_update(tenant_slug, update_id, kind, ts, asset_id, media_error, voice_attempts);
+        CREATE TABLE asset(id, tenant_slug, data);
+    """)
+    if voice:
+        con.execute("INSERT INTO ingress_update VALUES('kolos',2,'voice','2026-12-15T10:00:00+00:00',?,?,1)",
+                    ("a1" if asset else None, media_error))
+        con.execute("INSERT INTO asset VALUES('a1','kolos',?)",
+                    (json.dumps({"transcript": transcript} if transcript else {}),))
+    con.commit()
+    con.close()
+    return path
+
+
+def wait_for_the_voice(blocks, tmp_path, **db):
+    script = tmp_path / "voice.py"
+    script.write_text(heredocs(blocks / "8.sh")[2], encoding="utf-8")
+    return subprocess.run([sys.executable, "-c", FAST_CLOCK, str(script), str(voice_db(tmp_path / "v.db", **db)),
+                           "bread bakery morning"], capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("transcript", [SPOKEN, "fresh RYE, bread is ready! our bakery is open"])
+def test_block_eight_accepts_the_transcript_whatever_its_case_and_punctuation(blocks, tmp_path, transcript):
+    result = wait_for_the_voice(blocks, tmp_path, transcript=transcript)
+    assert result.returncode == 0, result.stderr
+    assert transcript in result.stdout
+
+
+@pytest.mark.parametrize("db, message", [
+    ({"asset": False}, "no transcript of the voice note within 480 s (1 attempts)"),
+    ({"voice": False}, "the bot stored no voice note"),
+    ({"asset": False, "media_error": "transcription_failed"}, "not transcribed: transcription_failed"),
+    ({"transcript": None}, "fewer than two of the words"),
+    ({"transcript": "Thank you for watching."}, "fewer than two of the words"),
+])
+def test_block_eight_fails_without_the_transcript(blocks, tmp_path, db, message):
+    result = wait_for_the_voice(blocks, tmp_path, **db)
+    assert result.returncode != 0 and message in result.stderr, result.stderr
+
+
+def test_the_voice_note_goes_before_the_batch_is_closed_and_its_text_has_the_words():
+    text = README.read_text(encoding="utf-8")
+    block = text[text.index("<!-- clean-install:8 -->"):text.index("<!-- /clean-install:8 -->")]
+    voice = block.index("voice=@$factory/examples/clean-install/materials/voice.ogg")
+    assert block.index("photo=@") < voice < block.index("готово")
+    words = re.search(r'^voice_words="([^"]+)"', block, re.M)[1].split()
+    assert SPOKEN in (ROOT / "examples/clean-install/materials/README.md").read_text(encoding="utf-8")
+    assert len(words) == 3 and all(word in SPOKEN for word in words)
+
+
+def test_the_preflight_names_a_missing_or_wrong_voice_fixture(tmp_path):
+    note = tmp_path / "voice.ogg"
+    assert "No such file" in call("voice_problem", str(note)).stdout
+    note.write_bytes(b"RIFF" + bytes(100))
+    assert "is not OGG Opus" in call("voice_problem", str(note)).stdout
+    note.write_bytes(b"OggS" + bytes(24) + b"OpusHead" + bytes(100_000))
+    assert "is over 100 KB" in call("voice_problem", str(note)).stdout
+    note.write_bytes(b"OggS" + bytes(24) + b"OpusHead" + bytes(5_000))
+    assert call("voice_problem", str(note)).stdout == ""
 
 
 # --- block 11: the DRAFT row is required next to `published` -------------------------------------------------------
@@ -705,8 +847,9 @@ def test_the_bind_snippet_keeps_the_bind_list_and_none_of_the_secrets(tmp_path):
 
 
 def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True, status=None, version=2, approved=2,
-             approval_version=2, method="sendPhoto"):
+             approval_version=2, method="sendPhoto", transcript=SPOKEN, notes=None, voices=1):
     path.mkdir()
+    (path / "voice-words.txt").write_text("bread bakery morning\n")
     (path / "receipts.json").write_text(json.dumps({"provider_posts": receipts, "receipts": [
         {"chat_id": -100, "method": method,
          **({"message_id": n + 1 if message_id is True else message_id} if message_id else {})}
@@ -719,18 +862,73 @@ def evidence(path, receipts=1, release="1", via="admin", demo=0, message_id=True
     (path / "db.json").write_text(json.dumps({
         "slot": [[version, approved]], "approvals": [[via, approval_version]],
         "deliveries": [["published", json.dumps(ids)]],
-        "kolos_drafts": [["p1"]], "demo_postiz": [[demo]],
+        "kolos_drafts": [["p1"]], "demo_postiz": [[demo]], "voices": [[transcript, None]] * voices,
+        "curator_notes": [[f"caption\n\n{transcript}" if notes is None else notes]],
     }))
     return path
 
 
 def test_checks_of_the_receipt_status_audit_and_demo(tmp_path):
     good = call("check_result", str(evidence(tmp_path / "good")))
-    assert good.returncode == 0 and good.stdout.strip() == "receipt message 1, published, via=admin, demo untouched"
+    assert good.returncode == 0 and good.stdout.strip() == (
+        "receipt message 1, published, via=admin, demo untouched, voice in the curator's notes")
     for name, kwargs, step in (("two", {"receipts": 2}, "check-receipts"), ("text", {"method": "sendMessage"}, "check-receipts"), ("digit", {"release": "\u00b2", "message_id": "\u00b2"}, "check-receipts"), ("release", {"release": "7"}, "check-status"),
                                ("via", {"via": "cli"}, "check-audit"), ("demo", {"demo": 1}, "check-demo")):
         failed = call("check_result", str(evidence(tmp_path / name, **kwargs)))
         assert failed.returncode == 1 and failed.stdout.split()[0] == step, (name, failed.stdout)
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"transcript": None}, "no transcript"),
+    ({"transcript": "Thank you for watching."}, "fewer than two of the words"),
+    ({"notes": "caption"}, "not in the notes of the curator job"),
+    ({"voices": 0}, "0 voice notes"),
+])
+def test_voice_ok_needs_the_transcript_in_the_curators_notes(tmp_path, kwargs, message):
+    failed = call("check_result", str(evidence(tmp_path / "x", **kwargs)))
+    assert failed.returncode == 1 and failed.stdout.startswith("check-voice ") and message in failed.stdout, failed.stdout
+
+
+def test_the_evidence_snippet_reads_the_voice_and_the_notes_of_the_slots_own_job(tmp_path):
+    """write_checks on the factory's real schema: a wrong column or JSON path fails here, not in the live run."""
+    from content_factory.storage import Store
+    db = tmp_path / "state/factory-data/factory.sqlite3"
+    db.parent.mkdir(parents=True)
+    (tmp_path / "check").mkdir()
+    store = Store(db)
+    store.migrate()
+    con = store.db
+    con.execute("PRAGMA foreign_keys=OFF")
+
+    def insert(table, **known):
+        """A row with the given values; every other required column gets a filler."""
+        for _, name, kind, notnull, default, _ in con.execute(f"PRAGMA table_info({table})").fetchall():
+            if notnull and default is None and name not in known:
+                known[name] = 1 if "INT" in kind.upper() else "x"
+        con.execute(f"INSERT INTO {table}({','.join(known)}) VALUES({','.join('?' * len(known))})", list(known.values()))
+
+    insert("asset", id="a1", tenant_slug="kolos", data=json.dumps({"transcript": SPOKEN}))
+    insert("ingress_update", bot_id="7001", update_id=2, tenant_slug="kolos", kind="voice", asset_id="a1",
+           ts="2026-12-15T10:00:00+00:00")
+    for number, slot in enumerate(("slot1", "slot2")):
+        insert("curator_job", id=f"j{number}", tenant_slug="kolos", batch_key=f"bot:{number}", state="done", finished_at="2026-12-15T10:01:00+00:00", output="{}",
+               input=json.dumps({"notes": f"notes of {slot}"}), result=json.dumps({"slots": [{"slot_id": slot}]}))
+    con.commit()
+    con.close()
+    (tmp_path / "venv/bin").mkdir(parents=True)
+    (tmp_path / "venv/bin/python").symlink_to(sys.executable)
+    (tmp_path / "cf-clean.rc").write_text(f"""state={tmp_path}/state; venv={tmp_path}/venv; slot=slot1
+voice_words="bread bakery morning"
+clean() {{ cat > /dev/null; echo '{{}}'; }}
+cf() {{ :; }}
+""")
+    snippet = tmp_path / "checks.sh"
+    assert call("write_checks", str(snippet)).returncode == 0
+    done = run_block(snippet, tmp_path)
+    assert done.returncode == 0, done.stderr
+    got = json.loads((tmp_path / "check/db.json").read_text())
+    assert got["voices"] == [[SPOKEN, None]] and got["curator_notes"] == [["notes of slot1"]]
+    assert (tmp_path / "check/voice-words.txt").read_text() == "bread bakery morning\n"
 
 
 def test_an_id_that_is_missing_never_matches(tmp_path):
@@ -782,8 +980,8 @@ def test_the_admin_approval_must_be_of_the_slots_current_version(tmp_path):
 
 
 def test_result_lines_are_one_line_each():
-    passed = call("result_pass", "offline", "skipped", "build", "1834")
-    assert passed.stdout == "PASS curator=offline voice=skipped dist=build t=1834s\n"
+    passed = call("result_pass", "offline", "ok", "build", "1834")
+    assert passed.stdout == "PASS curator=offline voice=ok dist=build t=1834s\n"
     failed = call("result_fail", "check-receipts", "2 receipts\n\tin the stub")
     assert failed.stdout == "FAIL check-receipts 2 receipts in the stub\n"
     long = call("result_fail", "reset", "x" * 500)
