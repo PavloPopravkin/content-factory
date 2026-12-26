@@ -129,15 +129,32 @@ export CF_TENANTS_ROOT=<рабочий каталог тенантов на /sec
      rm -f "$KEEP/installed"
      for f in "$@"; do
        cp "$KEEP/$TO/$f" "$L/.$f.new"; chown --reference="$L/$f" "$L/.$f.new"; chmod --reference="$L/$f" "$L/.$f.new"; mv -f "$L/.$f.new" "$L/$f"
-     done
-     cat /proc/sys/kernel/random/boot_id /proc/uptime > "$KEEP/installed"' _ "$L" "$KEEP" before after delivery.py autopost.py slots.py
+     done' _ "$L" "$KEEP" before after delivery.py autopost.py slots.py
    grep '\.py$' "$KEEP/after.sha256" | sudo -n sh -c 'cd "$1" && sha256sum -c -' _ "$L"  # эта же строка каждый день
    ```
 
-   - Время патча блок пишет сам, после замены последнего файла: `$KEEP/installed`, ID загрузки сервера и секунды с неё. По нему скрипт Д ищет процессы со старым кодом. Проверить: `cat "$KEEP/installed"` печатает две строки.
-   - Потом положить `intake/push-slots.sh` из `$KEEP/after` в канон. Sudoers разрешает `sudo -n env ... python3`.
+   - Блок снимает прежнюю отметку патча. Новую пишет последняя команда шага, после замены загрузчика.
    - Проверка конфига, только чтение: `sudo -n python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import delivery; print(delivery.tgcamp_database(sys.argv[1] + "/.slots.lock"))' "$L"` печатает путь рабочей базы. Она смотрит один `delivery.py`. Защита владельца стоит в `slots.py`, поэтому сверка трёх хешей обязательна.
    - **Выкладка `slots.py` или `delivery.py` из канона без патча при владельце `factory` даёт дубль.** Пока патча нет в каноне, скрипты из канона не выкладывать.
+   - **Загрузчик в каноне.** Замена одним `mv`: уже запущенный загрузчик дочитает свой старый файл. Sudoers разрешает `sudo -n env ... python3`.
+
+     ```bash
+     sudo -n sh -euc '
+       NEW=$1 OLD=$2/push-slots.sh TMP=$2/.push-slots.sh.new
+       cp "$NEW" "$TMP"; chown --reference="$OLD" "$TMP"; chmod --reference="$OLD" "$TMP"; mv -f "$TMP" "$OLD"' _ "$KEEP/after/intake/push-slots.sh" "$CANON/intake"
+     ```
+
+   - **Отметка патча, последняя команда шага.** Сверяет загрузчик в каноне с копией "после" и три файла legacy с колонкой "после", потом пишет `$KEEP/installed`: ID загрузки сервера и секунды с неё. По отметке скрипт Д ищет процессы со старым кодом. Код не 0: отметки нет, передачу не делать, найти незаменённый файл.
+
+     ```bash
+     sudo -n sh -euc '
+       L=$1 KEEP=$2 CANON=$3
+       rm -f "$KEEP/installed"
+       cmp "$CANON/intake/push-slots.sh" "$KEEP/after/intake/push-slots.sh"
+       grep "\.py$" "$KEEP/after.sha256" | (cd "$L" && sha256sum -c -)
+       cat /proc/sys/kernel/random/boot_id /proc/uptime > "$KEEP/installed"' _ "$L" "$KEEP" "$CANON"
+     ```
+
    - Дождаться поста 18:00 от legacy: пост виден в канале, в `slots-state.json` у tgcamp есть `message_ids`. Поста нет: передачу не делать.
 7. **Издатель, пока владелец legacy.**
    - В рабочей копии `$CF_TENANTS_ROOT/yourhelp/tenant.yaml` на `/secure` у `yourhelp-tgcamp` поставить `publisher: telegram`, `external_id` (ID канала, как `TG_CAMP` у legacy) и `secret_ref` (имя переменной). Токен того же бота лежит под этим именем в `tick.env`. Репозиторный `tenant.yaml` остаётся `dry`.
@@ -163,7 +180,7 @@ export CF_TENANTS_ROOT=<рабочий каталог тенантов на /sec
 
 ### Каждый день, пока канал у фабрики
 
-1. **Хеши.** Последняя строка блока шага 6 печатает `OK` три раза. Другой ответ при владельце `factory`: сразу вернуть файлы из `$KEEP/after` блоком шага 6 без первой строки `grep` (живые файлы уже не равны "до"), повторять скрипт Д до кода 0, проверить канал на дубль.
+1. **Хеши.** Последняя строка первого блока шага 6 печатает `OK` три раза. Другой ответ при владельце `factory`: сразу вернуть файлы из `$KEEP/after` первым блоком шага 6 без первой строки `grep` (живые файлы уже не равны "до"), затем выполнить команды загрузчика и отметки из шага 6 (первый блок отметку снял), повторять скрипт Д до кода 0, проверить канал на дубль.
 2. **Сухой импорт.** Заметки загрузчика при коде 0 люди не видят: `social.py` читает вывод только при ненулевом коде. Поэтому раз в день смотритель запускает импорт без `--apply` и считает слоты в базе, скрипт Б ниже. "Впереди в SQLite" это все будущие слоты канала, это число сравнивать с N. "Ждут отправки" не включает закрытые слоты, исключённые при передаче (`publisher_handoff_excluded`) и слоты вне окна передачи: их фабрика не отправит.
    - Строка `skipped N: planned import requires legacy-owned channels...` считает все будущие строки плана с tgcamp, и новые, и уже известные базе. Само число N не ошибка.
    - N больше "впереди в SQLite": разница это новые строки, tgcamp по ним не выйдет. Нужен порядок "Новые слоты после передачи".
@@ -287,7 +304,7 @@ chmod -R go-w,a+rX "$KEEP"; echo "оба набора совпали с табл
 SH
 ```
 
-Скрипт Д, шаг 10: живые процессы, запущенные до патча и связанные с каталогом legacy, от root, только чтение. Попадание: в каталог ведёт рабочий каталог процесса, слово его команды или значение в его окружении. Вид программы не важен. Печатает PID и имя программы, команду и окружение не печатает.
+Скрипт Д, шаг 10: живые процессы, запущенные до патча и связанные с каталогом legacy, от root, только чтение. Попадание: в каталог ведёт рабочий каталог процесса, слово его команды или значение в его окружении. Ещё попадание: слово команды с именем файла `push-slots.sh` в любом каталоге, потому что старый загрузчик из канона до копирования каталог legacy не называет. Сам каталог канона попаданием не считается: там днями стоят редакторы и сессии агентов. Вид программы не важен. Печатает PID и имя программы, команду и окружение не печатает.
 
 ```bash
 sudo -n python3 -I - "$L" "$KEEP/installed" /proc <<'PY'
@@ -301,6 +318,9 @@ same_boot = boot == (proc / "sys/kernel/random/boot_id").read_text().strip()
 def stat(pid):  # имя программы, PID родителя, старт в секундах от загрузки сервера
     name, rest = (proc / pid / "stat").read_text(errors="replace").split("(", 1)[1].rsplit(")", 1)
     return name, rest.split()[1], int(rest.split()[19]) / os.sysconf("SC_CLK_TCK")
+
+def split(text):  # путь бывает внутри слова: sh -c "cd ... && python3 -m slots", PYTHONPATH=/a:/b
+    return re.split(r"[\s\0;&|()<>=:,\"'`]+", text)
 
 def inside(path):
     places = os.path.normpath(path), os.path.realpath(path)
@@ -319,14 +339,15 @@ for entry in proc.iterdir():
         if started > float(patched):
             continue
         cwd = os.readlink(entry / "cwd")
-        words = os.fsdecode((entry / "cmdline").read_bytes() + b"\0" + (entry / "environ").read_bytes())
+        command = split(os.fsdecode((entry / "cmdline").read_bytes()))
+        words = {"", *command, *split(os.fsdecode((entry / "environ").read_bytes()))}
     except (FileNotFoundError, ProcessLookupError):
         continue  # процесс уже завершился
     except OSError as error:
         old.append(f"{entry.name} не прочитан: {type(error).__name__}")
         continue
-    # Путь бывает внутри слова: sh -c "cd ... && python3 -m slots", PYTHONPATH=/a:/b.
-    if any(inside(os.path.join(cwd, word)) for word in {"", *re.split(r"[\s\0;&|()<>=:,\"'`]+", words)}):
+    loader = any(os.path.basename(word) == "push-slots.sh" for word in command)
+    if loader or any(inside(os.path.join(cwd, word)) for word in words):
         old.append(f"{entry.name} {name}")
 print("\n".join(old) or "процессов со старым кодом нет")
 sys.exit(bool(old))
@@ -334,7 +355,7 @@ PY
 ```
 
 - Код 0: можно передавать. Есть PID: подождать минуту и повторить скрипт, процесс не убивать: он может быть посреди отправки.
-- Известные ложные попадания: `tail`, редактор, оболочка в этом каталоге, а также всё, что запущено из неё или с `CF_YOURHELP_HANDOFF_CONFIG` в окружении. Дождаться конца или закрыть штатно, не убивать: процесс может быть посреди отправки.
+- Известные ложные попадания: `tail`, редактор, оболочка в этом каталоге, а также всё, что запущено из неё или с `CF_YOURHELP_HANDOFF_CONFIG` в окружении. Также редактор с открытым `push-slots.sh` и агент, у которого это имя есть в тексте команды. Дождаться конца или закрыть штатно, не убивать: процесс может быть посреди отправки.
 - "не прочитан", другая ошибка или нет `$KEEP/installed`: передачу не делать. Обёртка, запущенная до патча, тоже считается, даже если скрипт в ней ещё не начался.
 
 ### Однокомандный откат
@@ -386,7 +407,7 @@ cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost
 - прошло 3 часа 5 минут после времени последнего слота, который отправила, отменила или пропустила фабрика, и крон legacy после этого отработал. Старый код не видит доставок фабрики и в этом окне повторит пост;
 - в будущем плане нет строк tgcamp, отменённых в фабрике: старый код их отправит. Убрать их из плана.
 
-Порядок: под обоими замками вернуть три файла из `$KEEP/before`, `delivery.py` последним. Это блок шага 6, последняя строка аргументов: `after before slots.py autopost.py delivery.py`. Он сам сверяет живые файлы с колонкой "после" и копии с колонкой "до". После замены сверить живые файлы с `before.sha256`. Вернуть `intake/push-slots.sh` в канон: новый загрузчик со старым `delivery.py` даёт код 1. Выключить таймеры по `deploy/yourhelp/README.md`. Конфиг `.tgcamp-handoff.json` убирать последним: с патчем и без конфига legacy держит tgcamp. Базу и `$KEEP` не удалять. Новая передача после снятия начинается с шага 5.
+Порядок: под обоими замками вернуть три файла из `$KEEP/before`, `delivery.py` последним. Это первый блок шага 6, последняя строка аргументов: `after before slots.py autopost.py delivery.py`. Он сам сверяет живые файлы с колонкой "после" и копии с колонкой "до". После замены сверить живые файлы с `before.sha256`. Вернуть `intake/push-slots.sh` в канон командой загрузчика из шага 6 с `$KEEP/before` вместо `$KEEP/after`: новый загрузчик со старым `delivery.py` даёт код 1. Команду отметки не запускать. Выключить таймеры по `deploy/yourhelp/README.md`. Конфиг `.tgcamp-handoff.json` убирать последним: с патчем и без конфига legacy держит tgcamp. Базу и `$KEEP` не удалять. Новая передача после снятия начинается с шага 5.
 
 ### Ночная сверка после передачи
 

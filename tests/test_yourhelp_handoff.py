@@ -2485,34 +2485,47 @@ def test_receipt_token_check_stops_without_the_root_crontab(token_check):
     assert result.returncode != 0 and "crontab-root" in result.stderr, (result.stdout, result.stderr)
 
 
+# Step 6 in the order of the receipt: the legacy files, the loader in the canon, the mark of the patch.
+STEP_6 = ("6. **Патч legacy (root)", "**Загрузчик в каноне.**", "**Отметка патча, последняя команда шага.**")
+
+
 @pytest.fixture
 def patched(operator, tmp_path):
-    """The legacy directory after the real step 6 block, and script Д over a chosen view of /proc."""
-    root, keep, proc = tmp_path / "autopost", tmp_path / "kept", tmp_path / "proc"
+    """The legacy directory and the canon under the real step 6 blocks, and script Д over a chosen view of /proc."""
+    root, keep, proc, canon = (tmp_path / name for name in ("autopost", "kept", "proc", "canon"))
     names = ("delivery.py", "autopost.py", "slots.py")
     for folder, words in ((root, "old"), (keep / "before", "old"), (keep / "after", "new")):
         folder.mkdir(parents=True)
         for name in names:
             (folder / name).write_text(f"import time  # {words}\ntime.sleep(60)\n", encoding="utf-8")
+    for folder, words in ((canon, "old"), (keep / "before", "old"), (keep / "after", "new")):
+        (folder / "intake").mkdir(parents=True)
+        (folder / "intake/push-slots.sh").write_text(f"#!/bin/bash\necho {words}\nread -r line\n", encoding="utf-8")
+    (canon / "intake/push-slots.sh").chmod(0o750)
     for part in ("before", "after"):
         (keep / f"{part}.sha256").write_text("".join(
-            f"{hashlib.sha256((keep / part / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
+            f"{hashlib.sha256((keep / part / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in (*names, "intake/push-slots.sh")))
     for lock in (".slots.lock", ".queue.lock"):
         (root / lock).touch()
     (proc / "sys/kernel/random").mkdir(parents=True)
     shutil.copyfile("/proc/sys/kernel/random/boot_id", proc / "sys/kernel/random/boot_id")
 
-    def install():
-        result = operator(receipt_block("6. **Патч legacy (root)"), L=root, KEEP=keep)
-        assert result.returncode == 0, (result.stdout, result.stderr)
+    def step(marker):
+        return operator(receipt_block(marker), L=root, KEEP=keep, CANON=canon)
+
+    def install(markers=STEP_6):
+        for marker in markers:
+            result = step(marker)
+            assert result.returncode == 0, (marker, result.stdout, result.stderr)
 
     def gate(*, given=root, before="", stubs=()):
         return operator(before + receipt_block("Скрипт Д, шаг 10"), replace=[(" /proc <<", f" {proc} <<")], stubs=stubs,
                         L=given, KEEP=keep)
 
     def process(argv=("python3",), cwd="/", env=None, started=1):
-        """A synthetic /proc/4242; {root} stands for the legacy directory and {link} for a symlink to it."""
-        fill = {"root": root, "link": tmp_path / "link"}
+        """A synthetic /proc/4242; {root} is the legacy directory, {link} a symlink to it, {canon} the canon."""
+        fill = {"root": root, "link": tmp_path / "link", "canon": canon}
         entry = proc / "4242"
         shutil.rmtree(entry, ignore_errors=True)
         entry.mkdir()
@@ -2524,7 +2537,8 @@ def patched(operator, tmp_path):
         return entry
 
     (tmp_path / "link").symlink_to(root)
-    return SimpleNamespace(root=root, keep=keep, proc=proc, install=install, gate=gate, process=process)
+    return SimpleNamespace(root=root, keep=keep, proc=proc, canon=canon, step=step, install=install, gate=gate,
+                           process=process)
 
 
 CLEAR = (0, "процессов со старым кодом нет\n")
@@ -2565,6 +2579,52 @@ def test_receipt_gate_finds_a_live_process_started_before_the_patch(patched, tmp
         new.wait()
 
 
+@pytest.mark.parametrize("done", [0, 1])  # started before the patch, or between the patch and the new loader
+def test_receipt_gate_finds_a_loader_started_before_its_replacement(patched, tmp_path, done):
+    def start(words):
+        process = subprocess.Popen(["/bin/bash", str(patched.canon / "intake/push-slots.sh")], cwd=tmp_path, env={},
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        (patched.proc / str(process.pid)).unlink(missing_ok=True)
+        (patched.proc / str(process.pid)).symlink_to(f"/proc/{process.pid}")
+        assert process.stdout.readline() == f"{words}\n"  # it runs and has not named the legacy directory yet
+        return process
+
+    patched.install(STEP_6[:done])
+    with start("old") as old:
+        try:
+            patched.install(STEP_6[done:])
+            result = patched.gate()
+            program = Path(f"/proc/{old.pid}/comm").read_text()
+            assert (result.returncode, result.stdout) == (1, f"{old.pid} {program}"), result.stderr
+        finally:
+            old.kill()
+    time.sleep(0.05)  # as above: a process of the same clock tick counts as an old one
+    with start("new") as new:
+        try:
+            result = patched.gate()
+            assert (result.returncode, result.stdout) == CLEAR, result.stderr
+        finally:
+            new.kill()
+
+
+def test_receipt_writes_the_mark_only_over_the_complete_patch(patched):
+    mark, loader = patched.keep / "installed", patched.canon / "intake/push-slots.sh"
+
+    def refused():
+        result = patched.step(STEP_6[2])
+        assert result.returncode != 0 and not mark.exists(), (result.stdout, result.stderr)
+        assert patched.gate().returncode != 0
+
+    patched.install(STEP_6[:1])
+    assert not mark.exists()
+    refused()  # the canon still has the old loader
+    patched.install(STEP_6[1:])
+    assert mark.exists() and "new" in loader.read_text()
+    assert loader.stat().st_mode & 0o777 == 0o750 and [path.name for path in loader.parent.iterdir()] == [loader.name]
+    (patched.root / "slots.py").write_text("old", encoding="utf-8")
+    refused()  # and the mark of the complete patch is gone as well
+
+
 @pytest.mark.parametrize(("argv", "cwd", "env", "found"), [
     (["python3", "{root}/slots.py"], "/", {}, True),
     (["python3", "{link}/slots.py"], "/", {}, True),
@@ -2581,6 +2641,10 @@ def test_receipt_gate_finds_a_live_process_started_before_the_patch(patched, tmp
     (["bash"], "{root}/media", {}, True),
     (["tail", "-f", "{root}/slots.log"], "/", {}, True),
     (["sleep", "60"], "/", {"CF_YOURHELP_HANDOFF_CONFIG": "{root}/.tgcamp-handoff.json"}, True),
+    (["/bin/bash", "{canon}/intake/push-slots.sh"], "/", {}, True),
+    (["sh", "-c", "sleep 5; ./push-slots.sh"], "{canon}/intake", {}, True),
+    (["bash"], "{canon}", {}, False),  # editors and agent sessions live in the canon for days
+    (["vim", "slots.json"], "{canon}/intake", {"PWD": "{canon}/intake"}, False),
     (["python3", "/srv/other/slots.py"], "/srv/other", {"PYTHONPATH": "/srv/other"}, False),
     (["python3", "-m", "slots"], "/", {}, False),
     (["python3", "{root}-patch/after/slots.py"], "{root}-patch", {"PYTHONPATH": "{root}-patch"}, False),
@@ -2626,7 +2690,9 @@ def test_receipt_gate_leaves_out_itself_and_the_shell_it_was_started_from(patche
 def test_receipt_handoff_step_requires_the_process_gate():
     step = RECEIPT.partition("10. **Передача.**")[2].partition("`cf --db")[0]
     assert "скрипта Д" in step and "кода 0" in step
-    assert RECEIPT.index('/proc/uptime > "$KEEP/installed"') < RECEIPT.index("10. **Передача.**")
+    assert RECEIPT.count('/proc/uptime > "$KEEP/installed"') == 1  # only the last command of step 6 writes the mark
+    places = [RECEIPT.index(text) for text in (*STEP_6, '/proc/uptime > "$KEEP/installed"', "7. **Издатель")]
+    assert places == sorted(places)
 
 
 def test_default_run_keeps_its_temporary_files_inside_the_checkout(pytestconfig):
