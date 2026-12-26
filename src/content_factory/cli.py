@@ -151,8 +151,7 @@ def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
     tenant_config(ctx, tenant)
     with Store(ctx.obj.db) as store:
         store.migrate()
-        for slot in store.slots(tenant):
-            deliveries = store.deliveries(tenant, slot.id)
+        for slot, deliveries in store.slots_with_deliveries(tenant):
             states = ",".join(f"{d.channel_id}={d.state}" for d in deliveries) or "pending"
             typer.echo(f"{slot.id} {slot.at.isoformat()} {slot.kind} v{slot.version} "
                        f"approved={slot.approved_version} cancelled={slot.cancelled} missed={slot.missed} {states}")

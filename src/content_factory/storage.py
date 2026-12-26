@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -7,7 +8,6 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Iterator
 
 from .config import Tenant
 from .models import Asset, Delivery, Part, Result, Slot, State, new_id
@@ -19,6 +19,32 @@ def utc_text(at: datetime) -> str:
 
 class LockedError(RuntimeError):
     pass
+
+
+# Aggregate the two ordered collections independently to avoid a channel × asset product.
+_SLOT_COLUMNS = """s.*,
+    (SELECT json_group_array(channel_id) FROM (
+        SELECT channel_id FROM slot_channel WHERE tenant_slug=s.tenant_slug AND slot_id=s.id
+        ORDER BY channel_id)) AS channel_ids,
+    (SELECT json_group_array(asset_id) FROM (
+        SELECT asset_id FROM slot_asset WHERE tenant_slug=s.tenant_slug AND slot_id=s.id
+        ORDER BY position)) AS media_ids"""
+
+_PENDING = """EXISTS (SELECT 1 FROM slot_channel c LEFT JOIN delivery d
+    ON (d.tenant_slug,d.slot_id,d.channel_id)=(c.tenant_slug,c.slot_id,c.channel_id)
+    WHERE c.tenant_slug=s.tenant_slug AND c.slot_id=s.id AND (d.id IS NULL OR d.state='deferred'))"""
+
+_PAGE_SIZE = 100
+
+
+def _slot(row: sqlite3.Row) -> Slot:
+    data = dict(row)
+    data["channel_ids"] = json.loads(data["channel_ids"])
+    data["media_ids"] = json.loads(data["media_ids"])
+    if "attempted_at" in data:
+        data["at"] = data.pop("attempted_at")
+        data["cancelled"] = False
+    return Slot.model_validate(data)
 
 
 class Store:
@@ -143,19 +169,45 @@ class Store:
             self._event(slot.tenant_slug, "slot_added", slot_id=slot.id)
 
     def get_slot(self, tenant: str, slot_id: str) -> Slot:
-        row = self.db.execute("SELECT * FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot_id)).fetchone()
+        row = self.db.execute(f"SELECT {_SLOT_COLUMNS} FROM slot s WHERE tenant_slug=? AND id=?",
+                              (tenant, slot_id)).fetchone()
         if row is None:
             raise ValueError(f"slot {slot_id} not found for tenant {tenant}")
-        data = dict(row)
-        data["channel_ids"] = [r[0] for r in self.db.execute(
-            "SELECT channel_id FROM slot_channel WHERE tenant_slug=? AND slot_id=? ORDER BY channel_id", (tenant, slot_id))]
-        data["media_ids"] = [r[0] for r in self.db.execute(
-            "SELECT asset_id FROM slot_asset WHERE tenant_slug=? AND slot_id=? ORDER BY position", (tenant, slot_id))]
-        return Slot.model_validate(data)
+        return _slot(row)
 
-    def slots(self, tenant: str) -> list[Slot]:
-        return [self.get_slot(tenant, r[0]) for r in self.db.execute(
-            "SELECT id FROM slot WHERE tenant_slug=? ORDER BY at,id", (tenant,)).fetchall()]
+    def slots(self, tenant: str, *, after: Slot | None = None, due: datetime | None = None) -> list[Slot]:
+        """One ordered page. A due cutoff selects only actionable slots for tick."""
+        query = f"SELECT {_SLOT_COLUMNS} FROM slot s WHERE s.tenant_slug=?"
+        params = [tenant]
+        if after is not None:
+            query += " AND (s.at,s.id) > (?,?)"
+            params.extend((utc_text(after.at), after.id))
+        if due is not None:
+            query += f" AND s.at<=? AND NOT s.cancelled AND NOT s.missed AND {_PENDING}"
+            params.append(utc_text(due))
+        return [_slot(row) for row in self.db.execute(query + " ORDER BY s.at,s.id LIMIT ?",
+                                                       (*params, _PAGE_SIZE))]
+
+    def skipped_channels(self, tenant: str, due: datetime) -> int:
+        """Count channels of fully handled slots without loading their payloads."""
+        return self.db.execute(f"""SELECT COUNT(*) FROM slot s JOIN slot_channel c
+            ON c.tenant_slug=s.tenant_slug AND c.slot_id=s.id
+            WHERE s.tenant_slug=? AND s.at<=? AND NOT s.cancelled AND NOT s.missed AND NOT {_PENDING}""",
+            (tenant, utc_text(due))).fetchone()[0]
+
+    def slots_with_deliveries(self, tenant: str, *, due: datetime | None = None
+                              ) -> Iterator[tuple[Slot, list[Delivery]]]:
+        after = None
+        while page := self.slots(tenant, after=after, due=due):
+            grouped: dict[str, list[Delivery]] = {slot.id: [] for slot in page}
+            placeholders = ",".join("?" for _ in page)
+            for delivery in self._deliveries(tenant, f" AND slot_id IN ({placeholders})", list(grouped)):
+                grouped[delivery.slot_id].append(delivery)
+            for slot in page:
+                yield slot, grouped[slot.id]
+            if len(page) < _PAGE_SIZE:
+                break
+            after = page[-1]
 
     def content_hash(self, slot: Slot, *, media: list[Asset] | None = None) -> str:
         if media is None:
@@ -283,18 +335,24 @@ class Store:
             self._event(tenant, "slot_revised", slot_id=slot_id)
         return candidate
 
-    def deliveries(self, tenant: str, slot_id: str | None = None) -> list[Delivery]:
-        query = "SELECT * FROM delivery WHERE tenant_slug=?"
-        params = [tenant]
-        if slot_id:
-            query += " AND slot_id=?"
+    def deliveries(self, tenant: str, slot_id: str | None = None, *,
+                   states: tuple[State, ...] = ()) -> list[Delivery]:
+        clause = ""
+        params: list[str] = []
+        if slot_id is not None:
+            clause += " AND slot_id=?"
             params.append(slot_id)
-        result = []
-        for row in self.db.execute(query + " ORDER BY created_at,id", params):
+        if states:
+            clause += " AND state IN (" + ",".join("?" for _ in states) + ")"
+            params.extend(states)
+        return list(self._deliveries(tenant, clause, params))
+
+    def _deliveries(self, tenant: str, clause: str, params: list[str]) -> Iterator[Delivery]:
+        query = "SELECT * FROM delivery WHERE tenant_slug=?" + clause + " ORDER BY created_at,id"
+        for row in self.db.execute(query, (tenant, *params)):
             data = dict(row)
             data["external_ids"] = json.loads(data["external_ids"])
-            result.append(Delivery.model_validate(data))
-        return result
+            yield Delivery.model_validate(data)
 
     def begin_delivery(self, slot: Slot, channel_id: str, *, at: datetime | None = None) -> Delivery:
         persisted = self.get_slot(slot.tenant_slug, slot.id)
@@ -343,9 +401,16 @@ class Store:
         return [Part.model_validate(dict(r)) for r in self.db.execute(
             "SELECT * FROM part WHERE tenant_slug=? AND delivery_id=? ORDER BY rowid", (tenant, delivery_id))]
 
-    def history(self, tenant: str) -> list[Slot]:
-        """One slot per attempted publication, at its real attempt time, including uncertain sends."""
-        rows = self.db.execute("""SELECT slot_id,MIN(created_at) AS attempted_at FROM delivery
-            WHERE tenant_slug=? GROUP BY slot_id""", (tenant,)).fetchall()
-        return [self.get_slot(tenant, r["slot_id"]).model_copy(
-            update={"at": datetime.fromisoformat(r["attempted_at"]), "cancelled": False}) for r in rows]
+    def history(self, tenant: str, start: datetime, end: datetime) -> Iterator[Slot]:
+        """First attempt per slot in [start, end), including cancelled and uncertain sends."""
+        # Exclude slots with earlier attempts even if a later channel falls inside the window.
+        rows = self.db.execute(f"""SELECT {_SLOT_COLUMNS}, h.attempted_at FROM (
+            SELECT tenant_slug,slot_id,MIN(created_at) AS attempted_at FROM delivery
+            WHERE tenant_slug=:tenant AND created_at>=:start AND created_at<:end
+            GROUP BY tenant_slug,slot_id
+        ) h JOIN slot s ON s.tenant_slug=h.tenant_slug AND s.id=h.slot_id
+        WHERE NOT EXISTS (SELECT 1 FROM delivery d WHERE d.tenant_slug=h.tenant_slug
+            AND d.slot_id=h.slot_id AND d.created_at<:start)""",
+            {"tenant": tenant, "start": utc_text(start), "end": utc_text(end)})
+        for row in rows:
+            yield _slot(row)

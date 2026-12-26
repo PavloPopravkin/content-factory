@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .config import SunsetShabbat, Tenant, WeeklyBlackout
@@ -18,7 +19,7 @@ def blackout_violations(at: datetime, tenant: Tenant) -> list[str]:
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("admission requires an aware datetime")
     local = at.astimezone(ZoneInfo(tenant.timezone))
-    utc = at.astimezone(timezone.utc)
+    utc = at.astimezone(UTC)
     for rule in tenant.schedule.blackout:
         if isinstance(rule, WeeklyBlackout):
             minute = local.weekday() * 1440 + local.hour * 60 + local.minute
@@ -41,7 +42,16 @@ def blackout_violations(at: datetime, tenant: Tenant) -> list[str]:
     return []
 
 
-def admit(slot: Slot, tenant: Tenant, existing: list[Slot]) -> list[str]:
+def history_window(at: datetime, tenant: Tenant) -> tuple[datetime, datetime]:
+    """Cover both the local calendar day and the elapsed gap on either side of at."""
+    midnight = at.astimezone(ZoneInfo(tenant.timezone)).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    utc = at.astimezone(UTC)
+    gap = timedelta(minutes=tenant.schedule.min_gap_minutes)
+    return (min(midnight.astimezone(UTC), utc - gap),
+            max((midnight + timedelta(days=1)).astimezone(UTC), utc + gap))
+
+
+def admit(slot: Slot, tenant: Tenant, existing: Iterable[Slot]) -> list[str]:
     """Return [] on admission, otherwise stable human-readable policy violations."""
     if slot.tenant_slug != tenant.slug:
         return ["tenant mismatch"]
@@ -51,16 +61,20 @@ def admit(slot: Slot, tenant: Tenant, existing: list[Slot]) -> list[str]:
     if slot.cancelled:
         violations.append("slot cancelled")
     local = slot.at.astimezone(ZoneInfo(tenant.timezone))
-    others = [s for s in existing if s.tenant_slug == tenant.slug and s.id != slot.id and not s.cancelled]
-    daily = sum(s.kind == slot.kind and s.at.astimezone(ZoneInfo(tenant.timezone)).date() == local.date()
-                for s in others)
+    daily = 0
+    too_close = False
+    utc = slot.at.astimezone(UTC)
+    for other in existing:
+        if other.tenant_slug != tenant.slug or other.id == slot.id or other.cancelled:
+            continue
+        if other.kind == slot.kind and other.at.astimezone(local.tzinfo).date() == local.date():
+            daily += 1
+        # Gaps are elapsed time, not wall-clock subtraction across DST folds.
+        if abs((other.at.astimezone(UTC) - utc).total_seconds()) < tenant.schedule.min_gap_minutes * 60:
+            too_close = True
     if daily >= tenant.schedule.daily_caps[slot.kind]:
         violations.append(f"daily cap: {slot.kind}")
-    # Gaps are elapsed time, not wall-clock subtraction across DST folds.
-    if any(
-        abs((s.at.astimezone(timezone.utc) - slot.at.astimezone(timezone.utc)).total_seconds())
-        < tenant.schedule.min_gap_minutes * 60 for s in others
-    ):
+    if too_close:
         violations.append("minimum gap between posts")
     minute = local.hour * 60 + local.minute
     start, end = (int(x.split(":")[0]) * 60 + int(x.split(":")[1]) for x in tenant.schedule.hours)

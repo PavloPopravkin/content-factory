@@ -124,7 +124,10 @@ an incomplete multi-request publication. Event records and checkpoints commit at
   Telegram lost responses and Meta responses without final IDs need manual verification. No ID is invented.
   A failed reconciliation read records an event and preserves the delivery state and original error.
 
-Admission runs at actual send time, against attempted publication history, before **each HTTP request**.
+Status reads all slots in pages of 100 ordered by time and ID. After reconciliation, tick takes a due-time
+cutoff and pages through active slots with pending or deferred channels. Slots becoming due later wait for
+the next tick. Admission still runs at actual send time before **each HTTP request**. It reads first attempts
+within the local calendar day, extended on both sides as needed for the elapsed minimum gap.
 Attempted/uncertain/failed slots conservatively consume caps and gaps; queued slots do not deadlock one another.
 Read-only reconciliation also respects blackout. A policy stop before a request with only private
 uploads or no effects defers the delivery until the next eligible tick. Cancelled slots stay excluded.

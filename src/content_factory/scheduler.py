@@ -6,8 +6,8 @@ import os
 import httpx
 
 from .config import Channel, Tenant
-from .models import Delivery, Result, Slot, State
-from .planner import admit, blackout_violations
+from .models import Delivery, Result, State
+from .planner import admit, blackout_violations, history_window
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError
 from .storage import Store
@@ -65,13 +65,10 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
           client: httpx.Client, emit: Callable[[str], None]) -> TickReport:
     report = TickReport()
     # A process may have died at any point after its committed submitting fence.
-    for delivery in store.deliveries(tenant.slug):
-        if delivery.state == State.SUBMITTING:
-            store.checkpoint(delivery, Result(state=State.UNKNOWN, error="interrupted submitting; never auto retry"))
+    for delivery in store.deliveries(tenant.slug, states=(State.SUBMITTING,)):
+        store.checkpoint(delivery, Result(state=State.UNKNOWN, error="interrupted submitting; never auto retry"))
 
-    for delivery in store.deliveries(tenant.slug):
-        if delivery.state not in (State.ACCEPTED, State.UNKNOWN):
-            continue
+    for delivery in store.deliveries(tenant.slug, states=(State.ACCEPTED, State.UNKNOWN)):
         def read_gate() -> None:
             violations = blackout_violations(clock(), tenant)
             if violations:
@@ -92,12 +89,11 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             store.event(tenant.slug, "reconcile_error", slot_id=delivery.slot_id, delivery_id=delivery.id,
                         details={"error": str(exc)})
 
-    for slot in store.slots(tenant.slug):
-        if slot.cancelled or slot.missed or slot.at > clock():
-            continue
-        deliveries = {d.channel_id: d for d in store.deliveries(tenant.slug, slot.id)}
-        pending = [c for c in slot.channel_ids if c not in deliveries or deliveries[c].state == State.DEFERRED]
-        if pending and clock() - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
+    due = clock()
+    report.skipped = store.skipped_channels(tenant.slug, due)
+    for slot, attempts in store.slots_with_deliveries(tenant.slug, due=due):
+        deliveries = {d.channel_id: d for d in attempts}
+        if clock() - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
             store.miss(slot)
             report.missed += 1
             emit(f"missed {slot.id}: maximum lateness exceeded")
@@ -119,7 +115,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 if clock() - fresh.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
                     raise PolicyBlocked("maximum lateness exceeded")
                 candidate = fresh.model_copy(update={"at": clock(), "channel_ids": [channel_id]})
-                violations = admit(candidate, tenant, store.history(tenant.slug))
+                violations = admit(candidate, tenant, store.history(tenant.slug, *history_window(candidate.at, tenant)))
                 if violations:
                     raise PolicyBlocked(", ".join(violations))
 

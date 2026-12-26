@@ -5,7 +5,7 @@ import pytest
 
 from content_factory.config import SunsetShabbat, WeeklyBlackout
 from content_factory.models import Kind
-from content_factory.planner import admit, blackout_violations
+from content_factory.planner import admit, blackout_violations, history_window
 from content_factory.solar import sunset
 
 
@@ -164,3 +164,15 @@ def test_tenant_cancel_and_capability(tenant, slot):
 def test_rejects_naive_time(tenant):
     with pytest.raises(ValueError, match="aware"):
         blackout_violations(datetime(2026, 10, 25), tenant)
+
+
+@pytest.mark.parametrize("day,hours", [("2026-03-29", 23), ("2026-10-25", 25)])
+def test_history_window_covers_local_day_and_elapsed_gap(tenant, day, hours):
+    tenant.timezone = "Europe/Kyiv"
+    midnight = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(tenant.timezone))
+    start, end = history_window(midnight + timedelta(hours=12), tenant)
+    assert start == midnight and end == midnight + timedelta(days=1)
+    assert end - start == timedelta(hours=hours)
+    tenant.schedule.min_gap_minutes = 26 * 60
+    gap = timedelta(hours=26)
+    assert history_window(midnight, tenant) == (start - gap, start + gap)

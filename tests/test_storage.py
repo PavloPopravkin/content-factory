@@ -120,7 +120,8 @@ def test_outbox_fence_and_terminal_state(store, slot):
         store.checkpoint(delivery, Result(state=State.UNKNOWN))
     with pytest.raises(ValueError, match="after delivery"):
         store.revise(slot.tenant_slug, slot.id, caption="changed", at=slot.at)
-    assert store.history(slot.tenant_slug)[0].at == slot.at
+    history, = store.history(slot.tenant_slug, slot.at, slot.at + timedelta(seconds=1))
+    assert history.at == slot.at
 
 
 def test_part_context_check(store, slot):
@@ -146,3 +147,61 @@ def test_no_result_can_regress_to_submitting(store, slot):
     store.checkpoint(delivery, Result(state=State.UNKNOWN))
     with pytest.raises(ValueError, match="return to submitting"):
         store.checkpoint(delivery, Result(state=State.SUBMITTING))
+
+
+def test_status_and_history_query_counts(store, slot, now, photo):
+    tenant = slot.tenant_slug
+    for name in ("z", "a"):
+        store.add_asset(photo.model_copy(update={"id": name}))
+    for i in reversed(range(25)):
+        item = slot.model_copy(update={"id": f"{i:02}", "media_ids": ["z", "a"]})
+        store.add_slot(item)
+        store.begin_delivery(item, item.channel_ids[0], at=now)
+    queries = []
+    store.db.set_trace_callback(queries.append)
+    status = list(store.slots_with_deliveries(tenant))
+    assert len(queries) == 2
+    assert [s.id for s, _ in status] == [f"{i:02}" for i in range(25)]
+    assert all(len(ds) == 1 and ds[0].slot_id == s.id for s, ds in status)
+    queries.clear()
+    history = list(store.history(tenant, now, now + timedelta(seconds=1)))
+    assert len(queries) == 1
+    assert len(history) == 25 and all(s.media_ids == ["z", "a"] for s in history)
+
+
+def test_history_uses_first_channel_even_outside_window(store, slot, tenant, now):
+    tenant.channels.append(tenant.channels[0].model_copy(update={"id": "second"}))
+    store.register(tenant)
+    slot.channel_ids.append("second")
+    store.add_slot(slot)
+    start = now - timedelta(days=1)
+    store.begin_delivery(slot, "second", at=start)
+    store.begin_delivery(slot, slot.channel_ids[0], at=now)
+    store.cancel(tenant.slug, slot.id)
+    assert not list(store.history(tenant.slug, now, now + timedelta(days=1)))
+    assert not list(store.history(tenant.slug, start - timedelta(days=1), start))
+    attempt, = store.history(tenant.slug, start, now + timedelta(days=1))
+    assert attempt.at == start and not attempt.cancelled
+    assert attempt.channel_ids == sorted(slot.channel_ids)
+    assert store.skipped_channels(tenant.slug, now) == 0
+
+
+def test_due_pages_keep_ties_and_exclude_closed_slots(store, slot, now, monkeypatch):
+    monkeypatch.setattr("content_factory.storage._PAGE_SIZE", 2)
+    tenant = slot.tenant_slug
+    for name in "edcba":
+        item = slot.model_copy(update={"id": name})
+        store.add_slot(item)
+        if name == "c":
+            delivery = store.begin_delivery(item, item.channel_ids[0], at=now)
+            store.checkpoint(delivery, Result(state=State.PUBLISHED))
+    store.add_slot(slot.model_copy(update={"id": "later", "at": now + timedelta(seconds=1)}))
+    assert [s.id for s, _ in store.slots_with_deliveries(tenant)] == [*"abcde", "later"]
+    assert store.skipped_channels(tenant, now) == 1
+    seen = []
+    for item, attempts in store.slots_with_deliveries(tenant, due=now):
+        assert not attempts
+        seen.append(item.id)
+        store.miss(item)
+    assert seen == list("abde")
+    assert not list(store.slots_with_deliveries(tenant, due=now))
