@@ -6,7 +6,7 @@ import os
 import httpx
 
 from .config import Channel, Tenant
-from .models import Delivery, Result, Slot, State
+from .models import Asset, Delivery, Result, Slot, State
 from .planner import admit, blackout_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError
@@ -64,12 +64,25 @@ def tick(store: Store, tenant: Tenant, *, clock: Callable[[], datetime] = lambda
 def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: Factory,
           client: httpx.Client, emit: Callable[[str], None]) -> TickReport:
     report = TickReport()
+
+    def require_tenant(record: Asset | Slot | Delivery) -> None:
+        if record.tenant_slug != tenant.slug:
+            raise ValueError("scheduler tenant mismatch")
+
+    def scoped_deliveries(slot_id: str | None = None) -> list[Delivery]:
+        records = store.deliveries(tenant.slug, slot_id)
+        for record in records:
+            require_tenant(record)
+            if slot_id is not None and record.slot_id != slot_id:
+                raise ValueError("scheduler delivery slot mismatch")
+        return records
+
     # A process may have died at any point after its committed submitting fence.
-    for delivery in store.deliveries(tenant.slug):
+    for delivery in scoped_deliveries():
         if delivery.state == State.SUBMITTING:
             store.checkpoint(delivery, Result(state=State.UNKNOWN, error="interrupted submitting; never auto retry"))
 
-    for delivery in store.deliveries(tenant.slug):
+    for delivery in scoped_deliveries():
         if delivery.state not in (State.ACCEPTED, State.UNKNOWN):
             continue
         def read_gate() -> None:
@@ -93,9 +106,10 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         details={"error": str(exc)})
 
     for slot in store.slots(tenant.slug):
+        require_tenant(slot)
         if slot.cancelled or slot.missed or slot.at > clock():
             continue
-        deliveries = {d.channel_id: d for d in store.deliveries(tenant.slug, slot.id)}
+        deliveries = {d.channel_id: d for d in scoped_deliveries(slot.id)}
         pending = [c for c in slot.channel_ids if c not in deliveries or deliveries[c].state == State.DEFERRED]
         if pending and clock() - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
             store.miss(slot)
@@ -111,7 +125,9 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             fingerprint: str | None = None
 
             def send_gate() -> None:
-                fresh = store.check_approval(store.get_slot(tenant.slug, slot.id))
+                fresh = store.get_slot(tenant.slug, slot.id)
+                require_tenant(fresh)
+                fresh = store.check_approval(fresh)
                 if (fresh.version != slot.version or fresh.caption != slot.caption
                         or fresh.media_ids != slot.media_ids or set(fresh.channel_ids) != set(slot.channel_ids)
                         or (fingerprint is not None and store.content_hash(fresh) != fingerprint)):
@@ -131,6 +147,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             try:
                 channel = tenant.channel(channel_id)
                 media = store.media(slot)
+                for asset in media:
+                    require_tenant(asset)
                 send_gate()
                 fingerprint = store.content_hash(slot)
                 adapter = factory(channel, client, send_gate, checkpoint)
@@ -141,8 +159,10 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         if wait:
                             raise PublishDeferred("Postiz org API_LIMIT budget exhausted", wait)
                     adapter.reserve_post = reserve_post
-                delivery = (store.retry_delivery(previous, at=clock()) if previous
-                            else store.begin_delivery(slot, channel_id, at=clock()))
+                started = (store.retry_delivery(previous, at=clock()) if previous
+                           else store.begin_delivery(slot, channel_id, at=clock()))
+                require_tenant(started)
+                delivery = started
                 if (previous and channel.type == "ig" and isinstance(adapter, MetaPublisher)
                         and previous.external_ids.get("container_hash") == fingerprint):
                     # Only resume private staging for the same approved content and destination.

@@ -257,3 +257,53 @@ def test_reconciliation_obeys_blackout(respx_mock, store, tenant, slot, client, 
     report = tick(store, tenant, clock=lambda: datetime.fromisoformat("2026-10-23T16:00:00+03:00"), client=client)
     assert report.reconciled == 0 and len(respx_mock.calls) == 0
     assert store.deliveries(tenant.slug)[0].state == State.ACCEPTED
+
+
+@pytest.mark.parametrize("stage", ["recover", "reconcile", "miss", "retry"])
+def test_tick_rejects_foreign_store_results(store, tenant, slot, now, client, monkeypatch, stage):
+    # Simulate a missing tenant filter in storage. Both tenants use the same local channel ID.
+    other = tenant.model_copy(update={"slug": "other"})
+    store.register(other)
+    foreign = slot.model_copy(update={"tenant_slug": other.slug, "id": "foreign",
+                                      "at": now - timedelta(days=1)})
+    store.add_slot(foreign)
+    if stage == "miss":
+        monkeypatch.setattr(store, "slots", lambda slug: [foreign])
+    else:
+        delivery = store.begin_delivery(foreign, foreign.channel_ids[0], at=now)
+        if stage == "reconcile":
+            store.checkpoint(delivery, Result(state=State.ACCEPTED))
+        elif stage == "retry":
+            store.add_slot(slot)
+            store.defer(delivery, at=now, error="pending")
+        read = store.deliveries
+
+        def mixed_deliveries(slug, slot_id=None):
+            if slug == tenant.slug and (stage != "retry" or slot_id == slot.id):
+                return read(other.slug)
+            return read(slug, slot_id)
+
+        monkeypatch.setattr(store, "deliveries", mixed_deliveries)
+
+    before = store.deliveries(other.slug)
+    with pytest.raises(ValueError, match="tenant mismatch"):
+        tick(store, tenant, clock=lambda: now, client=client,
+             factory=lambda *args: pytest.fail("foreign object reached publisher factory"))
+    assert store.deliveries(other.slug) == before
+    assert not store.get_slot(other.slug, foreign.id).missed
+
+
+@pytest.mark.parametrize("stage", ["media", "refresh"])
+def test_foreign_preflight_data_stops_before_delivery(store, tenant, slot, photo, now, client, monkeypatch, stage):
+    store.add_slot(slot)
+    if stage == "media":
+        monkeypatch.setattr(store, "media", lambda current: [photo.model_copy(update={"tenant_slug": "other"})])
+    else:
+        monkeypatch.setattr(store, "slots", lambda slug: [slot])
+        monkeypatch.setattr(store, "get_slot", lambda slug, key: slot.model_copy(update={"tenant_slug": "other"}))
+        monkeypatch.setattr(store, "check_approval", lambda current: pytest.fail("foreign approval check"))
+
+    report = tick(store, tenant, clock=lambda: now, client=client,
+                  factory=lambda *args: pytest.fail("foreign object reached publisher factory"))
+    assert report.failed == 1
+    assert not store.deliveries(tenant.slug)
