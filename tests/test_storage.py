@@ -196,6 +196,7 @@ def test_due_pages_keep_ties_and_exclude_closed_slots(store, slot, now, monkeypa
             delivery = store.begin_delivery(item, item.channel_ids[0], at=now)
             store.checkpoint(delivery, Result(state=State.PUBLISHED))
     store.add_slot(slot.model_copy(update={"id": "later", "at": now + timedelta(seconds=1)}))
+    assert [s.id for s in store.slots(tenant)] == [*"abcde", "later"]
     assert [s.id for s, _ in store.slots_with_deliveries(tenant)] == [*"abcde", "later"]
     assert store.skipped_channels(tenant, now) == 1
     seen = []

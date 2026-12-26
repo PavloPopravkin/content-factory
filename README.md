@@ -125,6 +125,9 @@ an incomplete multi-request publication. Event records and checkpoints commit at
   Telegram lost responses and Meta responses without final IDs need manual verification. No ID is invented.
   A failed reconciliation read records an event and preserves the delivery state and original error.
 
+For Python callers, `Store.slots(tenant)` now iterates all pages lazily. `Store.history(tenant, start, end)`
+requires a half-open time window and also returns an iterator.
+
 Status reads all slots in pages of 100 ordered by time and ID. After reconciliation, tick takes a due-time
 cutoff and pages through active slots with pending or deferred channels. Slots becoming due later wait for
 the next tick. Admission still runs at actual send time before **each HTTP request**. It reads first attempts

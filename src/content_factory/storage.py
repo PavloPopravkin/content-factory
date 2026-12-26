@@ -175,7 +175,7 @@ class Store:
             raise ValueError(f"slot {slot_id} not found for tenant {tenant}")
         return _slot(row)
 
-    def slots(self, tenant: str, *, after: Slot | None = None, due: datetime | None = None) -> list[Slot]:
+    def _slot_page(self, tenant: str, after: Slot | None, due: datetime | None) -> list[Slot]:
         """One ordered page. A due cutoff selects only actionable slots for tick."""
         query = f"SELECT {_SLOT_COLUMNS} FROM slot s WHERE s.tenant_slug=?"
         params = [tenant]
@@ -195,19 +195,28 @@ class Store:
             WHERE s.tenant_slug=? AND s.at<=? AND NOT s.cancelled AND NOT s.missed AND NOT {_PENDING}""",
             (tenant, utc_text(due))).fetchone()[0]
 
+    def _slot_pages(self, tenant: str, due: datetime | None) -> Iterator[list[Slot]]:
+        after = None
+        while page := self._slot_page(tenant, after, due):
+            yield page
+            if len(page) < _PAGE_SIZE:
+                break
+            after = page[-1]
+
+    def slots(self, tenant: str) -> Iterator[Slot]:
+        """Iterate all slots in schedule order without materializing the full schedule."""
+        for page in self._slot_pages(tenant, None):
+            yield from page
+
     def slots_with_deliveries(self, tenant: str, *, due: datetime | None = None
                               ) -> Iterator[tuple[Slot, list[Delivery]]]:
-        after = None
-        while page := self.slots(tenant, after=after, due=due):
+        for page in self._slot_pages(tenant, due):
             grouped: dict[str, list[Delivery]] = {slot.id: [] for slot in page}
             placeholders = ",".join("?" for _ in page)
             for delivery in self._deliveries(tenant, f" AND slot_id IN ({placeholders})", list(grouped)):
                 grouped[delivery.slot_id].append(delivery)
             for slot in page:
                 yield slot, grouped[slot.id]
-            if len(page) < _PAGE_SIZE:
-                break
-            after = page[-1]
 
     def content_hash(self, slot: Slot, *, media: list[Asset] | None = None) -> str:
         if media is None:
