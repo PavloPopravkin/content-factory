@@ -1,10 +1,13 @@
+import json
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-import shutil
 
 from typer.testing import CliRunner
 
 from content_factory.cli import app
+from content_factory.models import Result, State
+from content_factory.scheduler import tick
 from content_factory.storage import Store
 
 runner = CliRunner()
@@ -75,3 +78,31 @@ def test_cli_add_media_and_cancel_tenant_scope(tmp_path):
         slot = store.get_slot("demo", slot_id)
         assert store.media(slot)[0].source == str(file)
         assert not slot.cancelled
+
+
+def test_resolve_unknown_audits_without_resend(tmp_path, slot, tenant, now, offline_http):
+    demo(tmp_path)
+    with Store(tmp_path / "db.sqlite3") as store:
+        store.migrate()
+        store.register(tenant)
+        store.add_slot(slot)
+        delivery = store.begin_delivery(slot, slot.channel_ids[0], at=now)
+        store.checkpoint(delivery, Result(state=State.UNKNOWN, error="timeout"))
+    assert delivery.id in invoke(tmp_path, "status", "--tenant", tenant.slug).output
+    args = ("resolve", delivery.id, "--tenant", tenant.slug, "--outcome", "published",
+            "--evidence", "review-42")
+    assert invoke(tmp_path, *args).exit_code == 1
+    args += ("--external-id", "r1", "--external-id", "r2")
+    result = invoke(tmp_path, *args)
+    assert result.exit_code == 0, result.output
+    assert invoke(tmp_path, *args).exit_code == 1
+    with Store(tmp_path / "db.sqlite3") as store:
+        tick(store, tenant, clock=lambda: now)
+        assert store.deliveries(tenant.slug)[0].state == State.PUBLISHED
+        assert [p.external_id for p in store.parts(tenant.slug, delivery.id)] == ["r1", "r2"]
+        events = store.db.execute("SELECT details FROM event_log WHERE event='manual_resolution' AND delivery_id=?",
+                                  (delivery.id,)).fetchall()
+        assert len(events) == 1
+        assert json.loads(events[0][0]) == {"from": "unknown", "to": "published", "evidence": "review-42",
+                                          "external_ids": ["r1", "r2"]}
+    assert not offline_http.calls

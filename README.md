@@ -130,8 +130,22 @@ Read-only reconciliation also respects blackout. If blackout or cancellation int
 remain in the journal and the delivery stays uncertain. A remote job already accepted may finish independently;
 the factory cannot recall it by applying a later blackout.
 
-A verified failed publication can be replaced by a new slot after operator review. There is deliberately no
-blind retry or manual resolution CLI in phase 1. Inspect `cf status` and the journal before replacing a slot.
+### Operator review
+
+Use `cf status --tenant demo` to find the unknown delivery ID and any known public IDs.
+Check the actual channel and outstanding provider jobs. Leave partial or inconclusive results
+unknown. For a fully verified publication, supply every public ID, including known parts.
+Never use a container or job ID as a public ID. Only confirm failure after ruling out both
+publication and pending work. Use a non-sensitive review reference without personal data.
+
+```sh
+cf resolve DELIVERY_ID --tenant demo --outcome published --external-id PUBLIC_ID --evidence review-42
+cf resolve DELIVERY_ID --tenant demo --outcome failed --evidence review-43
+```
+
+These are alternative decisions. The local CLI records the decision, review reference and IDs in
+`event_log` atomically with the state change. It keeps the original fence and never sends a request.
+A verified failure can be replaced by a new slot after review.
 
 ## Publisher adapters
 

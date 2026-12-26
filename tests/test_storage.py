@@ -146,3 +146,35 @@ def test_no_result_can_regress_to_submitting(store, slot):
     store.checkpoint(delivery, Result(state=State.UNKNOWN))
     with pytest.raises(ValueError, match="return to submitting"):
         store.checkpoint(delivery, Result(state=State.SUBMITTING))
+
+
+def test_resolution_guards_and_atomicity(store, tenant, slot):
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, slot.channel_ids[0])
+    args = (delivery.id, State.FAILED, "review-1", [])
+    with pytest.raises(ValueError):
+        store.resolve_unknown(tenant.slug, *args)
+    store.checkpoint(delivery, Result(state=State.UNKNOWN, error="timeout"))
+    with pytest.raises(ValueError):
+        store.resolve_unknown("other", *args)
+    with store.lock(), pytest.raises(LockedError):
+        store.resolve_unknown(tenant.slug, *args)
+    store.db.execute("""CREATE TEMP TRIGGER reject_audit BEFORE INSERT ON event_log
+                        BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.resolve_unknown(tenant.slug, *args)
+    assert store.deliveries(tenant.slug)[0].state == State.UNKNOWN
+    store.db.execute("DROP TRIGGER reject_audit")
+    store.resolve_unknown(tenant.slug, *args)
+    assert store.deliveries(tenant.slug)[0].state == State.FAILED
+
+
+def test_resolution_cannot_dismiss_partial_publication(store, tenant, slot):
+    store.add_slot(slot)
+    delivery = store.begin_delivery(slot, slot.channel_ids[0])
+    part = Part(tenant_slug=tenant.slug, delivery_id=delivery.id, kind="photo", external_id="r1")
+    store.checkpoint(delivery, Result(state=State.UNKNOWN, parts=[part]))
+    with pytest.raises(ValueError, match="partial"):
+        store.resolve_unknown(tenant.slug, delivery.id, State.FAILED, "review-2", [])
+    store.resolve_unknown(tenant.slug, delivery.id, State.PUBLISHED, "review-3", ["r1"])
+    assert store.parts(tenant.slug, delivery.id) == [part]

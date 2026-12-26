@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import typer
 
 from .config import Tenant, load_tenant
-from .models import Asset, Kind, Slot
+from .models import Asset, Kind, Slot, State
 from .scheduler import tick as run_tick
 from .storage import LockedError, Store
 
@@ -145,6 +145,20 @@ def tick(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
     typer.echo(f"tick tenant={tenant} {report}")
 
 
+@app.command("resolve")
+@user_errors
+def resolve(ctx: typer.Context, delivery_id: str, tenant: Annotated[str, typer.Option()],
+            outcome: Annotated[State, typer.Option(help="published or failed")],
+            evidence: Annotated[str, typer.Option(help="Non-sensitive review reference")],
+            external_id: Annotated[list[str] | None, typer.Option(help="Repeat for each public ID")] = None) -> None:
+    """Record a verified outcome of an unknown delivery without sending anything."""
+    tenant_config(ctx, tenant)
+    with Store(ctx.obj.db) as store:
+        store.migrate()
+        store.resolve_unknown(tenant, delivery_id, outcome, evidence, external_id or [])
+    typer.echo(f"resolved {delivery_id} as {outcome}")
+
+
 @app.command("status")
 @user_errors
 def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
@@ -157,6 +171,10 @@ def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
             typer.echo(f"{slot.id} {slot.at.isoformat()} {slot.kind} v{slot.version} "
                        f"approved={slot.approved_version} cancelled={slot.cancelled} missed={slot.missed} {states}")
             for delivery in deliveries:
+                if delivery.state == State.UNKNOWN:
+                    parts = store.parts(tenant, delivery.id)
+                    refs = ",".join(part.external_id for part in parts) or "none"
+                    typer.echo(f"  {delivery.channel_id} delivery={delivery.id} public_ids={refs}")
                 if delivery.error:
                     typer.echo(f"  {delivery.channel_id}: {delivery.error}")
                 if delivery.next_attempt_at:

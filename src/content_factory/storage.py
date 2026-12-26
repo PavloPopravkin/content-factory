@@ -339,6 +339,38 @@ class Store:
         delivery.state = result.state
         delivery.error = result.error
 
+    def resolve_unknown(self, tenant: str, delivery_id: str, outcome: State,
+                        evidence: str, external_ids: list[str]) -> None:
+        if outcome not in (State.PUBLISHED, State.FAILED):
+            raise ValueError("outcome must be published or failed")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", evidence):
+            raise ValueError("provide a non-sensitive review reference")
+        if (len(set(external_ids)) != len(external_ids)
+                or any(not ref.strip() or ref != ref.strip() for ref in external_ids)):
+            raise ValueError("expected distinct non-empty public IDs")
+        if bool(external_ids) != (outcome == State.PUBLISHED):
+            raise ValueError("provide public IDs only for a confirmed publication")
+
+        with self.lock(), self.db:
+            row = self.db.execute("""UPDATE delivery SET state=?,error=NULL
+                WHERE tenant_slug=? AND id=? AND state='unknown' RETURNING slot_id,external_ids""",
+                (outcome, tenant, delivery_id)).fetchone()
+            if row is None:
+                raise ValueError("unknown delivery not found for tenant")
+            known = {part.external_id for part in self.parts(tenant, delivery_id)}
+            ids = json.loads(row["external_ids"])
+            if outcome == State.FAILED and (known or ids.get("release_url") or ids.get("release_id")):
+                raise ValueError("cannot dismiss evidence of partial publication")
+            if not known.issubset(external_ids):
+                raise ValueError("confirm all known public IDs")
+            for ref in external_ids:
+                if ref not in known:
+                    self.db.execute("INSERT INTO part VALUES(?,?,?,?,?,?)",
+                                    (new_id(), tenant, delivery_id, "manual", ref, None))
+            self._event(tenant, "manual_resolution", slot_id=row["slot_id"], delivery_id=delivery_id,
+                        details={"from": State.UNKNOWN, "to": outcome, "evidence": evidence,
+                                 "external_ids": external_ids})
+
     def parts(self, tenant: str, delivery_id: str) -> list[Part]:
         return [Part.model_validate(dict(r)) for r in self.db.execute(
             "SELECT * FROM part WHERE tenant_slug=? AND delivery_id=? ORDER BY rowid", (tenant, delivery_id))]
