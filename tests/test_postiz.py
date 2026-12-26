@@ -220,3 +220,30 @@ def test_bad_post_entry_is_read_failure(respx_mock, client, delivery):
     respx_mock.get(BASE + "/posts").respond(200, json={"posts": [None]})
     with pytest.raises(UnknownResult):
         PostizPublisher(client, "", "https://postiz.test").reconcile(delivery)
+
+
+def test_changed_second_photo_rejected_before_first_upload(respx_mock, client, delivery, slot, tenant, photo,
+                                                           tmp_path, store):
+    path = tmp_path / "second.jpg"
+    path.write_bytes(b"\xff\xd8\xfforiginal")
+    second = photo.model_copy(update={"id": "second", "source": str(path)})
+    store.add_asset(second)
+    path.write_bytes(b"\xff\xd8\xffmodified")
+    channel = setup(slot, tenant, photo, second)
+    respx_mock.post(BASE + "/upload-from-url").respond(200, json={"id": "u", "path": "/u"})
+    with pytest.raises(PublishRejected, match="media changed"):
+        PostizPublisher(client, "", "https://postiz.test").publish(delivery, slot, channel, [photo, second])
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("provider", ["ig", "fb_page"])
+def test_mixed_story_sequence_preserves_order(respx_mock, client, delivery, slot, tenant, photo, video, provider):
+    channel = setup(slot, tenant, photo, video, channel_type=provider)
+    slot.kind = "story"
+    images = [{"id": "one", "path": "/one.jpg"}, {"id": "two", "path": "/two.mp4"}]
+    respx_mock.post(BASE + "/upload-from-url").mock(side_effect=[httpx.Response(200, json=i) for i in images])
+    create = respx_mock.post(BASE + "/posts").respond(200, json=[{"postId": "p", "integration": channel.external_id}])
+    PostizPublisher(client, "", "https://postiz.test").publish(delivery, slot, channel, [photo, video])
+    post = json.loads(create.calls[0].request.content)["posts"][0]
+    assert post["settings"]["post_type"] == "story"
+    assert post["value"] == [{"content": slot.caption, "image": images}]

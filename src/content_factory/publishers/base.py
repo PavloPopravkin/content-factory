@@ -3,9 +3,11 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+from io import BufferedReader
 import json
 import math
 import mimetypes
+import os
 from pathlib import Path
 import subprocess
 from typing import Any, Protocol
@@ -129,14 +131,18 @@ def remote_url(asset: Asset) -> str:
     return str(url)
 
 
+def verify_media_file(file: BufferedReader, asset: Asset) -> None:
+    if asset.sha256 is not None:
+        actual = hashlib.file_digest(file, "sha256").hexdigest()
+        if actual != asset.sha256 or (asset.size is not None and os.fstat(file.fileno()).st_size != asset.size):
+            raise PublishRejected("media changed since approval/ingest")
+        file.seek(0)
+
+
 def media_file(stack: ExitStack, asset: Asset) -> tuple:
     path = Path(asset.source)
     file = stack.enter_context(path.open("rb"))
-    if asset.sha256 is not None:
-        actual = hashlib.file_digest(file, "sha256").hexdigest()
-        if actual != asset.sha256 or (asset.size is not None and path.stat().st_size != asset.size):
-            raise PublishRejected("media changed since approval/ingest")
-        file.seek(0)
+    verify_media_file(file, asset)
     return (path.name, file, mimetypes.guess_type(path.name)[0] or "application/octet-stream")
 
 

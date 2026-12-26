@@ -18,6 +18,7 @@ from .base import (
     media_file,
     remote_url,
     validate_context,
+    verify_media_file,
 )
 
 PROVIDERS = {"fb_page": "facebook", "ig": "instagram", "tg_channel": "telegram",
@@ -27,7 +28,7 @@ PROVIDERS = {"fb_page": "facebook", "ig": "instagram", "tg_channel": "telegram",
 PHOTO_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp", "image/tiff"}
 
 
-def upload_type(asset: Asset) -> str | None:
+def upload_type(asset: Asset, *, first: bool) -> str | None:
     limit = 10 * 1024**2 if asset.kind == "photo" else 1024**3
     if asset.source.startswith(("http://", "https://")):
         remote_url(asset)
@@ -38,6 +39,11 @@ def upload_type(asset: Asset) -> str | None:
         if not 0 < os.fstat(stream.fileno()).st_size <= limit:
             raise PublishRejected(f"Postiz {asset.kind} size must be 1–{limit} bytes")
         mime: str | None = filetype.guess_mime(stream)
+        # The first file goes straight to media_file(). Check later files now
+        # as well as at upload, before staging any part of a changed batch.
+        if not first:
+            stream.seek(0)
+            verify_media_file(stream, asset)
     if mime is None or mime not in (PHOTO_TYPES if asset.kind == "photo" else {"video/mp4"}):
         raise PublishRejected(f"unsupported Postiz {asset.kind} MIME type")
     return mime
@@ -97,7 +103,7 @@ class PostizPublisher(HttpPublisher):
         if channel.type == "tiktok" and settings.get("content_posting_method") != "DIRECT_POST":
             raise PublishRejected("Postiz TikTok requires settings.content_posting_method=DIRECT_POST")
         images = []
-        upload_types = [upload_type(asset) for asset in media]
+        upload_types = [upload_type(asset, first=i == 0) for i, asset in enumerate(media)]
         for asset, mime in zip(media, upload_types, strict=True):
             if mime is None:
                 uploaded = self._call("POST", "/upload-from-url", json={"url": remote_url(asset), "adjust": False})
