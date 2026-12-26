@@ -307,3 +307,32 @@ def test_foreign_preflight_data_stops_before_delivery(store, tenant, slot, photo
                   factory=lambda *args: pytest.fail("foreign object reached publisher factory"))
     assert report.failed == 1
     assert not store.deliveries(tenant.slug)
+
+
+def test_wrong_slot_delivery_is_not_overwritten(store, tenant, slot, now, client, monkeypatch):
+    store.add_slot(slot)
+    other = slot.model_copy(update={"id": "other", "at": now + timedelta(hours=1)})
+    store.add_slot(other)
+    pending = store.begin_delivery(other, other.channel_ids[0], at=now)
+    store.defer(pending, at=other.at, error="waiting")
+    before = store.deliveries(tenant.slug, other.id)
+    monkeypatch.setattr(store, "begin_delivery", lambda *args, **kwargs: pending)
+
+    report = tick(store, tenant, clock=lambda: now, client=client)
+    assert report.failed == 1
+    assert store.deliveries(tenant.slug, other.id) == before
+
+
+def test_wrong_slot_cannot_supply_approval(store, tenant, slot, now, client, monkeypatch):
+    tenant.approval.mode = "manual"
+    store.add_slot(slot)
+    other = slot.model_copy(update={"id": "other"})
+    store.add_slot(other)
+    store.approve(tenant.slug, other.id)
+    approved = store.get_slot(tenant.slug, other.id)
+    monkeypatch.setattr(store, "slots", lambda slug: [slot])
+    monkeypatch.setattr(store, "get_slot", lambda slug, key: approved)
+
+    report = tick(store, tenant, clock=lambda: now, client=client)
+    assert report.failed == 1
+    assert not store.deliveries(tenant.slug)

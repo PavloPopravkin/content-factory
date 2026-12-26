@@ -127,6 +127,8 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
             def send_gate() -> None:
                 fresh = store.get_slot(tenant.slug, slot.id)
                 require_tenant(fresh)
+                if fresh.id != slot.id:
+                    raise ValueError("scheduler refreshed slot mismatch")
                 fresh = store.check_approval(fresh)
                 if (fresh.version != slot.version or fresh.caption != slot.caption
                         or fresh.media_ids != slot.media_ids or set(fresh.channel_ids) != set(slot.channel_ids)
@@ -167,6 +169,9 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 else:
                     started = store.begin_delivery(slot, channel_id, at=clock())
                 require_tenant(started)
+                if (started.slot_id != slot.id or started.channel_id != channel_id
+                        or (previous and started.id != previous.id) or started.state != State.SUBMITTING):
+                    raise ValueError("scheduler delivery context mismatch")
                 delivery = started
                 result = adapter.publish(delivery, slot, channel, media)
                 if result.state == State.SUBMITTING:
