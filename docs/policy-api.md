@@ -116,6 +116,13 @@ python3 scripts/extract_postiz_routes.py /path/to/postiz-cf > tests/fixtures/pos
 - нет организаций с пустым `apiKey`. Иначе `apps/backend/src/services/auth/auth.middleware.ts:108-109` форка пишет новый ключ на любом открытом маршруте с сессией;
 - `NEXT_PUBLIC_SENTRY_DSN` не задана, либо отправка в Sentry в окне принята явно. С заданной переменной Postiz шлёт данные наружу и на открытых маршрутах (`initialize.sentry.ts:29`).
 
+**Стенд с Caddy, 27.12.2026: PASS.** Фрагмент `ops/postiz-gate/postiz-gate.caddy`, проверка `ops/postiz-gate/stand.py`. Настоящий Caddy 2.11.3, часы подменены, вместо Postiz две заглушки. В окне 17 обходов получили 503: подделанные `X-Forwarded-*`, `Connection`, точки, `%70`, `//`, приглашение. До заглушек не дошло ничего. Фабрика остановлена: 502. Фабрика висит: 504 через 3 секунды. Цена шлюза около 5 мс на запрос. На проде заменить адрес сайта и порты, глобальный блок не переносить.
+
+```bash
+docker run --rm --name cf-gate-stand --network host -v $PWD/ops/postiz-gate/postiz-gate.caddy:/etc/caddy/Caddyfile:ro --entrypoint caddy <образ caddy 2.11> run --config /etc/caddy/Caddyfile
+PYTHONPATH=src python ops/postiz-gate/stand.py /path/to/empty/dir
+```
+
 Прод Caddy на S2 отправляет `/_next/*`, `/api/*`, `/uploads/*` и `/favicon*` прямо на `4007`. Остальные запросы идут через `fanout_server.py` на `8912`. Эталон `/home/claude/caddy-sites/croscor-infra.caddy:34-43`. На стенде надо сохранить обе ветки и проверить, что решение шлюза применяется к обеим.
 
 | Поведение в окне | Источник |

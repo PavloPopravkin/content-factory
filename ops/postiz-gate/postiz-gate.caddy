@@ -1,0 +1,32 @@
+# OPS-3: the Shabbat gate in front of Postiz. Fragment for the site block postiz.croscor.com.
+# The stand replaces the site address and the three ports.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+http://:18790 {
+	bind 127.0.0.1
+	# Every request to Postiz asks the factory first. Any answer but 2xx goes back to the client as it is;
+	# no answer is 502. forward_auth writes X-Forwarded-Method, -Host and -Uri itself: a value from the client is lost.
+	route {
+		forward_auth 127.0.0.1:18791 {
+			uri /policy/gate
+			transport http {
+				dial_timeout 2s
+				response_header_timeout 3s
+			}
+		}
+		@static path /_next/* /api/* /uploads/* /favicon*
+		handle /api/docs* {
+			respond 404
+		}
+		handle @static {
+			reverse_proxy 127.0.0.1:18792
+		}
+		handle {
+			reverse_proxy 127.0.0.1:18793
+		}
+	}
+}
