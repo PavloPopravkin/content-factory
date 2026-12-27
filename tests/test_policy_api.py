@@ -615,6 +615,7 @@ def test_forward_auth_denies_agent_paths_in_window(ask, method, uri):
     ("GET", "/api/integrations/social/instagram"), ("GET", "/api/analytics/integ-1?date=7"),
     ("GET", "/api/public/v1/analytics/integ-1"), ("GET", "/api/auth/oauth/GITHUB"),
     ("GET", "/api/public/stream?url=https://media.test/a.mp4"), ("POST", "/api/public/posts/post-1/comments"),
+    ("GET", "/p/post-1"), ("GET", "/api/public/posts/post-1"), ("GET", "/api/integrations/list"),
     # GET routes that write, and an invitation on a page
     ("GET", "/api/notifications/list"), ("GET", "/api/posts/post-1"), ("GET", "/api/posts/group/group-1"),
     ("GET", "/launches?org=x"), ("GET", "/launches?display=week&%6frg="),
@@ -625,8 +626,8 @@ def test_forward_auth_denies_outbound_calls_and_writes_in_window(ask, method, ur
 
 @pytest.mark.parametrize("method,uri", [
     ("GET", "/"), ("GET", "/launches?display=week"), ("HEAD", "/launches"), ("GET", "/api/posts?startDate=2026-11-01"),
-    ("GET", "/_next/static/chunks/app.js"), ("GET", "/uploads/2026/11/07/a%20b.jpg"), ("GET", "/p/post-1"),
-    ("GET", "/api/public/posts/post-1"), ("POST", "/cf/tg/bot-1"),
+    ("GET", "/_next/static/chunks/app.js"), ("GET", "/uploads/2026/11/07/a%20b.jpg"),
+    ("GET", "/api/public/posts/post-1/comments"), ("POST", "/cf/tg/bot-1"),
 ])
 def test_forward_auth_allows_reading_and_intake_in_window(ask, method, uri):
     response = ask(method, uri)

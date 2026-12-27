@@ -1,7 +1,8 @@
-"""The route table of the Postiz gate (OPS-3) against the controllers of the fork. The HTTP side, the window edges and the
-headers are in tests/test_policy_api.py.
+"""The route table of the Postiz gate (OPS-3) against the controllers of both versions of Postiz. The HTTP side, the window
+edges and the headers are in tests/test_policy_api.py.
 
-`fixtures/postiz_routes.json` comes from scripts/extract_postiz_routes.py; refresh it on every rebase of the fork.
+The lists in fixtures/ come from scripts/extract_postiz_routes.py: `postiz_routes.json` is the fork, refresh it on every
+rebase; `postiz_routes_v2.31.0.json` is prod, replace it when the prod image changes.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -18,18 +19,18 @@ from content_factory.shabbat import CHICAGO
 HOST = "postiz.test"
 WED = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
 SABBATH = datetime(2026, 11, 7, 12, tzinfo=timezone.utc)
-FIXTURE = json.loads((Path(__file__).parent / "fixtures/postiz_routes.json").read_text(encoding="utf-8"))
-CONTROLLERS = {(route["method"], route["path"]): route["source"] for route in FIXTURE}
-# Rows under /api that no controller declares: start.mcp.ts and load.swagger.ts of the fork.
+FIXTURES = {name: json.loads((Path(__file__).parent / "fixtures" / name).read_text(encoding="utf-8"))
+            for name in ("postiz_routes.json", "postiz_routes_v2.31.0.json")}
+CONTROLLERS = {name: {(route["method"], route["path"]): route["source"] for route in fixture}
+               for name, fixture in FIXTURES.items()}
+# Rows under /api that no controller declares: start.mcp.ts and load.swagger.ts of Postiz.
 MOUNTS = {"/api/mcp", "/api/mcp/:id", "/api/mcp-oauth", "/api/mcp-oauth-chatgpt", "/api/mcp-oauth-claude",
           "/api/mcp-oauth-dynamic", "/api/sse/:id", "/api/message/:id", "/api/.well-known/*", "/api/docs", "/api/docs/*"}
 # Everything that passes in the window, literal and sorted. Never compute it from the table: a row that moves into or
-# out of an open class needs a second look at the fork (does this GET write or call out?) and then an edit here.
+# out of an open class needs a second look at both versions (does this GET write or call out?) and then an edit here.
 OPEN_ROWS = """
 intake POST /cf/tg/:bot_id
-preview GET /api/public/posts/:id
 preview GET /api/public/posts/:id/comments
-preview GET /p/:id
 read GET /
 read GET /admin/errors
 read GET /admin/stats
@@ -43,8 +44,14 @@ read GET /api/admin/stats
 read GET /api/announcements
 read GET /api/auth/attribution
 read GET /api/auth/can-register
+read GET /api/automations
+read GET /api/automations/:id
+read GET /api/automations/post/:id
+read GET /api/automations/types
 read GET /api/autopost
 read GET /api/billing
+read GET /api/billing/credits-usage
+read GET /api/billing/granted-credits
 read GET /api/billing/is-trial-finished
 read GET /api/clipping
 read GET /api/factory/token
@@ -53,7 +60,6 @@ read GET /api/integrations/:id
 read GET /api/integrations/:id/plugs
 read GET /api/integrations/:identifier/internal-plugs
 read GET /api/integrations/customers
-read GET /api/integrations/list
 read GET /api/integrations/plug/list
 read GET /api/integrations/public/connect/:token
 read GET /api/media
@@ -71,6 +77,7 @@ read GET /api/posts/list
 read GET /api/posts/old
 read GET /api/posts/tags
 read GET /api/sets
+read GET /api/settings/auto-link-preview
 read GET /api/settings/shortlink
 read GET /api/settings/team
 read GET /api/signatures
@@ -85,6 +92,7 @@ read GET /api/user/impersonate
 read GET /api/user/oauth-app
 read GET /api/user/organizations
 read GET /api/user/personal
+read GET /api/user/review-ask
 read GET /api/user/self
 read GET /api/user/subscription
 read GET /api/webhooks
@@ -96,6 +104,7 @@ read GET /auth/forgot/:token
 read GET /auth/login
 read GET /auth/login-required
 read GET /auth/logout
+read GET /automations
 read GET /billing
 read GET /billing/lifetime
 read GET /err
@@ -147,16 +156,17 @@ def hosts(monkeypatch):
     monkeypatch.setenv("CF_POSTIZ_HOSTS", f"{HOST}, Other.test:8443")
 
 
-def test_every_controller_route_has_a_class():
-    assert len(CONTROLLERS) == len(FIXTURE) > 200
-    missing = [f"{method} {path} ({source})" for (method, path), source in CONTROLLERS.items()
+@pytest.mark.parametrize("name", FIXTURES)
+def test_every_controller_route_has_a_class(name):
+    assert len(CONTROLLERS[name]) == len(FIXTURES[name]) > 200
+    missing = [f"{method} {path} ({source})" for (method, path), source in CONTROLLERS[name].items()
                if (method, path) not in ROUTES]
-    assert not missing, f"routes of the fork without a class in postiz_gate.py: {missing}"
+    assert not missing, f"routes of {name} without a class in postiz_gate.py: {missing}"
 
 
 def test_no_row_outlives_its_controller_route():
     listed = {key for key in ROUTES if (key[1] + "/").startswith("/api/") and key[1] not in MOUNTS}
-    assert listed == set(CONTROLLERS)
+    assert listed == set().union(*CONTROLLERS.values())
 
 
 @pytest.mark.parametrize("method,path", ROUTES, ids=lambda value: value)
@@ -178,7 +188,8 @@ def test_a_closed_row_wins_over_an_open_one():
     assert decide("GET", HOST, "/api/integrations/social/plugs", SABBATH, ()).route is Route.OUTBOUND
 
 
-@pytest.mark.parametrize("path", ["/api/notifications/list", "/api/posts/cm1x2y3z", "/api/posts/group/cm1x2y3z"])
+@pytest.mark.parametrize("path", ["/api/notifications/list", "/api/posts/cm1x2y3z", "/api/posts/group/cm1x2y3z",
+                                  "/api/posts/search"])  # the last one is `/:id` in the fork
 def test_a_get_that_writes_is_closed_in_the_window(path):
     decision = decide("GET", HOST, path, SABBATH, ())
     assert (decision.allow, decision.code, decision.route) == (False, "shabbat_window", Route.WRITE)
@@ -190,14 +201,22 @@ def test_an_exact_open_row_is_not_taken_for_a_post_id(path):
     assert decide("GET", HOST, path, SABBATH, ()).allow
 
 
-def test_an_exact_open_row_is_declared_before_the_closed_one_it_shadows():
+@pytest.mark.parametrize("path", ["/api/integrations/list", "/api/public/posts/cm1x2y3z", "/p/cm1x2y3z?share=true"])
+def test_a_get_that_calls_out_only_in_2_31_is_closed_in_the_window(path):
+    decision = decide("GET", HOST, path, SABBATH, ())
+    assert (decision.allow, decision.code, decision.route) == (False, "shabbat_window", Route.OUTBOUND)
+    assert decide("GET", HOST, path, WED, ()).allow
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_an_exact_open_row_is_declared_before_the_closed_one_it_shadows(name):
     # Express takes the first declaration that fits. A rebase that moves `/:id` up would send `/posts/tags` to a
     # handler that writes, while the gate still calls it a read.
     shadowed = []
-    for (method, path), source in CONTROLLERS.items():
+    for (method, path), source in CONTROLLERS[name].items():
         if ":" in path or ROUTES[method, path] not in OPEN:
             continue
-        for (other_method, other), other_source in CONTROLLERS.items():
+        for (other_method, other), other_source in CONTROLLERS[name].items():
             pattern = re.sub(r":\w+", "[^/]+", other)
             if other_method == method and ":" in other and ROUTES[method, other] not in OPEN and re.fullmatch(pattern, path):
                 file, line = source.rsplit(":", 1)
@@ -207,7 +226,7 @@ def test_an_exact_open_row_is_declared_before_the_closed_one_it_shadows():
     assert sorted(shadowed) == ["/api/posts/find-slot", "/api/posts/list", "/api/posts/old", "/api/posts/tags"]
 
 
-# --- ?org=: proxy.ts of the fork turns it into POST /user/join-org ---------------------------------------------------
+# --- ?org=: proxy.ts of Postiz turns it into POST /user/join-org ---------------------------------------------------
 
 @pytest.mark.parametrize("query", ["org=secret-token", "%6frg=secret-token", "%6F%72%67=secret-token",
                                    "display=week&org=secret-token", "loggedAuth=x&&org=secret-token&a=b", "org=", "org",
@@ -280,7 +299,7 @@ def test_a_path_that_is_not_canonical_is_refused_at_any_time(uri, at):
 
 
 @pytest.mark.parametrize("uri", ["/launches/", "/Launches", "/launches?next=/../%2e%2e//x", "/uploads/%D1%84%20a..b.png",
-                                 "/uploads/...", "/p/post-1?share=true"])
+                                 "/uploads/...", "/api/public/posts/post-1/comments?a=1"])
 def test_an_ordinary_path_is_read(uri):
     assert decide("GET", HOST, uri, SABBATH, ()).allow
 

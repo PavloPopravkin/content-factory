@@ -59,7 +59,7 @@ check("foreign host at gate",raw("GET","/launches",host="evil.test"),503)
 NOW[0]=SAB; hits.clear()
 check("window page",raw("GET","/launches"),200,"fanout8912")
 check("window static",raw("GET","/_next/static/a/b.js"),200,"api4007")
-check("window preview",raw("GET","/p/abc?share=true"),200,"fanout8912")
+check("window preview",raw("GET","/p/abc?share=true"),503)
 check("window HEAD",raw("HEAD","/launches"),200)
 opened=len(hits); 
 for label,args in {

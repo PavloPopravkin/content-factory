@@ -1,7 +1,8 @@
 """The Postiz gate (OPS-3): may this request reach Postiz now? Asked by Caddy `forward_auth`, one call a request.
 
 One table of routes and one function. `decide(method, host, uri, now, locations)` never raises; the HTTP side is
-`GET /policy/gate` in api/policy.py. Contract and deploy notes: docs/policy-api.md.
+`GET /policy/gate` in api/policy.py. Contract and deploy notes: docs/policy-api.md. The table serves two versions of
+Postiz at once: the fork (v2.26.0) and prod (v2.31.0).
 
 * The Shabbat window is the union of the platform baseline and `locations`, the places of every tenant.
 * Outside the window every well-formed request passes, a route missing from the table too: that one
@@ -10,9 +11,9 @@ One table of routes and one function. `decide(method, host, uri, now, locations)
   path before it picks a location, so `/api/%6dedia` or `/uploads/../api/x` would reach another route than the one
   judged here.
 * The query is never returned or logged: Postiz puts tokens there (`?loggedAuth=`). One thing is asked of it: the key
-  `org` (an invitation) makes any open route a write, because proxy.ts of the fork answers it with its own
+  `org` (an invitation) makes any open route a write, because proxy.ts of both versions answers it with its own
   `POST /user/join-org`, past Caddy.
-* When several rows fit one path, the one without parameters wins (the fork declares those first), then a closed one.
+* When several rows fit one path, the one without parameters wins (Postiz declares those first), then a closed one.
 """
 from __future__ import annotations
 
@@ -48,14 +49,15 @@ class Route(StrEnum):
 OPEN = frozenset({Route.READ, Route.STATIC, Route.PREVIEW, Route.INTAKE})
 
 # class, method (`*` = any), path as the client sends it. `:name` is one segment, a final `*` is one segment or more.
-# Rows under /api are the controller routes of the fork (tests/fixtures/postiz_routes.json, one row each), except the
-# mounts at the end of the table. HEAD is judged as GET.
+# Rows under /api are the controller routes of both versions (tests/fixtures/postiz_routes*.json, one row each), except
+# the mounts at the end of the table. A row is open only if the route is harmless in both. HEAD is judged as GET.
 TABLE = """
 read      GET     /api
 read      GET     /api/admin/errors
 read      GET     /api/admin/errors/platforms
 read      GET     /api/admin/stats
 outbound  GET     /api/analytics/:integration
+outbound  GET     /api/analytics/:integration/posts
 outbound  GET     /api/analytics/post/:postId
 read      GET     /api/announcements
 write     POST    /api/announcements
@@ -74,6 +76,14 @@ outbound  POST    /api/auth/oauth/:provider/exists
 outbound  POST    /api/auth/oauth/:provider/redirect
 outbound  POST    /api/auth/register
 outbound  POST    /api/auth/resend-activation
+read      GET     /api/automations
+outbound  POST    /api/automations                           # subscribes the channel to webhooks
+write     DELETE  /api/automations/:id
+read      GET     /api/automations/:id
+outbound  PUT     /api/automations/:id
+outbound  PUT     /api/automations/:id/activate
+read      GET     /api/automations/post/:id
+read      GET     /api/automations/types
 read      GET     /api/autopost
 outbound  POST    /api/autopost
 write     DELETE  /api/autopost/:id
@@ -93,8 +103,11 @@ outbound  GET     /api/billing/chatbase-refund/preview
 outbound  GET     /api/billing/check-discount
 outbound  GET     /api/billing/check/:id
 outbound  GET     /api/billing/coupon-info
+read      GET     /api/billing/credits-usage
 outbound  POST    /api/billing/embedded
 outbound  POST    /api/billing/finish-trial
+write     POST    /api/billing/grant-credits
+read      GET     /api/billing/granted-credits
 outbound  GET     /api/billing/invoices
 read      GET     /api/billing/is-trial-finished
 outbound  GET     /api/billing/portal
@@ -134,7 +147,7 @@ write     POST    /api/integrations/disable
 write     POST    /api/integrations/enable
 outbound  POST    /api/integrations/extension-refresh
 outbound  POST    /api/integrations/function
-read      GET     /api/integrations/list
+outbound  GET     /api/integrations/list                     # 2.31.0: may ask providers for scopes, saves them
 outbound  POST    /api/integrations/mentions
 outbound  POST    /api/integrations/moltbook/register
 outbound  GET     /api/integrations/moltbook/status
@@ -146,6 +159,7 @@ outbound  POST    /api/integrations/public/connect/:token
 outbound  POST    /api/integrations/public/provider/:id/connect
 outbound  POST    /api/integrations/social-connect/:integration
 outbound  GET     /api/integrations/social/:integration
+outbound  GET     /api/integrations/telegram/links           # asks Telegram for the bot name
 outbound  GET     /api/integrations/telegram/updates
 read      GET     /api/media
 agent     GET     /api/media-widget/status
@@ -192,8 +206,10 @@ agent     POST    /api/posts/generator
 write     POST    /api/posts/generator/draft
 write     GET     /api/posts/group/:group                    # may rewrite Post.image (updateMedia)
 read      GET     /api/posts/group/:group/debug-export
+outbound  GET     /api/posts/link-preview                    # fetches the URL it is given
 read      GET     /api/posts/list
 read      GET     /api/posts/old
+write     GET     /api/posts/search                          # 2.31.0: a read; the fork takes it for /api/posts/:id
 agent     POST    /api/posts/separate-posts
 write     POST    /api/posts/should-shortlink
 read      GET     /api/posts/tags
@@ -202,10 +218,15 @@ write     DELETE  /api/posts/tags/:id
 write     PUT     /api/posts/tags/:id
 write     POST    /api/posts/valid
 agent     POST    /api/public/agent
+outbound  GET     /api/public/automations/:platform          # a step of subscribing to webhooks
+outbound  POST    /api/public/automations/:platform          # a webhook, but it queues replies
+write     POST    /api/public/delete-account-link            # a read, but a step of deleting
+outbound  POST    /api/public/delete-account-link/delete     # cancels the subscriptions too
 write     POST    /api/public/modify-subscription
-preview   GET     /api/public/posts/:id
+outbound  GET     /api/public/posts/:id                      # 2.31.0: fetches the link of the post for its card
 preview   GET     /api/public/posts/:id/comments
 write     POST    /api/public/posts/:id/comments
+write     POST    /api/public/review-ask/:action
 outbound  GET     /api/public/stream                         # fetches the URL it is given
 outbound  POST    /api/public/t
 outbound  GET     /api/public/v1/analytics/:integration
@@ -234,6 +255,8 @@ api       GET     /api/public/v1/notifications
 api       GET     /api/public/v1/posts
 outbound  POST    /api/public/v1/posts
 write     DELETE  /api/public/v1/posts/:id
+write     PUT     /api/public/v1/posts/:id/attachments
+outbound  PUT     /api/public/v1/posts/:id/date
 outbound  GET     /api/public/v1/posts/:id/missing
 outbound  PUT     /api/public/v1/posts/:id/release-id
 write     PUT     /api/public/v1/posts/:id/settings
@@ -248,11 +271,14 @@ read      GET     /api/sets
 write     POST    /api/sets
 write     PUT     /api/sets
 write     DELETE  /api/sets/:id
+read      GET     /api/settings/auto-link-preview
+write     POST    /api/settings/auto-link-preview
 read      GET     /api/settings/shortlink
 write     POST    /api/settings/shortlink
 read      GET     /api/settings/team
 outbound  POST    /api/settings/team
 write     DELETE  /api/settings/team/:id
+outbound  PUT     /api/settings/team/:id                     # mails the member
 write     POST    /api/settings/team/add
 read      GET     /api/signatures
 write     POST    /api/signatures
@@ -278,6 +304,7 @@ read      GET     /api/user/email-notifications
 write     POST    /api/user/email-notifications
 read      GET     /api/user/impersonate
 write     POST    /api/user/impersonate
+outbound  POST    /api/user/impersonate/send-deletion-link
 write     POST    /api/user/join-org
 write     POST    /api/user/logout
 write     DELETE  /api/user/oauth-app
@@ -288,6 +315,8 @@ write     POST    /api/user/oauth-app/rotate-secret
 read      GET     /api/user/organizations
 read      GET     /api/user/personal
 write     POST    /api/user/personal
+read      GET     /api/user/review-ask
+write     POST    /api/user/review-ask
 read      GET     /api/user/self
 read      GET     /api/user/subscription
 outbound  GET     /api/user/subscription/tiers
@@ -300,7 +329,7 @@ write     PUT     /api/webhooks
 write     DELETE  /api/webhooks/:id
 outbound  POST    /api/webhooks/send
 
-# Mounts of the backend outside controllers: start.mcp.ts and load.swagger.ts of the fork.
+# Mounts of the backend outside controllers: start.mcp.ts and load.swagger.ts of Postiz.
 agent     *       /api/mcp
 agent     *       /api/mcp/:id
 agent     *       /api/mcp-oauth
@@ -345,6 +374,7 @@ read      GET     /media
 read      GET     /settings
 read      GET     /plugs
 read      GET     /third-party
+read      GET     /automations
 read      GET     /billing
 read      GET     /billing/lifetime
 read      GET     /agents
@@ -368,7 +398,9 @@ read      GET     /oauth/authorize
 read      GET     /modal/:style/:platform
 read      GET     /provider/add
 read      GET     /provider/:p
-preview   GET     /p/:id
+outbound  GET     /p/:id                                     # the server asks /public/posts/:id itself, past Caddy
+write     GET     /review-ask/:action                        # the page sends the answer as soon as it opens
+write     GET     /delete-account/:token                     # the page only serves the closed routes above
 
 # The factory's own passive intake on the same host (bot/gateway.py).
 intake    POST    /cf/tg/:bot_id
@@ -456,7 +488,7 @@ def _classify(method: str, segments: tuple[str, ...]) -> Route | None:
 
 
 def _joins_org(uri: str) -> bool:
-    """Whether proxy.ts of the fork would see the key `org`. Next strips one `nxtP` or `nxtI` prefix before it runs."""
+    """Whether proxy.ts of Postiz would see the key `org`. Next strips one `nxtP` or `nxtI` prefix before it runs."""
     return any(key in ("org", "nxtPorg", "nxtIorg") for key, _ in parse_qsl(uri.partition("?")[2], keep_blank_values=True))
 
 
