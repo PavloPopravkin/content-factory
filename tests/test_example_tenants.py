@@ -89,4 +89,4 @@ def test_yia_disputed_claims_stay_on_hold():
     policy = load_facts_policy(YIA / "claims.yaml", YIA / tenant.facts_ref, tenant_slug=tenant.slug)
 
     held = {claim.fact_id for claim in policy.claims.values() if claim.status == "hold"}
-    assert held == {"mentoring_lessons_done", "warrior_anonymous", "camp_years"}
+    assert held == {"mentoring_lessons_done", "warrior_anonymous", "camp_years", "done_water"}
