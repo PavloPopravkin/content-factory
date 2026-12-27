@@ -5,7 +5,6 @@ import re
 from tempfile import TemporaryDirectory
 import time
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -34,15 +33,15 @@ class UrlRefused(PublishRejected):
 class TelegramPublisher(HttpPublisher):
     def __init__(self, client: httpx.Client, token: str, chat_id: str, *, base_url: str = "https://api.telegram.org", **kwargs: Any) -> None:
         super().__init__(client, **kwargs)
-        self.token = token
         self.secrets = (token,)
         self.base = f"{base_url.rstrip('/')}/bot{token}"
         self.chat_id = chat_id
 
     def rejected(self, what: str, why: object) -> PublishRejected:
-        error = super().rejected(what, why)
-        # Told by the whole answer: the mask or the cut can take the words that say it.
-        return UrlRefused(str(error)) if URL_REFUSED.match(f"{what}: {why}") else error
+        # Our words instead of Telegram's: it can quote the URL in any shape, and no mask knows them all.
+        if URL_REFUSED.match(f"{what}: {why}"):
+            return UrlRefused(f"{what}: Telegram could not take the file by its URL")
+        return super().rejected(what, why)
 
     def _call(self, method: str, **kwargs: Any) -> Any:
         data = self.request("POST", f"{self.base}/{method}", **kwargs)
@@ -116,8 +115,6 @@ class TelegramPublisher(HttpPublisher):
 
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
         validate_context(delivery, slot, channel, media)
-        # The host stands for the whole URL: Telegram can quote it without the scheme or with another path and query.
-        self.secrets = (self.token, *(urlsplit(asset.source).netloc for asset in media if _is_url(asset)))
         if len(media) > 10:
             raise PublishRejected("Telegram album requires 2-10 items")
         # Validate files before sending a separate long caption.

@@ -304,10 +304,11 @@ SOURCE = "https://media.test/my photo.jpg?key=hidden"  # a space: a mask that st
     f"wrong type of the web page content: {SOURCE}&sig=hidden",
     f"wrong type of the web page content: {SOURCE.partition('?')[0]}?tag=two words&key=hidden",
     "EXTERNAL_URL_INVALID media.test/my%20photo.jpg?key=hidden",
+    "EXTERNAL_URL_INVALID //user:hidden@media.test:443/my photo.jpg",
     "x" * 160 + " " + SOURCE.replace("https", "HTTPS") + " WEBPAGE_MEDIA_EMPTY",  # the code is past the cut
     "EXTERNAL_URL_INVALID bottest-token/sendPhoto",
     "EXTERNAL_URL_INVALID " + "x" * 140 + " 1234567890:hidden-AbCdEfGhIjKlMnOpQrStUvWx",  # the cut is inside a token
-], ids=["quoted", "before a bracket", "before the code", "with a longer query", "with another query", "without the scheme", "code past the cut", "our token", "a cut token"])
+], ids=["quoted", "before a bracket", "before the code", "with a longer query", "with another query", "without the scheme", "with a login", "code past the cut", "our token", "a cut token"])
 def test_a_refused_url_is_recognised_and_no_url_or_token_is_kept(respx_mock, store, tenant, slot, photo, now, client,
                                                                  monkeypatch, dns, status, description):
     dns["media.test"] = ["10.0.0.5"]
