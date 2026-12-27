@@ -84,6 +84,25 @@ def test_yia_sample_captions_compose_from_pinned_facts():
         assert composed.ok, (caption, composed.reasons)
 
 
+@pytest.mark.parametrize("prose", ["It will cure you.", "#SocialFamily", "Meet Olena", "#youthinaction", "YouthInAction",
+                                   "#YouthInActionNow", "a", "x_1"])
+def test_yia_prose_has_no_words_but_the_hashtag(prose):
+    from content_factory.curator.compose import compose
+
+    tenant = load_tenant(YIA)
+    policy = load_facts_policy(YIA / "claims.yaml", YIA / tenant.facts_ref, tenant_slug=tenant.slug)
+    assert compose("{{claim:fund_mission}}\n\n\U0001F49B #YouthInAction", ["fund_mission"], policy).ok
+    refused = compose("{{claim:fund_mission}} " + prose, ["fund_mission"], policy)
+    assert not refused.ok and any("prose may use only the words" in reason for reason in refused.reasons)
+
+
+@pytest.mark.parametrize("tenant_dir", [YIA, KOLOS])
+def test_a_tenant_that_does_not_write_in_english_closes_its_prose(tenant_dir):
+    tenant = load_tenant(tenant_dir)
+    policy = load_facts_policy(tenant_dir / "claims.yaml", tenant_dir / tenant.facts_ref, tenant_slug=tenant.slug)
+    assert "en" not in tenant.languages.content and policy.prose_words is not None
+
+
 def test_yia_disputed_claims_stay_on_hold():
     tenant = load_tenant(YIA)
     policy = load_facts_policy(YIA / "claims.yaml", YIA / tenant.facts_ref, tenant_slug=tenant.slug)

@@ -5,7 +5,7 @@ A commerce caption carries every statement about the company as a placeholder `{
 rendering of the same claim. The factory replaces the placeholder by that rendering of the compiled FactClaim,
 so the words and the values come from claims.yaml and the approved facts file, and from nowhere else.
 
-Three checks decide, two of them with the tenant's FactsPolicy (it never raises; an error inside it is a
+Four checks decide, two of them with the tenant's FactsPolicy (it never raises; an error inside it is a
 violation, so a deny):
 1. The prose alone, with the placeholders taken out, holds no claim at all: no claim vocabulary and no number,
    and no approved claim text typed by hand either. A typed claim would be one whose provenance nobody declared,
@@ -14,6 +14,8 @@ violation, so a deny):
    phrases are matched across the joins), and the claims it carries are exactly the declared ones.
 3. The prose is ASCII letters only (emoji and punctuation are free): the vocabulary is English, and a look-alike
    letter would hide a claim word from it.
+4. With `prose_words` in claims.yaml the prose has only those words. The vocabulary knows some English claims, so
+   without the list "It will cure you" passes; a tenant that writes in another language has to have it (runner.py).
 
 A tenant without a facts policy (charity, ministry) has no claim catalogue: placeholders and declared claims are
 refused there, its captions are prose only.
@@ -29,6 +31,7 @@ from ..facts import FactsPolicy
 
 # Anything inside double braces is a placeholder attempt; only `claim:<ref>` is one.
 _BRACES = re.compile(r"\{\{(.*?)\}\}", re.S)
+_WORD = re.compile(r"#?\w+")
 _REF = re.compile(r"claim:([a-z][a-z0-9_]*)(?:\.([0-9]{1,2}))?")
 
 
@@ -119,6 +122,10 @@ def compose(caption: str, declared: Sequence[str], facts: FactsPolicy | None) ->
         # The vocabulary of the facts policy is English: a Cyrillic "e" or a dotless "i" inside "insured" would
         # slip past it while a reader still sees the word. Prose of a tenant with a claim catalogue is ASCII letters.
         reasons.append(f"claims: prose may use only ASCII letters (look-alike letters hide claims), found {lookalikes}")
+    if facts.prose_words is not None:
+        strange = sorted(set(_WORD.findall(prose_text)) - facts.prose_words)
+        if strange:
+            reasons.append(f"claims: prose may use only the words {sorted(facts.prose_words)}, found {strange}")
     alone = facts.check_text(prose_text)
     for violation in alone.violations:
         add(f"facts: {violation.code}: {violation.match}")

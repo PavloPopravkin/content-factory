@@ -11,6 +11,8 @@
 schema_version: 1
 tenant: yia
 facts_schema_version: 1
+# Єдині слова, які куратор може набрати поза плейсхолдером. Решта тексту - лише твердження з переліку.
+prose_words: ["#YouthInAction"]
 
 claims:
   # --- Фонд. https://youthinaction.com.ua/ , 2026-12-27
