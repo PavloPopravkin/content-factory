@@ -3,7 +3,7 @@
 A fake curator binary runs in the real jail through the real runner; the library manifest, previews, judge and
 audit are the real ones. The clock is fixed to a Wednesday, so no test depends on the day it runs.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import shutil
@@ -226,3 +226,10 @@ def test_a_video_preview_stops_between_frames_when_the_window_opens(tmp_path, mo
     with pytest.raises(dr.Stop):
         dr.make_preview(asset, tmp_path / "p.jpg", checkpoint)
     assert frames == ["ffmpeg"] and not (tmp_path / "p.jpg").exists()  # one frame was cut, no second process started
+
+
+def test_the_notes_name_the_whole_span_of_a_two_week_plan():
+    one = dr._week_notes(date(2027, 1, 4), "Europe/Kyiv", ["yia-fb"])
+    two = dr._week_notes(date(2027, 1, 4), "Europe/Kyiv", ["yia-fb"], 2)
+    assert "Plan the week from Monday 2027-01-04 to Sunday 2027-01-10" in one and "three to five slots for" in one
+    assert "Plan the 2 weeks from Monday 2027-01-04 to Sunday 2027-01-17" in two and "slots a week for" in two
