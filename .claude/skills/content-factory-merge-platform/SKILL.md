@@ -43,6 +43,8 @@ cd <worktree> && export PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1
 heavy ~/www/content-factory/.venv/bin/python -m pytest -q -rs -p no:cacheprovider --basetemp=/var/tmp/<каталог>/rv-legacy tests/test_yourhelp_handoff.py --yourhelp-legacy-input legacy-rehearsal-input
 ```
 
+Входные файлы: на S2 `/var/tmp/cf-p11-20261223/cutover/legacy-rehearsal-input`, на S3 `/work/cf-legacy-in`. Нужны все пять, включая `intake/push-slots.sh`. На S3 прогон идёт минуту: `~/bin/s3 hq run --project content-factory --kind test --short -- bash -c '... --yourhelp-legacy-input /work/cf-legacy-in'`.
+
 Признак успеха: все passed, skipped нет. Суммы SHA-256 входных файлов тест сверяет сам.
 
 ## 4. Ночной крон
