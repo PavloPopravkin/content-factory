@@ -302,10 +302,11 @@ SOURCE = "https://media.test/my photo.jpg?key=hidden"  # a space: a mask that st
     f"({SOURCE}):EXTERNAL_URL_INVALID",
     f"{SOURCE}:WEBPAGE_CURL_FAILED",
     f"wrong type of the web page content: {SOURCE}&sig=hidden",
+    f"wrong type of the web page content: {SOURCE.partition('?')[0]}?sig=hidden",
     "x" * 160 + " " + SOURCE.replace("https", "HTTPS") + " WEBPAGE_MEDIA_EMPTY",  # the code is past the cut
     "EXTERNAL_URL_INVALID bottest-token/sendPhoto",
     "EXTERNAL_URL_INVALID " + "x" * 140 + " 1234567890:hidden-AbCdEfGhIjKlMnOpQrStUvWx",  # the cut is inside a token
-], ids=["quoted", "before a bracket", "before the code", "with a longer query", "code past the cut", "our token", "a cut token"])
+], ids=["quoted", "before a bracket", "before the code", "with a longer query", "with another query", "code past the cut", "our token", "a cut token"])
 def test_a_refused_url_is_recognised_and_no_url_or_token_is_kept(respx_mock, store, tenant, slot, photo, now, client,
                                                                  monkeypatch, dns, status, description):
     dns["media.test"] = ["10.0.0.5"]
@@ -340,7 +341,7 @@ def test_an_error_code_that_is_not_an_integer_is_not_kept(respx_mock, client, de
 
 @pytest.mark.parametrize("address", [
     "64:ff9b::a00:5", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe",  # NAT64
-    "::ffff:0:a00:5", "::ffff:0:a9fe:a9fe",                     # IPv4-translated
+    "::ffff:0:a00:5", "::ffff:0:a9fe:a9fe", "::a00:5",          # IPv4-translated, IPv4-compatible
 ])
 def test_an_ipv6_address_with_a_private_ipv4_inside_is_refused(dns, address):
     dns["media.test"] = [address]

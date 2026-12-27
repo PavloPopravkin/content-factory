@@ -20,8 +20,8 @@ from ..models import Asset, Delivery, Part, Result, Slot, State
 from ..redact import redact
 
 MAX_REDIRECTS = 3
-# IPv6 networks whose last 32 bits are an IPv4 address: mapped, translated (SIIT), NAT64.
-EMBEDS_IPV4 = tuple(map(ipaddress.IPv6Network, ("::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96")))
+# IPv6 networks whose last 32 bits are an IPv4 address: compatible (deprecated), mapped, translated (SIIT), NAT64.
+EMBEDS_IPV4 = tuple(map(ipaddress.IPv6Network, ("::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96")))
 NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 

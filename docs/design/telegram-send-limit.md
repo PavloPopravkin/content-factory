@@ -58,6 +58,7 @@ health.slots: failed и unknown всегда; missed, кроме "доставк
 
 - `yourhelp_handoff.TELEGRAM_UPLOAD_LIMIT` - вторая копия 50 МБ. Импорт из `telegram`; `media_problems` считает и сумму поста, тревога приходит за сутки.
 - `cli.py:583` (`cf status`) показывает ошибку через `redact`. В `health.py` `BOT_TOKEN` заменяет `redact`.
+- Исход "ворота закрылись, следов нет" даёт планировщик, поэтому `deferred` получают все издатели, не только Telegram. Срок повтора судит `_late` по началу тика (часть Б).
 - Meta, Postiz, dry, bridge: `preflight` пустой, `request(timeout=None)` как в базе. Их проверки состава после ограды идут строкой в DEBT.
 - `tests/test_yourhelp_units.py`, `deploy/yourhelp/README.md`, `docs/health.md`, `docs/runbook-guard.md`, `docs/admin-pages.md`.
 - DEBT: закрыть три строки 25.12 и строку "Граница шабата"; строку "по капле" переписать под новый долг.

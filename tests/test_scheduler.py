@@ -442,8 +442,9 @@ def test_window_opening_while_the_slot_is_hashed_writes_no_fence(respx_mock, sto
     assert spy.lines == [f"blocked {slot.id}/{slot.channel_ids[0]}: shabbat_window"]
 
 
-def test_window_opening_during_a_request_gate_read_sends_nothing(respx_mock, store, tenant, slot, client, monkeypatch):
-    use_publisher(tenant, monkeypatch, "telegram")
+@pytest.mark.parametrize("publisher", ["telegram", "meta"])  # the outcome belongs to the scheduler, not to an adapter
+def test_window_opening_during_a_request_gate_read_sends_nothing(respx_mock, store, tenant, slot, client, monkeypatch, publisher):
+    use_publisher(tenant, monkeypatch, publisher)
     provider = respx_mock.route().respond(200, json={"ok": True, "result": {"message_id": 1}})
     moment, inside = planned_before_window(tenant, slot, store)
     # Quick until the fence is written: only the gate of the adapter's own request reads slowly.
