@@ -229,6 +229,17 @@ def test_status_prints_only_safe_receipt_fields(tmp_path):
     assert "SYNTH" not in status.output and "raw_response" not in line
 
 
+def test_status_masks_a_url_and_a_token_in_a_stored_error(tmp_path):
+    slot_id = add_slot(tmp_path)
+    with Store(tmp_path / "db.sqlite3") as store:
+        delivery = store.begin_delivery(store.get_slot("demo", slot_id), "demo-feed")
+        store.checkpoint(delivery, Result(state=State.FAILED, error=(
+            "provider HTTP 400: https://media.test/a.jpg?key=SYNTH-KEY 1234567890:SYNTH-AbCdEfGhIjKlMnOpQrStUvWx")))
+    status = invoke(tmp_path, "status", "--tenant", "demo")
+    assert status.exit_code == 0 and "  demo-feed: provider HTTP 400: *** ***" in status.output, status.output
+    assert "SYNTH" not in status.output and "media.test" not in status.output
+
+
 def test_status_receipt_view_keeps_publisher_ids(tmp_path):
     from content_factory.receipt_view import safe_receipt
     kept = {"dry_id": "d1", "post_id": "p1", "ig_id": "i1", "release_id": "r1", "story_ids": ["s1"], "stage": "promoted",

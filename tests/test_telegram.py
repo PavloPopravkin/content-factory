@@ -1,13 +1,16 @@
 import json
+import re
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from content_factory import health
 from content_factory.models import State
-from content_factory.publishers.base import PolicyBlocked, PublishRejected, UnknownResult
+from content_factory.publishers.base import PolicyBlocked, PublishRejected, UnknownResult, public_address
 from content_factory.publishers.telegram import TelegramPublisher
 from content_factory.scheduler import tick
+from content_factory.storage import utc_text
 
 BASE = "https://api.telegram.org/bottest-token"
 
@@ -286,6 +289,69 @@ def test_a_gate_that_closes_during_the_recovery_stops_it(respx_mock, client, del
     with pytest.raises(PolicyBlocked):
         TelegramPublisher(client, "test-token", "chat", gate=gate).publish(delivery, slot, setup(slot, tenant, photo), [photo])
     assert len(respx_mock.calls) == sent
+
+
+# --- what a stored error may hold, and where a download may go ------------------------------------------------------
+
+SOURCE = "https://media.test/my photo.jpg?key=hidden"  # a space: a mask that stops at it would leave the key
+
+
+@pytest.mark.parametrize("status", [400, 200])
+@pytest.mark.parametrize("description", [
+    f'failed to get HTTP URL content "{SOURCE}"',
+    f"({SOURCE}):EXTERNAL_URL_INVALID",
+    f"{SOURCE}:WEBPAGE_CURL_FAILED",
+    f"wrong type of the web page content: {SOURCE}&sig=hidden",
+    "x" * 160 + " " + SOURCE.replace("https", "HTTPS") + " WEBPAGE_MEDIA_EMPTY",  # the code is past the cut
+    "EXTERNAL_URL_INVALID bottest-token/sendPhoto",
+    "EXTERNAL_URL_INVALID " + "x" * 140 + " 1234567890:hidden-AbCdEfGhIjKlMnOpQrStUvWx",  # the cut is inside a token
+], ids=["quoted", "before a bracket", "before the code", "with a longer query", "code past the cut", "our token", "a cut token"])
+def test_a_refused_url_is_recognised_and_no_url_or_token_is_kept(respx_mock, store, tenant, slot, photo, now, client,
+                                                                 monkeypatch, dns, status, description):
+    dns["media.test"] = ["10.0.0.5"]
+    tenant.channels[0].publisher = "telegram"
+    store.register(tenant)
+    monkeypatch.setenv(tenant.channels[0].secret_ref, "test-token")
+    respx_mock.post(BASE + "/sendPhoto").respond(status, json={**REFUSED, "description": f"Bad Request: {description}"})
+    photo.source = SOURCE
+    store.add_asset(photo)
+    slot.media_ids = [photo.id]
+    store.add_slot(slot)
+    lines = []
+    tick(store, tenant, clock=lambda: now, client=client, emit=lines.append)
+    [delivery] = store.deliveries(tenant.slug)
+    assert delivery.state == State.FAILED and "no public address" in delivery.error  # the download was tried
+    with store.db:  # `event_log` takes the real clock
+        store.db.execute("UPDATE event_log SET at=?", (utc_text(now),))
+    report = health.check_slots(store.db, [tenant], now)
+    assert report.status is health.Status.FAIL and "failed, " in report.detail
+    events = [row[0] for row in store.db.execute("SELECT details FROM event_log WHERE delivery_id=?", (delivery.id,))]
+    kept = " ".join([delivery.error, report.detail, *lines, *map(str, events)])
+    assert not re.search(r"media\.test|photo\.jpg|hidden|test-token|1234567890", kept, re.IGNORECASE), kept
+
+
+@pytest.mark.parametrize("code", ["https://media.test/?key=hidden test-token", True])
+def test_an_error_code_that_is_not_an_integer_is_not_kept(respx_mock, client, delivery, slot, tenant, code):
+    respx_mock.post(BASE + "/sendMessage").respond(200, json={"ok": False, "error_code": code, "description": "refused"})
+    with pytest.raises(PublishRejected) as error:
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant), [])
+    assert str(error.value) == "Telegram error unknown: refused"
+
+
+@pytest.mark.parametrize("address", [
+    "64:ff9b::a00:5", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe",  # NAT64
+    "::ffff:0:a00:5", "::ffff:0:a9fe:a9fe",                     # IPv4-translated
+])
+def test_an_ipv6_address_with_a_private_ipv4_inside_is_refused(dns, address):
+    dns["media.test"] = [address]
+    with pytest.raises(PublishRejected, match="no public address"):
+        public_address("media.test", 443)
+
+
+@pytest.mark.parametrize("address", ["64:ff9b::5db8:d70e", "::ffff:0:5db8:d70e", "2606:4700::1111", PUBLIC])
+def test_characterisation_a_public_address_of_each_kind_passes(dns, address):
+    dns["media.test"] = [address]
+    assert public_address("media.test", 443) == address
 
 
 def test_gate_before_every_call(respx_mock, client, delivery, slot, tenant, photo):

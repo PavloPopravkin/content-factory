@@ -26,19 +26,30 @@ def _is_url(asset: Asset) -> bool:
     return asset.source.startswith(("http://", "https://"))
 
 
+class UrlRefused(PublishRejected):
+    """Telegram could not take a file by its URL. Nothing was posted."""
+
+
 class TelegramPublisher(HttpPublisher):
     def __init__(self, client: httpx.Client, token: str, chat_id: str, *, base_url: str = "https://api.telegram.org", **kwargs: Any) -> None:
         super().__init__(client, **kwargs)
+        self.token = token
+        self.secrets = (token,)
         self.base = f"{base_url.rstrip('/')}/bot{token}"
         self.chat_id = chat_id
+
+    def rejected(self, what: str, why: object) -> PublishRejected:
+        error = super().rejected(what, why)
+        # Told by the whole answer: the mask or the cut can take the words that say it.
+        return UrlRefused(str(error)) if URL_REFUSED.match(f"{what}: {why}") else error
 
     def _call(self, method: str, **kwargs: Any) -> Any:
         data = self.request("POST", f"{self.base}/{method}", **kwargs)
         if not isinstance(data, dict) or "ok" not in data:
             raise UnknownResult("Telegram response missing ok")
         if not data["ok"]:
-            why = data.get("description")
-            raise PublishRejected(f"Telegram error {data.get('error_code', 'unknown')}" + (f": {str(why)[:200]}" if why else ""))
+            code = data.get("error_code")
+            raise self.rejected(f"Telegram error {code if type(code) is int else 'unknown'}", data.get("description"))
         if "result" not in data:
             raise UnknownResult("Telegram response missing result")
         return data["result"]
@@ -104,6 +115,7 @@ class TelegramPublisher(HttpPublisher):
 
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
         validate_context(delivery, slot, channel, media)
+        self.secrets = (self.token, *(asset.source for asset in media if _is_url(asset)))
         if len(media) > 10:
             raise PublishRejected("Telegram album requires 2-10 items")
         # Validate files before sending a separate long caption.
@@ -126,8 +138,8 @@ class TelegramPublisher(HttpPublisher):
         with ExitStack() as stack:
             try:
                 result = self._send_media(stack, media, caption)
-            except PublishRejected as refused:
-                if not URL_REFUSED.match(str(refused)) or not any(map(_is_url, media)):
+            except UrlRefused as refused:
+                if not any(map(_is_url, media)):
                     raise
                 # One attempt, as legacy does. This call was refused as a whole; a text sent before it stays as it is.
                 try:

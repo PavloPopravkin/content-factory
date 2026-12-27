@@ -404,6 +404,15 @@ def test_an_unknown_post_alarms_until_a_person_closes_it_and_a_reconciliation_do
     assert minute(live, WED + health.SLOT_ALARM + 3 * MIN).status is Status.OK
 
 
+def test_characterisation_a_killed_send_ends_unknown_with_an_alarm_and_is_never_repeated(live):
+    slot = plan(live)
+    live.store.begin_delivery(slot, slot.channel_ids[0], at=WED)      # the fence is written, then the process is gone
+    result = minute(live, WED + MIN)                                  # respx has no route: a send here would fail the test
+    assert live.store.deliveries(slot.tenant_slug)[0].state == State.UNKNOWN
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "unknown, " in result.detail
+    assert "slot-a" in live.texts()[0]
+
+
 def test_a_missed_slot_alarms_once_and_ages_out(live):
     plan(live)
     late = WED + timedelta(minutes=live.tenant.schedule.max_lateness_minutes + 1)
@@ -490,16 +499,82 @@ def test_a_shabbat_hold_never_alarms_even_when_the_slot_ends_missed(live):
 @pytest.mark.parametrize("error,status", [("shabbat_window", Status.OK), ("shabbat_deadline", Status.OK),
                                           ("blackout: sunset_shabbat", Status.OK), ("blackout: weekly", Status.FAIL),
                                           ("shabbat_unknown, shabbat_error:error_internal", Status.FAIL)])
-@pytest.mark.parametrize("after_the_fence", [False, True])
-def test_only_a_real_shabbat_hold_is_silent(live, error, status, after_the_fence):
+@pytest.mark.parametrize("missed", [False, True])
+def test_characterisation_only_a_real_shabbat_hold_is_silent_before_the_send_begins(live, error, status, missed):
     slot = plan(live)
-    channel = slot.channel_ids[0]
-    if after_the_fence:
-        stamped(live, lambda: live.store.checkpoint(live.store.begin_delivery(slot, channel, at=WED), Result(state=State.FAILED, error=error)))
-    else:
-        stamped(live, lambda: live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id,
-                                               details={"channel_id": channel, "error": error}))
+    stamped(live, lambda: live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id,
+                                           details={"channel_id": slot.channel_ids[0], "error": error}))
+    if missed:
+        stamped(live, lambda: live.store.miss(slot))
     assert by_name(live.run())["slots"].status is status
+
+
+def begun(live, slot, state, error):
+    """A delivery that began at the slot time and stands in `state`, with the records the tick makes of it."""
+    channel = slot.channel_ids[0]
+    delivery = live.store.begin_delivery(slot, channel, at=WED)
+    if state is State.DEFERRED:
+        live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id, delivery_id=delivery.id,
+                         details={"channel_id": channel, "error": error})
+        live.store.defer(delivery, at=WED, error=error)
+    else:
+        live.store.checkpoint(delivery, Result(state=state, error=error))
+
+
+@pytest.mark.parametrize("error", ["shabbat_window", "shabbat_deadline", "blackout: sunset_shabbat"])
+@pytest.mark.parametrize("state,outcome", [(State.FAILED, "failed"), (State.DEFERRED, "missed")])
+def test_shabbat_does_not_excuse_the_loss_of_a_send_that_began(live, state, outcome, error):
+    slot = plan(live)
+    stamped(live, lambda: begun(live, slot, state, error))
+    if state is State.DEFERRED:
+        stamped(live, lambda: live.store.miss(slot))
+    result = by_name(live.run())["slots"]
+    assert result.status is Status.FAIL and f"{outcome}, {error}" in result.detail
+
+
+@pytest.mark.parametrize("state,status", [(State.DEFERRED, Status.OK), (State.UNKNOWN, Status.FAIL)])
+def test_characterisation_a_begun_send_that_shabbat_holds_is_silent_and_an_uncertain_one_is_not(live, state, status):
+    slot = plan(live)
+    stamped(live, lambda: begun(live, slot, state, "shabbat_window"))
+    assert by_name(live.run())["slots"].status is status
+
+
+def test_a_post_the_window_stopped_during_the_download_is_reported_when_it_is_lost(live, respx_mock, monkeypatch):
+    w, address = live.window(), "93.184.215.14"
+    monkeypatch.setattr("content_factory.publishers.base.socket.getaddrinfo",
+                        lambda host, port, **kwargs: [(2, 1, 6, "", (address, port))])
+    photo = Asset(tenant_slug=live.tenant.slug, source="https://media.test/a.jpg", kind="photo")
+    live.store.add_asset(photo)
+    slot = Slot(id="slot-a", tenant_slug=live.tenant.slug, at=w.start - 40 * MIN, kind="post", media_ids=[photo.id],
+                channel_ids=[live.tenant.channels[0].id], caption="slot-a")
+    live.store.add_slot(slot)
+    send = respx_mock.post(SEND.replace("sendMessage", "sendPhoto")).respond(
+        400, json={"ok": False, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"})
+
+    def download(request):
+        live.at(w.start + MIN)
+        return httpx.Response(200, content=b"x")
+    file = respx_mock.get(host=address).mock(side_effect=download)
+    result = minute(live, slot.at)
+    [delivery] = live.store.deliveries(slot.tenant_slug)
+    assert delivery.state == State.DEFERRED and result.status is Status.OK  # it waits, nothing is lost yet
+    late = slot.at + timedelta(minutes=live.tenant.schedule.max_lateness_minutes + 1)
+    assert w.start + MIN < late < w.end
+    result = minute(live, late)
+    assert live.store.get_slot(slot.tenant_slug, slot.id).missed
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "missed, " in result.detail
+    assert live.io.sent == []                                         # the message itself waits for the end of the window
+    minute(live, w.end + MIN)
+    assert any("slot-a" in text for text in live.texts())
+    assert send.call_count == file.call_count == 1
+
+
+def test_a_stored_reason_with_a_media_url_is_shown_without_it(live):
+    slot = plan(live)
+    stamped(live, lambda: begun(live, slot, State.FAILED, "provider HTTP 400: Bad Request: https://media.test/a.jpg?key=hidden"))
+    result = by_name(live.run())["slots"]
+    assert result.status is Status.FAIL and "provider HTTP 400: Bad Request: ***" in result.detail
+    assert "media.test" not in " ".join([result.detail, *live.texts()])
 
 
 def test_a_reason_older_than_the_deferral_or_the_new_slot_time_is_not_reported(live):
