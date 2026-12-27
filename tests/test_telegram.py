@@ -240,7 +240,7 @@ def test_an_unsafe_or_failed_download_ends_as_the_refusal(respx_mock, client, de
     }.get(case, httpx.Response(200, content=b"x"))] * 4)
     with pytest.raises(PublishRejected) as error:
         TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, photo), [photo])
-    assert "failed to get HTTP URL content" in str(error.value) and why in str(error.value)
+    assert "could not take the file by its URL" in str(error.value) and why in str(error.value)
     assert "hidden" not in str(error.value) and "test-token" not in str(error.value)
     assert route.call_count == 1
     assert {call.request.url.host for call in respx_mock.calls} <= {"api.telegram.org", PUBLIC}
