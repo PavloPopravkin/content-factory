@@ -1,0 +1,49 @@
+# Фонд "Молодь в Дії", charity, другий тенант фабрики. Режим dry: назовні нічого не йде.
+# Ідентифікатори каналів і secret_ref - заглушки, ключів для них немає.
+schema_version: 1
+slug: yia
+name: Молодь в Дії
+kind: charity
+timezone: Europe/Kyiv
+# Одеса; місця бази платформа додає сама (docs/shabbat.md).
+shabbat_locations:
+  - {name: odesa, lat: 46.4825, lon: 30.7233, tz: Europe/Kyiv}
+languages:
+  content: [uk]
+  ops: uk
+  contributors: [uk]
+brand:
+  logo: logo.png
+  font: Inter
+  subtitle_style: білий текст на темному тлі
+policy_file: policy.md
+# facts_version = дайджест facts.json: jq -cSj . tenants/yia/facts.json | sha256sum
+# Pavel ще не підтвердив факти. Його підтвердження змінить approvedBy, а з ним і цей рядок.
+facts_ref: facts.json
+facts_version: sha256:59572a9b7254b232fc34f9df6d9c0ec52794fb08705cf79402e2a81f87438b36
+# Один пост на день, однаковий для обох каналів.
+schedule:
+  daily_caps: {post: 1, reel: 0, story: 0}
+  min_gap_minutes: 240
+  per_channel_caps: {yia-fb: 1, yia-ig: 1}
+  hours: ["10:00", "20:00"]
+# manual: кожен слот чекає на апрув (docs/approval.md). Апрувер - Pavel, його додають у базу: cf approver add.
+approval:
+  mode: manual
+channels:
+  - id: yia-fb
+    type: fb_page
+    publisher: dry
+    external_id: dry-yia-fb
+    secret_ref: YIA_DRY_FB
+    voice: Жива українська молодого фонду, на "ти". Факти лише з каталогу тверджень.
+    capabilities: [post, carousel]
+    active_publisher: factory
+  - id: yia-ig
+    type: ig
+    publisher: dry
+    external_id: dry-yia-ig
+    secret_ref: YIA_DRY_IG
+    voice: Коротко й візуально, на "ти". Перше речення тримає увагу.
+    capabilities: [post, carousel]
+    active_publisher: factory

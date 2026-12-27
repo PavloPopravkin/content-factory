@@ -1,0 +1,268 @@
+{
+  "schemaVersion": 1,
+  "approvedBy": {"name": "Публічний сайт фонду youthinaction.com.ua, прочитано 2026-12-27; Pavel ще не підтвердив"},
+  "approvedAtUtc": "2026-12-27T06:28:00Z",
+  "prohibitedPublicClaims": [
+    "Social Family",
+    "КПТ",
+    "EMDR",
+    "психотерапія",
+    "психоаналіз",
+    "вилікує",
+    "вилікуємо",
+    "лікує",
+    "зцілить",
+    "позбавить травми",
+    "долати травму",
+    "долати стрес",
+    "замінює психолога",
+    "замінює лікаря",
+    "гарантує",
+    "гарантуємо"
+  ],
+  "fund": {
+    "mission": {
+      "text": "Відкриваємо молодим людям шляхи для розвитку суспільства через волонтерську діяльність, табори, навчання і допомогу тим, хто її потребує.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "place": {
+      "text": "Одеса, діємо по всій Україні",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "home": {
+      "text": "Це твій дім.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "act": {
+      "text": "Дій!",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "why": {
+      "text": "Ми давно допомагаємо молоді зростати морально, духовно і культурно, бо саме вона складатиме українське суспільство завтра.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "history": {
+      "text": "Ми проводили табори, благодійні заходи і великі конгреси під різними іменами, надихаючи й підіймаючи молодь.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "founded": {
+      "text": "У 2023 році цю роботу оформили в благодійний фонд \"Молодь в Дії\": так кожна гривня і кожен проєкт стають видимими.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "light": {
+      "text": "Бути світлом можливо лише тоді, коли в тобі є любов. Бережи її.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "site": {
+      "text": "https://youthinaction.com.ua/",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    }
+  },
+  "volunteer": {
+    "join": {
+      "text": "Долучайся до діючих проєктів на місці або допомагай дистанційно, виконуючи завдання фонду.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "lead": {
+      "text": "Немає власного проєкту? Обери один з готових і веди його разом з нами.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "idea": {
+      "text": "Маєш ідею? Допоможемо написати, організувати і знайти фінансування.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "form": {
+      "text": "Заповни форму на сайті.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "review": {
+      "text": "Менеджер фонду опрацює заявку і поставить уточнювальні запитання.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "answer": {
+      "text": "Зв'яжемось, щоб обговорити проєкт або дати відповідь, і супроводимо на всьому шляху.",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "start": {
+      "text": "Почни свій шлях з Дії",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    }
+  },
+  "completed": {
+    "cleanOdesa": {
+      "title": "Чиста Одеса", "period": "вересень 2024", "status": "completed",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "smile": {
+      "title": "Подаруй здорову посмішку", "period": "червень - грудень 2024", "status": "completed",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "water": {
+      "title": "Питна вода для Херсона та Миколаєва", "period": "квітень 2022 - 2024", "status": "completed",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "forward": {
+      "title": "Forward: Платформа для розвитку молодшої молоді", "period": "квітень 2024 - червень 2025", "status": "completed",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    }
+  },
+  "mentoring": {
+    "status": {
+      "text": "Проєкт триває",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "what": {
+      "text": "Англійська та підготовка до НМТ для дівчат з інтернату в Берізках Миколаївської області.",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "chance": {
+      "text": "Уроки англійської й підготовка до НМТ дають дівчатам шанс вступити до університету і впевненіше почати самостійне життя.",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "visits": {
+      "text": "Ми приїжджаємо до них чотири рази на рік, підтримуємо зв'язок і проводимо онлайн-програми.",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "approach": {
+      "text": "Ми називаємо цей підхід \"менторство через навчання\".",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "future": {
+      "text": "Хочемо й далі викладати англійську та інші предмети і залишатися поруч, коли дівчата вступлять до університетів і почнуть жити самостійно.",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "support": {
+      "text": "Через регулярне спілкування й навчання ми хочемо бути для дівчат підтримкою на важливих етапах дорослішання.",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "monthly": {
+      "text": "4 уроки англійської на місяць для кожної дівчини",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "teachers": {
+      "text": "Заняття з сертифікованими викладачами",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    },
+    "lessonsDone": {
+      "text": "Ми вже провели 223 уроки англійської для десяти вихованок і випускниць інтернату.",
+      "source": "https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/", "checkedAt": "2026-12-27"
+    }
+  },
+  "cups": {
+    "closed": {
+      "text": "Збір завершено", "period": "22 квітня - 14 травня 2025", "status": "completed",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "idea": {
+      "text": "Солодка ініціатива, де кожен десерт і напій перетворювався на допомогу літнім людям.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "stand": {
+      "text": "2 травня 2025 року команда CUPS поставила стенд у парку Горького в Одесі.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "guests": {
+      "text": "Гостей пригощали десертами й напоями та збирали пожертви на допомогу літнім людям.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "change": {
+      "text": "Спершу ми планували поїздку до будинку для літніх людей, але вона не відбулася. Натомість допомогу отримали самотні літні люди в центрі Одеси, списки адрес надала міська рада.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "sets": {
+      "text": "Наприкінці травня волонтери зібрали й розвезли продуктові набори: рис, квасолю, сочевицю, горох, олію, супи та чай.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "medicine": {
+      "text": "У червні за індивідуальними списками закупили й передали ліки.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "windows": {
+      "text": "Одній бабусі, чиє житло постраждало від обстрілу, допомогли закрити плівкою вибиті вікна.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "addresses": {
+      "count": 12, "text": "адрес, куди доставили продуктові набори",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "thanks": {
+      "text": "Дякуємо кожному, хто долучився.",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    },
+    "link": {
+      "text": "https://youthinaction.com.ua/donation/cups/",
+      "source": "https://youthinaction.com.ua/donation/cups/", "checkedAt": "2026-12-27"
+    }
+  },
+  "warrior": {
+    "title": {
+      "text": "Капеланська та психологічна допомога українським воїнам",
+      "source": "https://youthinaction.com.ua/donation/pidtrymka-voina/", "checkedAt": "2026-12-27"
+    },
+    "what": {
+      "text": "\"Підтримка Воїна\" - ваш особистий AI асистент психологічної, капеланської підтримки у Telegram та WhatsApp.",
+      "source": "https://youthinaction.com.ua/donation/pidtrymka-voina/", "checkedAt": "2026-12-27"
+    },
+    "cost": {
+      "text": "Безкоштовно для військових",
+      "source": "https://youthinaction.com.ua/", "checkedAt": "2026-12-27"
+    },
+    "anonymous": {
+      "text": "Анонімно й безкоштовно: 24/7, у будь-який момент.",
+      "source": "https://youthinaction.com.ua/donation/pidtrymka-voina/", "checkedAt": "2026-12-27"
+    },
+    "limits": {
+      "text": "Асистент не замінює професійні психологічні консультації - він надає лише загальні поради та духовну підтримку.",
+      "source": "https://youthinaction.com.ua/donation/pidtrymka-voina/", "checkedAt": "2026-12-27"
+    },
+    "notMedical": {
+      "text": "Не є медичною або юридичною порадою.",
+      "source": "https://youthinaction.com.ua/donation/pidtrymka-voina/", "checkedAt": "2026-12-27"
+    },
+    "crisis": {
+      "text": "Якщо зараз дуже важко або є думки про самогубство, зателефонуйте людям. Цілодобово і безкоштовно:",
+      "lifeline": "7333",
+      "veterans": "0 800 33 20 29",
+      "emergency": "112 / 103",
+      "source": "https://youthinaction.com.ua/donation/pidtrymka-voina/", "checkedAt": "2026-12-27"
+    },
+    "link": {
+      "text": "https://youthinaction.com.ua/donation/pidtrymka-voina/",
+      "source": "https://youthinaction.com.ua/donation/pidtrymka-voina/", "checkedAt": "2026-12-27"
+    }
+  },
+  "camp": {
+    "hero": {
+      "text": "Табір, який ти не забудеш!",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    },
+    "air": {
+      "text": "Зорі, вогнище, друзі та атмосфера єдності.",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    },
+    "place": {
+      "text": "Місце, де віра, дружба та незабутні пригоди стають реальністю!",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    },
+    "friends": {
+      "text": "Тут ми навчаємось підтримувати одне одного, ділитись радістю та творити незабутні моменти разом.",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    },
+    "nature": {
+      "text": "Табір розташований серед лісу та біля річки, що створює ідеальні умови для відпочинку та єднання з природою.",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    },
+    "workshops": {
+      "text": "Творчі студії, гуртки та майстер-класи допомагають дітям розкривати свої здібності й знаходити натхнення.",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    },
+    "evenings": {
+      "text": "Дружнє оточення, командні ігри та вечори біля вогнища створюють міцні зв'язки, що залишаються на все життя.",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    },
+    "years": {
+      "text": "6+ Років разом",
+      "source": "https://youthinaction.com.ua/camp-home/", "checkedAt": "2026-12-27"
+    }
+  }
+}

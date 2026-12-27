@@ -1,0 +1,31 @@
+# Curator runner config (curator/runner.py CuratorConfig, PLAN-PLATFORM F3 T3.3).
+# command[0] must resolve to the real claude binary, not to an account-router wrapper: the jail runs the binary
+# and binds only its directory. The dry run (curator/dry_run.py --claude-bin) pins it explicitly.
+# Auth: the curator's own LLM token comes in through env_allow (CLAUDE_CODE_OAUTH_TOKEN, an access token without a
+# refresh token, so nothing in the jail can rotate the operator's login). HOME of the jail is the sandbox.
+command:
+  - claude
+  - -p
+  - "Инструкция ниже, на stdin. Прочитай input/input.json и каждую картинку из него, потом ответь только JSON-объектом."
+  - --model
+  - sonnet
+  - --tools
+  - Read
+  - --allowedTools
+  - Read
+  - --permission-mode
+  - dontAsk
+  - --strict-mcp-config
+  - --no-session-persistence
+  - --disable-slash-commands
+  - --json-schema
+  - "{contract_json}"
+prompt_file: curator.md
+sandbox: bwrap
+timeout_s: 1200
+max_attempts: 2
+retry_delay_s: 60
+max_runs_per_day: 6
+max_concurrent: 1
+max_assets: 60
+env_allow: [CLAUDE_CODE_OAUTH_TOKEN]

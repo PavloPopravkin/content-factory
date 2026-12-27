@@ -128,13 +128,18 @@ def parse_catalog(language: str, text: str) -> dict[str, Entry]:
     return out
 
 
-@lru_cache(maxsize=None)
-def catalog(language: str) -> Mapping[str, Entry]:
-    path = resources.files(__package__).joinpath(f"{language}.yaml")
+def read_catalog(package: str, language: str) -> dict[str, Entry]:
+    """The `<language>.yaml` that lies in `package`; the admin pages keep their own catalogs the same way."""
+    path = resources.files(package).joinpath(f"{language}.yaml")
     try:
         return parse_catalog(language, path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise I18nError(f"{language}: cannot read catalog: {exc}") from None
+
+
+@lru_cache(maxsize=None)
+def catalog(language: str) -> Mapping[str, Entry]:
+    return read_catalog(__package__, language)
 
 
 def check_parity(catalogs: Mapping[str, Mapping[str, Entry]]) -> None:
@@ -167,7 +172,12 @@ def validate_catalogs() -> None:
 def t(language: str | None, key: str, **params: object) -> str:
     """Render message `key` in the member's language. Plural keys take an integer `n`."""
     lang = normalize_language(language)
-    entry = catalog(lang).get(key)
+    return format_message(catalog(lang), lang, key, params)
+
+
+def format_message(entries: Mapping[str, Entry], lang: str, key: str, params: Mapping[str, object]) -> str:
+    """Render `key` of one catalog. A value goes in as it is: braces inside it are never a placeholder."""
+    entry = entries.get(key)
     if entry is None:
         raise I18nError(f"unknown message key {key!r} for language {lang!r}")
     if isinstance(entry, dict):

@@ -42,6 +42,7 @@ CLAIMS = """\
 schema_version: 1
 tenant: kolos
 facts_schema_version: 1
+prose_words: []
 claims:
   hours:
     texts: ["Працюємо щодня {hours}"]
@@ -51,6 +52,7 @@ CLAIMS_WITHOUT_HOURS = """\
 schema_version: 1
 tenant: kolos
 facts_schema_version: 1
+prose_words: []
 claims:
   address:
     texts: ["Ми на {address}"]
@@ -253,6 +255,11 @@ def test_a_bad_input_files_entry_fails_construction(make_world, entries, message
 def test_a_link_out_of_the_tenant_directory_fails_construction(make_world, entry, target):
     with pytest.raises(CuratorConfigError, match="must be a file inside the tenant directory"):
         make_world(input_files=[entry], prepare=_link(entry.split("/")[0], target))
+
+
+def test_a_ukrainian_tenant_without_a_closed_word_list_does_not_start(make_world):
+    with pytest.raises(CuratorConfigError, match="needs prose_words"):
+        make_world(claims=CLAIMS.replace("prose_words: []\n", ""))
 
 
 def test_input_files_need_the_tenant_directory(make_world):

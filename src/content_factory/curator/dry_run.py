@@ -214,7 +214,7 @@ def audit(facts: FactsPolicy | None, proposals: list[dict[str, Any]], captions: 
     for index, proposal in enumerate(proposals):
         composed = compose(proposal["caption"], proposal["claims"], fresh)
         outside = [r for r in composed.reasons
-                   if r.startswith("facts:") or "typed as prose" in r or "only ASCII letters" in r]
+                   if r.startswith("facts:") or "typed as prose" in r or "prose may use only" in r]
         proposed += [{"index": index, "reason": r} for r in outside]
     return {
         "facts_version": None if fresh is None else fresh.version,
@@ -304,11 +304,12 @@ def run_once(setup: Setup, number: int, base_db: Path, batch_key: str, *,
 # --- command line -----------------------------------------------------------------------------------------------
 
 
-def _week_notes(start: date, zone: str, channels: list[str]) -> str:
-    end = start + timedelta(days=6)
-    return (f"Dry run of the curator (T3.3), not a real batch: nothing will be published. Plan the week from Monday "
+def _week_notes(start: date, zone: str, channels: list[str], weeks: int = 1) -> str:
+    end = start + timedelta(days=7 * weeks - 1)
+    span = "the week" if weeks == 1 else f"the {weeks} weeks"
+    return (f"Dry run of the curator (T3.3), not a real batch: nothing will be published. Plan {span} from Monday "
             f"{start.isoformat()} to Sunday {end.isoformat()} ({zone}) from the assets of this batch: three to five "
-            f"slots for the channels {', '.join(channels)}.")
+            f"slots {'' if weeks == 1 else 'a week '}for the channels {', '.join(channels)}.")
 
 
 def _model(config: CuratorConfig) -> str | None:
@@ -324,8 +325,10 @@ def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] = _now)
     parser.add_argument("--facts", type=Path, help="approved facts file (commerce tenants)")
     parser.add_argument("--manifest", type=Path, required=True, help="library manifest (T3.1 format)")
     parser.add_argument("--week-start", type=date.fromisoformat, required=True, help="the Monday of the week")
+    parser.add_argument("--weeks", type=int, choices=(1, 2), default=1, help="how many weeks one run plans")
     parser.add_argument("--assets", type=int, default=20)
     parser.add_argument("--videos", type=int, help="how many of the assets are videos (default: two in five)")
+    parser.add_argument("--per-day", type=int, default=3, help="frames of one UTC day at most")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--oauth-profile", type=Path, required=True, help="Claude profile directory of the curator")
     parser.add_argument("--claude-bin", type=Path, default=Path.home() / ".local/bin/claude")
@@ -374,7 +377,7 @@ def _main(args: argparse.Namespace, clock: Callable[[], datetime]) -> int:
         base.register(tenant)
         imported = import_manifest(base, tenant.slug, args.manifest)
         videos = round(args.assets * 0.4) if args.videos is None else args.videos
-        chosen = select_assets(base, tenant.slug, args.assets, videos=videos,
+        chosen = select_assets(base, tenant.slug, args.assets, videos=videos, per_day=args.per_day,
                                checkpoint=lambda: gate(tenant, clock, STEP_LEAD_MIN))
         previews: dict[str, Path] = {}
         for asset in chosen:
@@ -387,13 +390,13 @@ def _main(args: argparse.Namespace, clock: Callable[[], datetime]) -> int:
                                               lambda: gate(tenant, clock, STEP_LEAD_MIN))
         assets = [base.get_asset(tenant.slug, a.id) for a in chosen]
     setup = Setup(tenant, tenant_dir, config, facts, assets, previews,
-                  _week_notes(args.week_start, tenant.timezone, [c.id for c in tenant.channels]), work)
+                  _week_notes(args.week_start, tenant.timezone, [c.id for c in tenant.channels], args.weeks), work)
 
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     header = {
         "format": FORMAT, "tenant": tenant.slug, "kind": tenant.kind.value,
-        "week": {"start": args.week_start.isoformat(), "end": (args.week_start + timedelta(days=6)).isoformat(),
+        "week": {"start": args.week_start.isoformat(), "end": (args.week_start + timedelta(days=7 * args.weeks - 1)).isoformat(),
                  "timezone": tenant.timezone},
         "contract": "v2", "model": _model(config), "sandbox": config.sandbox,
         "facts_version": None if facts is None else facts.version,

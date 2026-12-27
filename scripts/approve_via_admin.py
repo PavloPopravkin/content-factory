@@ -56,7 +56,8 @@ SESSION_COOKIE = "cf_session"
 SLOT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]*")
 SAFE_TOKEN = re.compile(r"[A-Za-z0-9._~-]{1,32}")
 HASH = re.compile(r"[0-9a-f]{64}")
-HISTORY_CELLS = {"Version", "Via", "Hash", "Current"}
+# Cells of the approval history by `data-cf`; `data-value` holds the stored code, whatever language the page is in.
+HISTORY_CELLS = {"history-version", "history-via", "history-hash", "history-current"}
 
 
 class Failure(Exception):
@@ -118,7 +119,6 @@ class Page(HTMLParser):
         self._alert: tuple[list[str], list[str]] | None = None
         self._error_parts: list[str] = []
         self._mono: list[str] | None = None
-        self._cell: tuple[str, list[str], str] | None = None
         self._row: dict[str, str] = {}
         self.feed(text)
         self.close()
@@ -145,8 +145,8 @@ class Page(HTMLParser):
             self._mono = []
         elif tag == "tr":
             self._row = {}
-        elif tag == "td" and a.get("data-label") in HISTORY_CELLS:
-            self._cell = (a["data-label"], [], a.get("title", ""))
+        elif tag == "td" and a.get("data-cf") in HISTORY_CELLS:
+            self._row[a["data-cf"]] = a.get("data-value", "")
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "form":
@@ -166,12 +166,8 @@ class Page(HTMLParser):
             self._panel = self._error = False
         elif tag == "header":
             self._head = False
-        elif tag == "td" and self._cell is not None:
-            label, parts, title = self._cell
-            self._row[label] = title or " ".join("".join(parts).split())
-            self._cell = None
         elif tag == "tr":
-            if "Via" in self._row and "Hash" in self._row:
+            if HISTORY_CELLS <= self._row.keys():
                 self.history.append(self._row)
             self._row = {}
 
@@ -182,13 +178,11 @@ class Page(HTMLParser):
             self._error_parts.append(data + " ")
         if self._mono is not None:
             self._mono.append(data)
-        if self._cell is not None:
-            self._cell[1].append(data)
 
     def admin_approvals(self, version: str, digest: str) -> int:
         """History rows that say: approved through the admin, this version, this hash, and still current."""
-        return sum(1 for row in self.history if row.get("Via") == "admin" and row.get("Version") == version
-                   and row.get("Hash") == digest and row.get("Current") == "Yes")
+        wanted = {"history-via": "admin", "history-version": version, "history-hash": digest, "history-current": "yes"}
+        return sum(1 for row in self.history if row == wanted)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

@@ -829,10 +829,49 @@ def test_plan_thumbnails_show_allowlisted_photos_tiles_for_the_rest_and_a_count(
     local = card(page, 'local-slot')
     assert '<img' not in local and '/cf/media/' not in local and '#ph-image' in local and '#ph-play' in local
     assert 'not-here' not in page and 'clip.mp4' not in page  # local paths are never printed
-    # Without an allowlist nothing is embedded: every tile is a glyph, so no CSP refusal and no broken image.
+    # Without an allowlist nothing remote is embedded: those tiles are glyphs, so no CSP refusal and no broken image.
     with TestClient(create_app(path, settings(), clock=clock)) as plain:
         login(plain, clock)
-        assert '<img' not in plain.get('/cf/plan').text
+        page = plain.get('/cf/plan').text
+        assert '<img' not in card(page, 'thumbs-slot') and '<img' not in card(page, 'tiles-slot')
+
+
+def approval_card(html, slot_id):
+    [match] = [c for c in re.findall(r'<article class="card">.*?</article>', html, re.S) if f'/cf/approvals/{slot_id}"' in c]
+    return match
+
+
+def test_plan_and_approvals_show_the_same_tiles_for_local_photos(kit, tmp_path):
+    http, path, clock, ids = kit
+    for name in ('a.jpg', 'b.mp4', 'c.heic', 'd.png'):
+        (tmp_path / name).write_bytes(name.encode())
+    add_media(path, 'local-slot', [('photo', str(tmp_path / 'a.jpg')), ('video', str(tmp_path / 'b.mp4'))])
+    add_media(path, 'glyph-slot', [('photo', str(tmp_path / 'gone.jpg')), ('photo', str(tmp_path / 'c.heic')),
+                                   ('photo', 'https://media.test/a.jpg')])
+    add_media(path, 'many-slot', [('photo', str(tmp_path / 'd.png'))] * 5)
+    local_media(path, tmp_path, ids['other-unhashed'], 'foreign.jpg', b'FOREIGN-PIXELS', tenant='other')
+    login(http, clock, 'demo-approver')
+    plan, approvals = http.get('/cf/plan').text, http.get('/cf/approvals').text
+
+    def strip(html):
+        return re.search(r'<div class="thumbs".*?</div>', html, re.S).group(0)
+
+    for slot_id in ('local-slot', 'glyph-slot', 'many-slot'):
+        assert strip(card(plan, slot_id)) == strip(approval_card(approvals, slot_id)), slot_id
+    local = strip(approval_card(approvals, 'local-slot'))
+    url = '/cf/media/local-slot/local-slot-asset-0'
+    assert re.findall(r'<img src="([^"]+)"', local) == [url]  # the video keeps its glyph
+    assert 'loading="lazy"' in local and 'decoding="async"' in local and 'aria-label="1 photo, 1 video"' in local
+    assert '#ph-play' in local and http.get(url).content == b'a.jpg'
+    glyphs = strip(approval_card(approvals, 'glyph-slot'))  # a missing file, HEIC, an origin that is not allowlisted
+    assert '<img' not in glyphs and glyphs.count('#ph-image') == 3
+    # The count is visible only when the tiles do not show every file; otherwise it stays for assistive tech.
+    assert '<span class="muted visually-hidden">2 media</span>' in approval_card(approvals, 'local-slot')
+    many = approval_card(approvals, 'many-slot')
+    assert many.count('<img') == 3 and '>+2</span>' in many and '<span class="muted">5 media</span>' in many
+    for page in (plan, approvals):
+        assert ids['other-unhashed'] not in page and ids['other-unpinned'] not in page
+        assert str(tmp_path) not in page  # local paths are never printed
 
 
 def test_slot_sheet_embeds_allowlisted_photos_and_never_points_at_a_missing_file(img_kit, tmp_path):

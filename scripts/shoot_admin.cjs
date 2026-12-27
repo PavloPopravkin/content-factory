@@ -99,7 +99,7 @@ const shots = [
     if (await first.count()) {
       await first.click();
       await page.waitForSelector("#approve-panel");
-      const button = page.getByRole("button", { name: "Approve this version" });
+      const button = page.locator('#approve-panel form[data-cf="approve-form"] button[type="submit"]');
       if (await button.count()) {
         await button.click();
         await page.waitForSelector("#approve-panel .alert-ok", { timeout: 5000 }).catch(() => problems.push("approve: no success message after the click"));
