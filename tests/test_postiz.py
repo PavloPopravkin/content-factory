@@ -899,6 +899,45 @@ def test_first_mirror_read_protects_the_draft_while_waiting_for_budget(
     assert fake.post_types() == ["draft"] and fake.posts[post_id]["content"] == "External edit"
 
 
+@pytest.mark.parametrize("move", [False, True])
+def test_lost_reply_to_our_own_update_does_not_stop_the_mirror(fake, store, tenant, slot, now, client, monkeypatch,
+                                                               move):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(hours=5)
+    store.add_slot(slot)
+    assert mirror_drafts(store, tenant, clock=lambda: now, client=client).synced == 1
+    post_id, = fake.posts
+    store.revise(tenant.slug, slot.id, caption=None if move else "New factory text & more",
+                 at=slot.at + timedelta(hours=1) if move else slot.at)
+    fake.fail("POST", "/posts", exc=httpx.ReadTimeout("lost"), after_effect=True)
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=5), client=client).failed == 1
+    fake.fail("POST", "/posts", response=httpx.Response(503))  # a second fault must not orphan the evidence
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=30), client=client).failed == 1
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(hours=2), client=client).synced == 1
+    fake.edit(post_id, content="External edit")
+    store.revise(tenant.slug, slot.id, caption="Third text", at=store.get_slot(tenant.slug, slot.id).at)
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(hours=4), client=client).failed == 1
+    assert fake.posts[post_id]["content"] == "External edit"
+
+
+def test_due_slot_publishes_the_plan_after_a_lost_update_and_an_edit(fake, store, tenant, slot, now, client,
+                                                                     monkeypatch):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(hours=2)
+    store.add_slot(slot)
+    assert mirror_drafts(store, tenant, clock=lambda: now, client=client).synced == 1
+    post_id, = fake.posts
+    store.revise(tenant.slug, slot.id, caption="Approved plan text", at=slot.at)
+    fake.fail("POST", "/posts", exc=httpx.ReadTimeout("lost"), after_effect=True)
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=5), client=client).failed == 1
+    fake.edit(post_id, content="External edit")
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(hours=1), client=client).failed == 1
+    due = slot.at
+    report = tick(store, tenant, clock=lambda: due, decision_clock=lambda: due, client=client)
+    assert report.failed == 0 and "Approved plan text" in fake.posts[post_id]["content"]
+    assert fake.workflows == [post_id]
+
+
 def test_refused_first_mirror_update_protects_the_new_draft(fake, store, tenant, slot, now, client, monkeypatch):
     enable_postiz(tenant, monkeypatch)
     slot.at = now + timedelta(hours=2)

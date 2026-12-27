@@ -253,6 +253,22 @@ def test_digest_keeps_approved_bytes_and_continues_with_other_files(store, slot,
     assert store.get_asset("demo", other.id).sha256 == hashlib.sha256(b"other").hexdigest()
 
 
+@pytest.mark.parametrize("end", ["cancelled", "missed", "published"])
+def test_finished_slot_does_not_block_a_replaced_file(store, tenant, now, tmp_path, end):
+    photo = local_file(tmp_path, "one.jpg", b"first")
+    asset, = register_files(store, tenant.slug, [photo])
+    ensure_digest(store, tenant.slug, asset.id)
+    slot = Slot(tenant_slug=tenant.slug, at=now, kind="post", channel_ids=[tenant.channels[0].id], media_ids=[asset.id])
+    store.add_slot(slot)
+    if end == "published":
+        store.checkpoint(store.begin_delivery(slot, slot.channel_ids[0], at=now), Result(state=State.PUBLISHED))
+    else:
+        store.db.execute(f"UPDATE slot SET {end}=1 WHERE id=?", (slot.id,))
+        store.db.commit()
+    photo.write_bytes(b"replacement")
+    assert ensure_digest(store, tenant.slug, asset.id).sha256 == hashlib.sha256(b"replacement").hexdigest()
+
+
 def test_digest_cannot_overwrite_approval_made_while_hashing(store, slot, approver, tmp_path, monkeypatch):
     photo = local_file(tmp_path, "one.jpg", b"original")
     asset, = register_files(store, "demo", [photo])

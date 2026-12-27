@@ -66,10 +66,9 @@ def ensure_digest(store: Store, tenant: str, asset_id: str) -> Asset:
         asset = store.get_asset(tenant, asset_id)
         if Path(asset.source) != path:
             raise ValueError("asset source changed while hashing")
-        if asset.sha256 is not None and asset.sha256 != digest and store.db.execute(
-                """SELECT 1 FROM slot_asset WHERE tenant_slug=? AND asset_id=?
-                   UNION ALL SELECT 1 FROM slot_channel_asset WHERE tenant_slug=? AND asset_id=? LIMIT 1""",
-                (tenant, asset_id, tenant, asset_id)).fetchone():
+        # Only a channel that still waits needs the approved bytes. A finished slot must not block the file for ever.
+        if (asset.sha256 is not None and asset.sha256 != digest
+                and any(pinned == asset_id for _, pinned in store.pending_slot_assets(tenant))):
             raise ValueError("media changed since it was pinned for a slot")
         asset.sha256 = digest
         asset.size = st.st_size

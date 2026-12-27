@@ -27,8 +27,10 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import html
 import json
 import os
+import re
 from typing import Any
 
 import httpx
@@ -101,6 +103,11 @@ def _wire_settings(post: dict[str, Any]) -> Any:
 
 def _showcase_marker(slot: Slot, channel: Channel) -> dict[str, str]:
     return {"tenant_slug": slot.tenant_slug, "slot_id": slot.id, "channel_id": channel.id}
+
+
+def _plain_text(content: Any) -> str:
+    """Text without the markup, entities and spacing Postiz adds when it normalizes content."""
+    return "".join(html.unescape(re.sub(r"</?[a-zA-Z][^>]*>", "", str(content or ""))).split())
 
 
 def fingerprint(post: dict[str, Any]) -> str:
@@ -317,6 +324,18 @@ class PostizPublisher(HttpPublisher):
         if _postiz_minute(post.get("publishDate")) not in dates:
             raise PublishRejected("Postiz draft publishDate differs from the slot time")
 
+    @staticmethod
+    def _own_lost_update(current: dict[str, Any], existing: DraftRef, slot: Slot, settings: dict[str, Any]) -> bool:
+        """True if an update whose reply was lost explains why the draft differs from its fingerprint: it was only
+        moved to the requested date, or it holds exactly the slot's current text and settings."""
+        if existing.pending_date is None or _postiz_minute(current.get("publishDate")) != existing.pending_date:
+            return False
+        if fingerprint({**current, "publishDate": existing.publish_date}) == existing.fingerprint:
+            return True
+        wire = _wire_settings(current)
+        return (_plain_text(current.get("content")) == _plain_text(slot.caption)
+                and isinstance(wire, dict) and all(wire.get(k) == v for k, v in settings.items()))
+
     def upsert_draft(self, slot: Slot, channel: Channel, media: list[Asset], *, note: Callable[[dict], None],
                      existing: DraftRef | None = None,
                      showcase: bool = False,
@@ -352,14 +371,16 @@ class PostizPublisher(HttpPublisher):
                 existing = None
             else:
                 current_date = _postiz_minute(current.get("publishDate"))
-                # After a lost reply only a move to the requested date can be verified against the old draft.
                 digest = fingerprint(current)
-                if existing.fingerprint is None:
-                    self.record_draft_fingerprint(existing.post_id, digest)
-                elif digest != existing.fingerprint and (
-                        current_date != existing.pending_date
-                        or fingerprint({**current, "publishDate": existing.publish_date}) != existing.fingerprint):
+                if (existing.fingerprint is None or digest == existing.fingerprint
+                        or self._own_lost_update(current, existing, slot, settings)):
+                    # Record what was just verified: another lost or refused write must not orphan this evidence.
+                    if digest != existing.fingerprint:
+                        self.record_draft_fingerprint(existing.post_id, digest)
+                elif showcase or existing.pending_date is None:
                     raise PublishRejected("Postiz draft changed after it was recorded")
+                # Otherwise the slot is due and our own update has no confirmed outcome. The factory owns the plan:
+                # the approved text is written over whatever the draft holds, so a lost reply never costs the post.
         images = self._upload(media, note, uploaded_images)
         if existing is None:
             before_create()
