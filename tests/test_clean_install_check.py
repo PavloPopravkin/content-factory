@@ -250,7 +250,7 @@ def test_block_six_installs_the_places_file_that_the_cli_of_the_install_reads(bl
     one = run_block(blocks / "1.sh", tmp_path, {"CF_FACTORY_SRC": GOOD_SOURCE, "CF_POSTIZ_SRC": GOOD_SOURCE})
     assert one.returncode == 0, one.stderr
     with (tmp_path / "cf-clean.rc").open("a") as rc:
-        rc.write("factory_rev=test\n")
+        rc.write("factory_rev=test\nstt_image=stt:test\n")  # recorded by earlier blocks
     six = run_block(blocks / "6.sh", tmp_path)
     assert six.returncode == 0, six.stderr
     assert calls.read_text() == source["examples/platform/places.json"] * 2  # `cf tenant validate` of both tenants
