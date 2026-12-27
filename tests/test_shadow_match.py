@@ -16,7 +16,7 @@ from content_factory.config import load_tenant
 from content_factory.importers.common import process_report
 from content_factory.importers.yourhelp import KYIV, read_yourhelp
 from content_factory.models import Slot
-from content_factory import shadow_evidence, shadow_match
+from content_factory import shabbat, shadow_evidence, shadow_match
 from content_factory.importers import yourhelp
 from content_factory.shadow_evidence import CAPTURE_EVENT, Capture, snapshot_digests
 from content_factory.storage import Store, utc_text
@@ -119,7 +119,8 @@ def test_matches_state_and_journal_receipts_per_channel_and_pending_plan(shadow)
     assert [(c["channel_id"], c["legacy_id"]) for c in report.pop("compared")] == [
         ("yourhelp-fb", "published"), ("yourhelp-fb", "pending"), ("yourhelp-ig", "published")]
     assert report == {"day": str(DAY), "matched": True, "streak": 1, "mismatches": [],
-                      "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 3}
+                      "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 3,
+                      "baseline_sha256": shabbat.fingerprint(shabbat.baseline())}
     assert db.read_bytes() == before
     assert not db.with_name(db.name + "-wal").exists()
     assert not db.with_name(db.name + "-shm").exists()
@@ -268,6 +269,34 @@ def test_policy_rejects_an_identical_post_during_shabbat(shadow):
     build_factory(shadow, captured_at="2026-12-13T04:00:00Z")
     assert run(shadow, date(2026, 12, 12))["mismatches"] == [
         {"channel_id": "yourhelp-fb", "legacy_id": "p1", "reason": "policy:shabbat_window"}]
+
+
+def test_a_saturday_evening_post_is_judged_by_the_places_of_the_platform_file(shadow):
+    """2026-12-26: Shabbat ended in Kyiv at 15:09 UTC. Legacy posted at 15:08 and at 19:00."""
+    inside, after = planned("inside", when="2026-12-26T17:08"), planned("after", when="2026-12-26T21:00")
+    snapshot(shadow, [inside, after], journal=[
+        {"id": row["id"], "ts": row["at"], "result": {"fb": {"post_id": row["id"]}}} for row in (inside, after)])
+    build_factory(shadow, captured_at="2026-12-26T23:00:00Z")
+    report = run(shadow, date(2026, 12, 26))
+    assert report["mismatches"] == [
+        {"channel_id": "yourhelp-fb", "legacy_id": "inside", "reason": "policy:shabbat_window"}]
+    assert report["baseline_sha256"] == shabbat.fingerprint([shabbat.KYIV])
+
+
+def test_a_baseline_replaced_during_the_comparison_records_nothing(shadow, places_file, monkeypatch):
+    snapshot(shadow, [planned("p1")])
+    build_factory(shadow)
+    compare = shadow_match._compare_day
+
+    def compare_and_move(*args):
+        result = compare(*args)
+        places_file.write(("madrid", 40.4168, -3.7038, "Europe/Madrid"))
+        return result
+
+    monkeypatch.setattr(shadow_match, "_compare_day", compare_and_move)
+    result = invoke(shadow)
+    assert result.exit_code == 1 and "baseline changed during the comparison" in result.output
+    assert not shadow[1].with_suffix(".match.json").exists()
 
 
 @pytest.mark.parametrize("cap", ["kind", "channel"])

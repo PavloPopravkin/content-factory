@@ -17,7 +17,7 @@ BOT = "7001"
 SECRET = "s3cret-token-0123456789"
 SINGLE, MULTI, VIEWER, OTHER_ONLY = 111, 222, 333, 444  # Telegram user ids (OTHER_ONLY: member of `other` only)
 
-# Wednesday: far from Shabbat in Kyiv, Chicago and the Spain envelope.
+# Wednesday: far from Shabbat in Kyiv and Chicago.
 MIDWEEK = datetime(2026, 11, 4, 10, 0, tzinfo=timezone.utc)
 SATURDAY_NOON = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
 

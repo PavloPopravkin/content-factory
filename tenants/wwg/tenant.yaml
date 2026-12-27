@@ -12,7 +12,7 @@ slug: wwg
 name: WWG WOW Cleaning
 kind: commerce
 timezone: America/Chicago
-# Chicago and Kyiv; the platform adds the Spain envelope itself (shabbat.PLATFORM_LOCATIONS).
+# Chicago and Kyiv; the platform adds the places of the installation itself (docs/shabbat.md).
 # Kyiv stays until Pavel answers PLAN Q7 (strict variant until then).
 shabbat_locations:
   - {name: chicago, lat: 41.8781, lon: -87.6298, tz: America/Chicago}

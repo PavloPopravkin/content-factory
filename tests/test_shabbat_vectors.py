@@ -1,7 +1,8 @@
 """T1.1: the Shabbat window module, proven by shared vectors (PLAN 7.1, changelog M02/H10/H11).
 
-tests/vectors/shabbat.json is the contract other engines run in their own CI: 52 Fridays x Chicago, Kyiv and
-the four Spain envelope points, plus probes at +-1 minute around every window edge and error cases.
+tests/vectors/shabbat.json is the contract other engines run in their own CI: 52 Fridays x Chicago and Kyiv, plus
+probes at +-1 minute around every window edge and error cases. The file names its own platform baseline (`platform`),
+so it does not depend on the places file of any installation.
 Regenerate after a deliberate change: CF_REGEN_VECTORS=1 pytest tests/test_shabbat_vectors.py -k current
 The file must change only in a reviewed diff; test_vectors_agree_with_independent_sunset keeps it honest.
 """
@@ -21,14 +22,15 @@ from zoneinfo import ZoneInfoNotFoundError
 import pytest
 
 from content_factory import shabbat
-from content_factory.shabbat import (CHICAGO, ES_ENVELOPE, KYIV, Code, Location, ShabbatError, check, main,
-                                     union_windows, window_for)
+from content_factory.shabbat import (CHICAGO, KYIV, Code, Location, ShabbatError, check, main, union_windows,
+                                     window_for)
 
 VECTORS = Path(__file__).parent / "vectors" / "shabbat.json"
 FIRST_FRIDAY = date(2026, 10, 23)  # 52 Fridays to 2027-10-15: EU DST ends 10-25, US 11-01, US starts 03-14, EU 03-28
 WEEKS = 52
-TENANTS = {"wwg": ["chicago", "kyiv"], "yourhelp": ["kyiv"]}  # PLAN 1.2; the Spain envelope is the platform baseline
-PLACES = {loc.name: loc for loc in (CHICAGO, KYIV, *ES_ENVELOPE)}
+TENANTS = {"wwg": ["chicago", "kyiv"], "yourhelp": ["kyiv"]}  # PLAN 1.2
+PLATFORM = ["kyiv"]  # the baseline of the vectors, not of an installation
+PLACES = {loc.name: loc for loc in (CHICAGO, KYIV)}
 # Constants of PLAN 7.1, written here on purpose and not imported: the test must not agree with a wrong module.
 PRE, POST, LEAD = 30, 70, {"photo": 15, "video": 60}
 
@@ -83,7 +85,7 @@ def build_vectors() -> dict:
         weeks.append({"friday": friday.isoformat(),
                       "windows": {name: [z(w.start), z(w.end)] for name, w in windows.items()}})
         for tenant, names in TENANTS.items():
-            members = sorted((windows[n] for n in [*names, *(e.name for e in ES_ENVELOPE)]), key=lambda w: w.start)
+            members = sorted((windows[n] for n in {*names, *PLATFORM}), key=lambda w: w.start)
             reach = members[0].end
             for member in members[1:]:
                 assert member.start <= reach, f"{friday} {tenant}: windows leave a gap, union is not one interval"
@@ -106,7 +108,7 @@ def build_vectors() -> dict:
         "locations": [{"name": loc.name, "lat": loc.lat, "lon": loc.lon, "tz": loc.tz, "pad_min": loc.pad_min}
                       for loc in PLACES.values()],
         "tenants": TENANTS,
-        "platform": [loc.name for loc in ES_ENVELOPE],
+        "platform": PLATFORM,
         "weeks": weeks,
         "probes": probes,
         "errors": ERROR_CASES,
@@ -139,8 +141,8 @@ def test_vectors_file_is_current():
 
 def test_vector_shape_and_coverage(vectors):
     assert len(vectors["weeks"]) == 52
-    assert {loc["name"] for loc in vectors["locations"]} == {"chicago", "kyiv", *vectors["platform"]}
-    assert len(vectors["platform"]) == 4
+    assert {loc["name"] for loc in vectors["locations"]} == {"chicago", "kyiv"}
+    assert vectors["platform"] == ["kyiv"]
     # M02: DST of the US and the EU in different weeks, date boundaries.
     fridays = [FIRST_FRIDAY + timedelta(weeks=i) for i in range(WEEKS)]
     for zone, changes in (("America/Chicago", 2), ("Europe/Kyiv", 2)):
@@ -156,23 +158,29 @@ def test_vector_shape_and_coverage(vectors):
                for end, w in zip(chicago_ends, vectors["weeks"])), "a Chicago summer window must end past UTC midnight"
 
 
-def tenant_places(vectors: dict, tenant: str) -> list[dict]:
+def named_places(vectors: dict, names: list[str]) -> list[dict]:
     by_name = {loc["name"]: loc for loc in vectors["locations"]}
-    return [{k: by_name[name][k] for k in ("name", "lat", "lon", "tz")} for name in vectors["tenants"][tenant]]
+    return [{k: by_name[name][k] for k in ("name", "lat", "lon", "tz")} for name in names]
 
 
-def test_probes_through_check(vectors):
+@pytest.fixture
+def vectors_baseline(vectors, places_file):
+    """An installation whose places file holds the baseline of the vectors."""
+    places_file.write_doc({"schema": 1, "places": named_places(vectors, vectors["platform"])})
+
+
+def test_probes_through_check(vectors, vectors_baseline):
     """What another engine does: feed each probe to check() and compare."""
     wrong = []
     for tenant, at, media, allowed, code in vectors["probes"]:
-        verdict = check(parse(at), tenant_places(vectors, tenant), media)
+        verdict = check(parse(at), named_places(vectors, vectors["tenants"][tenant]), media)
         if (verdict.allowed, verdict.code.value) != (allowed, code):
             wrong.append((tenant, at, media, (allowed, code), (verdict.allowed, verdict.code.value)))
     assert len(vectors["probes"]) >= 900
     assert not wrong, wrong[:5]
 
 
-def test_error_vectors_deny_with_their_own_code(vectors):
+def test_error_vectors_deny_with_their_own_code(vectors, vectors_baseline):
     assert {c["code"] for c in vectors["errors"]} >= {
         "error_naive_time", "error_bad_tz", "error_bad_location", "error_bad_input", "error_no_sunset"}
     for case in vectors["errors"]:
@@ -228,84 +236,35 @@ def test_values_quoted_in_the_plan():
         assert abs(got - parse(text)) <= timedelta(seconds=60), (got, text)
 
 
-# ~70 places along the frontier of Spain (mainland, Balearics, Canaries, Ceuta, Melilla, plazas de soberania), by hand.
-# Interior points cannot be extreme: for one date a sunset is a linear function of longitude plus a monotonic
-# function of latitude, so the extremes sit on the frontier. Coordinates are good to ~0.05 deg (~12 s).
-SPAIN_REFERENCE = {
-    "touriñan": (43.0489, -9.2986), "fisterra": (42.8826, -9.2727), "estaca-de-bares": (43.7886, -7.6870),
-    "a-coruna": (43.3623, -8.4115), "cabo-penas": (43.6586, -5.8497), "santander": (43.4623, -3.8100),
-    "bilbao": (43.2630, -2.9350), "hondarribia": (43.3567, -1.7911), "portbou": (42.4276, 3.1627),
-    "cap-de-creus": (42.3188, 3.3156), "girona": (41.9794, 2.8214), "barcelona": (41.3874, 2.1686),
-    "punta-de-la-banya": (40.60, 0.65), "delta-ebre": (40.7167, 0.8667), "valencia": (39.4699, -0.3763),
-    "cabo-de-la-nao": (38.7355, 0.2370), "alicante": (38.3452, -0.4810), "cocentaina": (38.7453, -0.4406),
-    "cabo-de-palos": (37.6310, -0.6935), "cartagena": (37.6257, -0.9966), "cabo-de-gata": (36.7222, -2.1927),
-    "almeria": (36.8340, -2.4637), "malaga": (36.7213, -4.4214), "tarifa": (36.0139, -5.6046),
-    "cadiz": (36.5271, -6.2886), "huelva": (37.2614, -6.9447), "ayamonte": (37.2126, -7.4017),
-    "badajoz": (38.8794, -6.9707), "madrid": (40.4168, -3.7038), "sevilla": (37.3891, -5.9845),
-    "zaragoza": (41.6488, -0.8891), "vigo": (42.2406, -8.7207), "lugo": (43.01, -7.556),
-    "ceuta": (35.8894, -5.3213), "melilla": (35.2923, -2.9381), "penon-de-velez": (35.1747, -4.3022),
-    "alboran": (35.9372, -3.0372), "chafarinas": (35.1833, -2.4333),
-    "mahon": (39.8885, 4.2658), "isla-del-aire": (39.7983, 4.2886), "favaritx": (39.9946, 4.2653),
-    "ciutadella": (40.0014, 3.8398), "cap-d-artrutx": (39.9317, 3.8264), "palma": (39.5696, 2.6502),
-    "capdepera": (39.7019, 3.4568), "ibiza": (38.9067, 1.4206), "la-savina": (38.7342, 1.4182),
-    "cabrera": (39.1497, 2.9433), "dragonera": (39.5853, 2.3189), "formentor": (39.9606, 3.2097),
-    "santa-cruz-tenerife": (28.4636, -16.2518), "punta-de-teno": (28.3436, -16.9140),
-    "punta-de-anaga": (28.5742, -16.1481), "punta-de-rasca": (28.0, -16.68), "santa-cruz-la-palma": (28.6835, -17.7642),
-    "garafia": (28.8, -17.97), "fuencaliente": (28.4545, -17.8467), "san-sebastian-gomera": (28.0916, -17.1133),
-    "valle-gran-rey": (28.1, -17.34), "valverde": (27.8112, -17.9150), "punta-orchilla": (27.7, -18.1617),
-    "la-restinga": (27.6406, -17.9805), "las-palmas": (28.1235, -15.4363), "maspalomas": (27.7425, -15.5864),
-    "agaete": (28.1, -15.7), "puerto-del-rosario": (28.5004, -13.8627), "punta-de-jandia": (28.0555, -14.5),
-    "morro-jable": (28.05, -14.35), "arrecife": (28.963, -13.5477), "punta-pechiguera": (28.8667, -13.8),
-    "orzola": (29.2, -13.45), "la-graciosa": (29.2263, -13.5033), "alegranza": (29.4, -13.5),
-}
+# The platform baseline that was in the code until 2026-12-27: the extremes of Spain.
+FORMER_BASELINE = [Location("es-ne-cap-de-creus", 42.3188, 3.3156, "Europe/Madrid", pad_min=2),
+                   Location("es-e-isla-del-aire", 39.7983, 4.2886, "Europe/Madrid", pad_min=2),
+                   Location("es-nw-cabo-tourinan", 43.0489, -9.2986, "Europe/Madrid", pad_min=2),
+                   Location("es-w-punta-orchilla", 27.7, -18.1617, "Atlantic/Canary", pad_min=2)]
 
 
-def reference_location(name: str, lat: float, lon: float) -> Location:
-    return Location(name, lat, lon, "Atlantic/Canary" if lon < -12 and lat < 30 else "Europe/Madrid")
-
-
-def spain_shortfall(points: list[Location]) -> tuple[float, float]:
-    """Worst seconds by which the union of `points` opens later / closes earlier than some Spanish place."""
-    reference = [reference_location(n, *ll) for n, ll in SPAIN_REFERENCE.items()]
-    late_open = early_close = 0.0
+def test_wwg_windows_are_the_same_with_the_places_file_as_with_the_former_baseline(vectors_baseline):
+    """Kyiv opens and Chicago closes the WWG window in every week of the year, so the change moves no WWG post."""
     for week in range(WEEKS):
         friday = FIRST_FRIDAY + timedelta(weeks=week)
-        own = [window_for(p, friday) for p in points]
-        low, high = min(w.start for w in own), max(w.end for w in own)
-        for place in reference:
-            there = window_for(place, friday)
-            late_open = max(late_open, (low - there.start).total_seconds())
-            early_close = max(early_close, (there.end - high).total_seconds())
-    return late_open, early_close
+        inside = window_for(CHICAGO, friday).start
+        now = check(inside, [CHICAGO, KYIV]).window
+        (before,) = [w for w in union_windows(inside, [CHICAGO, KYIV, *FORMER_BASELINE]) if w.contains(inside)]
+        assert (now.start, now.end) == (before.start, before.end), friday
+        assert set(now.names) == {"chicago", "kyiv"}, friday
 
 
-def test_spain_envelope_covers_every_place_in_spain():
-    assert spain_shortfall(list(ES_ENVELOPE)) == (0.0, 0.0)
-    assert len(ES_ENVELOPE) == 4
-
-
-def test_envelope_pad_is_needed_but_small():
-    """Without pad the four points still miss a frontier place (La Palma NW at the end) by about a minute after
-    rounding; the pad of 2 minutes makes the claim 'covers Spain' exact for the reference places."""
-    bare = [Location(p.name, p.lat, p.lon, p.tz) for p in ES_ENVELOPE]
-    late_open, early_close = spain_shortfall(bare)
-    assert 0 <= late_open <= 120 and 0 < early_close <= 120, (late_open, early_close)
-
-
-def test_plan_sketch_points_would_not_cover_spain():
-    """Why the envelope differs from the PLAN 7.1 sketch (A Coruna, Girona, Cadiz, Almeria)."""
-    sketch = [reference_location(n, *SPAIN_REFERENCE[n]) for n in ("a-coruna", "girona", "cadiz", "almeria")]
-    late_open, early_close = spain_shortfall(sketch)
-    assert late_open > 10 * 60, "Menorca opens earlier than Girona by minutes"
-    assert early_close > 60 * 60, "the Canaries close an hour after Cadiz"
+def test_a_yourhelp_post_of_a_saturday_evening_waits_for_kyiv_only(vectors_baseline):
+    """2026-12-26, the day the former baseline held for three hours after Shabbat had ended in Kyiv."""
+    verdicts = {at: check(parse(f"2026-12-26T{at}:00Z"), [KYIV]).code for at in ("15:08", "15:09", "19:00")}
+    assert verdicts == {"15:08": Code.IN_WINDOW, "15:09": Code.OK, "19:00": Code.OK}
 
 
 def test_union_candidate_fridays_match_brute_force():
     """check() picks the Fridays of each location by ITS tz; compare with every Friday of every place."""
     extra = [Location("auckland", -36.85, 174.76, "Pacific/Auckland"), Location("honolulu", 21.31, -157.86, "Pacific/Honolulu")]
     tenant = [CHICAGO, KYIV, *extra]
-    everything = [*tenant, *ES_ENVELOPE]
-    windows = [window_for(p, date(2026, 10, 2) + timedelta(weeks=n)) for p in everything for n in range(64)]
+    windows = [window_for(p, date(2026, 10, 2) + timedelta(weeks=n)) for p in tenant for n in range(64)]
     rng = random.Random(20261105)
     instants = [datetime(2026, 11, 1, tzinfo=timezone.utc) + timedelta(minutes=rng.randrange(0, 60 * 24 * 330))
                 for _ in range(2500)]
@@ -319,18 +278,18 @@ def test_union_candidate_fridays_match_brute_force():
         got = check(at, tenant).code
         if (got == Code.IN_WINDOW) != expected or got.value.startswith("error"):
             wrong.append((at.isoformat(), expected, got.value))
-    assert len(instants) > 3500 and not wrong, wrong[:5]
+    assert len(instants) > 3000 and not wrong, wrong[:5]
 
 
 def test_windows_merge_and_name_their_locations():
     at = datetime(2026, 11, 6, 20, tzinfo=timezone.utc)
-    (window,) = [w for w in union_windows(at, [KYIV, CHICAGO, *ES_ENVELOPE]) if w.contains(at)]
+    (window,) = [w for w in union_windows(at, [CHICAGO, KYIV]) if w.contains(at)]
     assert window.start == parse("2026-11-06T13:57:00Z") and window.end == parse("2026-11-07T23:50:00Z")
-    assert window.names[0] == "kyiv" and set(window.names) == {"kyiv", "chicago", *(e.name for e in ES_ENVELOPE)}
+    assert tuple(window.names) == ("kyiv", "chicago"), "in the order in which they open"
 
 
 def test_platform_baseline_cannot_be_switched_off():
-    at = parse("2026-11-06T17:00:00Z")  # Spain is inside Shabbat, Chicago is not even close
+    at = parse("2026-11-06T17:00:00Z")  # Kyiv, the baseline here, is inside Shabbat; Chicago is not even close
     for locations in ([], None, [CHICAGO]):
         verdict = check(at, locations)
         assert (verdict.allowed, verdict.code) == (False, Code.IN_WINDOW), locations
@@ -355,7 +314,7 @@ def test_locations_that_are_not_a_list_deny_with_a_location_error(bad):
     """A falsy non-list (a config that lost its places) must not read as 'no tenant places' and pass."""
     verdict = check(parse("2026-11-01T12:00:00Z"), bad)
     assert (verdict.allowed, verdict.code) == (False, Code.ERR_BAD_LOCATION)
-    # review T1.1 #2: inside the Kyiv window a lost tenant config must not fall back to the Spain-only baseline
+    # review T1.1 #2: a lost tenant config must not fall back to the platform baseline alone
     assert not check(parse("2026-11-06T14:30:00Z"), bad, "video")
 
 
@@ -396,11 +355,11 @@ def test_lead_widens_but_never_narrows():
 
 
 def test_wwg_reel_of_the_plan_is_denied():
-    """PLAN 10 p.4: Fri 2026-11-06 10:00 Chicago (16:00Z) video. Denied by Kyiv, and by the Spain envelope alone."""
+    """PLAN 10 p.4: Fri 2026-11-06 10:00 Chicago (16:00Z) video. Denied by Kyiv, as a tenant place and as the baseline."""
     at = parse("2026-11-06T16:00:00Z")
-    assert check(at, [CHICAGO, KYIV], "video").code is Code.IN_WINDOW
-    assert check(at, [CHICAGO], "video").code is Code.SEND_DEADLINE
-    assert check(at, [CHICAGO], None).code is Code.OK, "without a lead the Spain window has not opened yet"
+    for places in ([CHICAGO, KYIV], [CHICAGO]):
+        assert check(at, places, "video").code is Code.IN_WINDOW
+        assert check(at, places, None).code is Code.IN_WINDOW
 
 
 def test_locations_may_be_mappings_or_objects():
@@ -438,14 +397,16 @@ def test_a_bug_or_missing_tzdata_denies_never_allows(monkeypatch):
     assert check(at, [KYIV]).code is Code.ERR_NO_SUNSET
     monkeypatch.undo()
     monkeypatch.setattr(shabbat, "ZoneInfo", lambda key: (_ for _ in ()).throw(ZoneInfoNotFoundError(key)))
-    assert check(at, [KYIV]).code is Code.ERR_BAD_TZ, "the package without tzdata must deny"
+    kyiv = {"name": "kyiv", "lat": KYIV.lat, "lon": KYIV.lon, "tz": KYIV.tz}
+    assert check(at, [kyiv]).code is Code.ERR_BAD_TZ, "the package without tzdata must deny"
+    assert check(at, []).code is Code.ERR_NO_BASELINE, "and so must its platform baseline"
     monkeypatch.undo()
     assert check(at, [KYIV]).allowed
 
 
 def test_cli_exit_codes(capsys):
     cases = [("2026-11-01T12:00:00Z", 0, "ok"), ("2026-11-06T17:00:00Z", 3, "in_window"),
-             ("2026-11-06T16:00:00Z", 4, "send_deadline"), ("2026-11-06T12:00:00", 9, "error_naive_time"),
+             ("2026-11-06T13:30:00Z", 4, "send_deadline"), ("2026-11-06T12:00:00", 9, "error_naive_time"),
              ("not a time", 9, "error_bad_input")]
     for at, exit_code, code in cases:
         assert main(["--at", at, "--media", "video", "--preset", "chicago"]) == exit_code, at

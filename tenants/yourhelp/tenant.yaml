@@ -6,7 +6,7 @@ slug: yourhelp
 name: YourHelp
 kind: charity
 timezone: Europe/Kyiv
-# Kyiv; the platform adds the Spain envelope itself (shabbat.PLATFORM_LOCATIONS).
+# Kyiv; the platform adds the places of the installation itself (docs/shabbat.md).
 shabbat_locations:
   - {name: kyiv, lat: 50.4501, lon: 30.5234, tz: Europe/Kyiv}
 languages:

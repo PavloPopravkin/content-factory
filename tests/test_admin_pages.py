@@ -313,6 +313,19 @@ def test_bad_stored_location_is_displayed_as_error_and_deny_not_500(kit):
     assert 'evaluated as DENY' in policy and 'Error:' in policy
 
 
+def test_a_lost_places_file_is_displayed_as_error_and_deny_not_500(kit, places_file):
+    http, _, clock, ids = kit
+    login(http, clock)
+    places_file.path.unlink()
+    for url in ('/cf/policy', '/cf/plan', '/cf/health', f'/cf/plan/{ids["demo-awaiting"]}'):
+        response = http.get(url)
+        assert response.status_code == 200 and 'error' in response.text.lower(), response.text
+    policy = http.get('/cf/policy').text
+    assert policy.count('data-cf="policy-week"') == 8
+    assert policy.count('data-cf="policy-deny"') == 8
+    assert 'places file' in policy and 'error_no_baseline' in policy
+
+
 def test_unexpected_shabbat_exception_also_denies(kit, monkeypatch):
     http, _, clock, ids = kit
     login(http, clock)

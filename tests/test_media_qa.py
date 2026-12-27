@@ -33,8 +33,8 @@ SAMPLE = ROOT / "tests/fixtures/wwg_facts_sample.json"
 
 LOCS = [ShabbatLocation(name="chicago", lat=41.8781, lon=-87.6298, tz="America/Chicago")]
 NOW = datetime(2026, 11, 4, 18, 0, tzinfo=timezone.utc)  # a Wednesday, two days before the window
-WINDOW = shabbat.check(NOW, LOCS).window  # the next platform window: Chicago plus the Spain envelope
-assert WINDOW is not None
+# The next window that `check` sees: Chicago plus the Kyiv baseline of conftest.py, whose file does not exist yet here.
+_, WINDOW = shabbat.union_windows(NOW, [shabbat.CHICAGO, shabbat.KYIV])
 
 
 # --- fakes ---------------------------------------------------------------------------------------------------

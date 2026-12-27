@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import httpx
 import typer
 
+from . import __version__, shabbat
 from .bot.telegram_io import HttpTelegramIO
 from .config import Tenant, load_tenant
 from .curator.batches import enqueue_ready_batches, finish_bot_batches
@@ -66,21 +67,42 @@ class Settings:
     tenants_root: Path
 
 
-def user_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
+def readable_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(fn)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         try:
             return fn(*args, **kwargs)
+        except shabbat.ShabbatError as exc:
+            typer.echo(f"Error: {exc.code}: {exc}", err=True)
+            raise typer.Exit(1) from None
         except (ValueError, OSError, LockedError) as exc:
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(1) from None
     return wrapped
 
 
+def user_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Every command starts here: without a readable platform baseline it does nothing. `cf health` is the exception
+    (`readable_errors` alone), it has to run to report the fault. Help and version run no command."""
+    @wraps(fn)
+    def started(*args: Any, **kwargs: Any) -> Any:
+        shabbat.baseline()
+        return fn(*args, **kwargs)
+    return readable_errors(started)
+
+
+def print_version(wanted: bool) -> None:
+    if wanted:
+        typer.echo(__version__)
+        raise typer.Exit()
+
+
 @app.callback()
 def main(ctx: typer.Context,
          db: Annotated[Path, typer.Option(envvar="CF_DB")] = Path(".cf/content_factory.sqlite3"),
-         tenants_root: Annotated[Path, typer.Option(envvar="CF_TENANTS_ROOT")] = Path("tenants")) -> None:
+         tenants_root: Annotated[Path, typer.Option(envvar="CF_TENANTS_ROOT")] = Path("tenants"),
+         version: Annotated[bool, typer.Option("--version", callback=print_version, is_eager=True,
+                                               help="Print the version and exit")] = False) -> None:
     ctx.obj = Settings(db, tenants_root)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -593,7 +615,7 @@ def health_config(ctx: typer.Context) -> Any:
 
 
 @health_app.command("run")
-@user_errors
+@readable_errors
 def health_run(ctx: typer.Context,
                dry: Annotated[bool, typer.Option("--dry", help="Check and print only: no state, no message")] = False) -> None:
     """One watchdog pass (PLAN 7.5 item 6). Run it every minute from cron or a systemd timer, as a different user and
@@ -619,7 +641,7 @@ def health_run(ctx: typer.Context,
 
 
 @health_app.command("status")
-@user_errors
+@readable_errors
 def health_status(ctx: typer.Context) -> None:
     """Stored state of every check, as the last `cf health run` left it. Probes nothing."""
     from . import health

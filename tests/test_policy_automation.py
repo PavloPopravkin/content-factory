@@ -59,8 +59,9 @@ def test_agent_uses_its_own_tenant_window_and_email_uses_every_tenant(world, oth
     assert (event["tenant_slug"], event["postiz_org_id"], event["path"]) == (None, "platform", "unknown")
 
 
-def test_platform_locations_gate_both_surfaces(world):
-    # Kyiv has reopened. The platform's westernmost locations are still within the window.
+def test_platform_locations_gate_both_surfaces(world, places_file):
+    # Kyiv, the tenant's own place, has reopened. The place of the platform file is still within the window.
+    places_file.write(("madrid", 40.4168, -3.7038, "Europe/Madrid"))
     world.clock.at = datetime(2026, 11, 7, 17, tzinfo=timezone.utc)
     assert_denied(world, world.call(ADMIT, AGENT), "shabbat_window")
     assert_denied(world, world.call(ADMIT, EMAIL, **PLATFORM), "shabbat_window")

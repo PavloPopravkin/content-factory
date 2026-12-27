@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from content_factory import shabbat
 from test_shadow_verify import write_snapshot
 
 ROOT = Path(__file__).parents[1]
@@ -130,7 +131,8 @@ def test_a_clean_run_stops_refreshes_starts_and_verifies_in_order_and_leaves_no_
     assert [len(row.pop("compared")) for row in rows][:2] == [0, 0]
     assert rows == [
         {"day": f"2026-12-{day:02d}", "matched": True, "streak": day - 7, "mismatches": [],
-         "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 3} for day in (8, 9, 10)]
+         "captured_at": "2026-12-11T04:00:00Z", "evidence_version": 3,
+         "baseline_sha256": shabbat.fingerprint(shabbat.baseline())} for day in (8, 9, 10)]
     assert env["db"].is_file()
     assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
     assert "SECRET" not in done.stdout + done.stderr and "secret-host" not in done.stdout + done.stderr

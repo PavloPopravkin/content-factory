@@ -13,6 +13,7 @@ from fastapi import FastAPI
 import httpx
 
 from ..config import load_tenant
+from ..shabbat import baseline
 from ..storage import Store
 from .dbutil import pump_lock
 from .gateway import Gateway, build_router
@@ -60,6 +61,7 @@ def create_app(settings: BotSettings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or BotSettings.from_env()
+        baseline()  # an installation without its Shabbat places file does not start
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
         verify = ssl.create_default_context(cafile=str(config.telegram_ca_file)) if config.telegram_ca_file else True

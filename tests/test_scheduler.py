@@ -365,7 +365,7 @@ def use_publisher(tenant, monkeypatch, name):
 
 
 def window_start(tenant):
-    """First denied instant of the window of Friday 2026-10-23: the Spain envelope opens before Kyiv."""
+    """First denied instant of the window of Friday 2026-10-23, tenant places and platform baseline together."""
     verdict = shabbat.check(datetime(2026, 10, 23, 6, tzinfo=timezone.utc), tenant.shabbat_locations)
     assert verdict.allowed and verdict.window is not None
     return verdict.window.start

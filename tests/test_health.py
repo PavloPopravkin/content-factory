@@ -154,11 +154,12 @@ def statuses(report: health.HealthReport) -> dict[str, str]:
 def test_a_healthy_factory_passes_every_check_and_says_nothing(world):
     world.beat(WED - 30 * timedelta(seconds=1))
     report = world.run()
-    assert statuses(report) == {"db": "ok", "ticks": "ok", "slots": "ok", "guard_api": "ok", "postiz": "ok"}
+    healthy = dict.fromkeys(("db", "ticks", "slots", "guard_api", "postiz", "shabbat_baseline"), "ok")
+    assert statuses(report) == healthy
     assert report.ok and report.facts == {"guard_denials_24h": 0, "unknown_deliveries": 0}
     assert world.io.calls == [] and world.outbox() == []
     first = health.read_status(world.cfg.state_db)
-    assert {n: e["status"] for n, e in first.items()} == {"db": "ok", "ticks": "ok", "slots": "ok", "guard_api": "ok", "postiz": "ok"}
+    assert {n: e["status"] for n, e in first.items()} == healthy
     world.at(WED + 5 * MIN)
     world.beat()
     assert world.run().ok
@@ -1024,7 +1025,7 @@ def test_config_from_env(world, tmp_path):
 
 # --- the command-line entry --------------------------------------------------------------------------------------
 
-def test_cf_health_run_wires_config_token_and_exit_code(tmp_path, respx_mock, monkeypatch):
+def test_cf_health_run_wires_config_token_and_exit_code(tmp_path, respx_mock, monkeypatch, places_file):
     root = tmp_path / "tenants"
     shutil.copytree(Path(__file__).parents[1] / "examples/tenants/demo", root / "demo")
     with (root / "demo" / "tenant.yaml").open("a") as handle:
@@ -1079,6 +1080,28 @@ def test_cf_health_run_wires_config_token_and_exit_code(tmp_path, respx_mock, mo
     monkeypatch.delenv(TOKEN_REF)
     refused = cf("run")
     assert refused.exit_code == 1 and TOKEN_REF in refused.output
+    state["down"] = False
+    assert cf("run", "--dry").exit_code == 0
+    places_file.path.unlink()  # the one fault left: `cf health` still runs, and its exit code is the alarm
+    lost = cf("run", "--dry")
+    assert lost.exit_code == 1 and "fail    shabbat_baseline error_no_baseline" in lost.output
+    assert cf("status").exit_code == 0
+
+
+def test_the_places_file_is_checked_and_its_loss_is_told_when_the_gate_opens_again(world, places_file):
+    world.beat()
+    held = by_name(world.run())["shabbat_baseline"]
+    assert held.status is Status.OK
+    assert held.detail == f"kyiv sha256={shabbat.fingerprint([shabbat.KYIV])}"
+    places_file.path.unlink()
+    lost = world.run()
+    check = by_name(lost)["shabbat_baseline"]
+    assert check.status is Status.FAIL and check.detail.startswith("error_no_baseline: ") and not lost.ok
+    assert world.io.calls == [], "the gate of the alert is the same check: nothing leaves"
+    places_file.write(("kyiv", 50.4501, 30.5234, "Europe/Kyiv"))
+    world.at(WED + MIN)
+    assert by_name(world.run())["shabbat_baseline"].status is Status.OK
+    assert any("места шабата платформы" in text for text in world.texts())
 
 
 def test_cf_health_status_before_any_run(tmp_path, monkeypatch):

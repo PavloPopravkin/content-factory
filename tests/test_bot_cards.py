@@ -678,13 +678,13 @@ def test_text_inside_the_window_is_left_for_the_gateway_to_keep(world):
 
 
 def test_a_reminder_due_inside_the_window_is_dropped_not_moved(world):
-    verdict = window(world, utc(7, 17, 30))
-    slot = world.slot(utc(7, 20))                     # reminder due 17:00Z, inside the window; the slot is after it
+    verdict = window(world, utc(7, 14, 30))
+    slot = world.slot(utc(7, 17))                     # reminder due 14:00Z, inside the window; the slot is after it
     assert verdict.resume_at < slot.at
     world.clock.now = utc(6, 7)
     card = world.send(slot)
     world.bot.calls.clear()
-    world.clock.now = utc(7, 17, 30)
+    world.clock.now = utc(7, 14, 30)
     report = world.cards.tick()
     assert (report.reminded, report.held) == (0, 1) and world.bot.calls == []
     world.clock.now = verdict.resume_at               # the window is over and the slot still ahead: no late reminder
@@ -694,12 +694,12 @@ def test_a_reminder_due_inside_the_window_is_dropped_not_moved(world):
 
 
 def test_expiry_inside_the_window_is_recorded_now_and_announced_after_it(world):
-    verdict = window(world, utc(7, 17, 5))
-    slot = world.slot(utc(7, 17))
+    verdict = window(world, utc(7, 15, 5))
+    slot = world.slot(utc(7, 15))
     world.clock.now = utc(6, 7)
     card = world.send(slot)
     world.bot.calls.clear()
-    world.clock.now = utc(7, 17, 5)
+    world.clock.now = utc(7, 15, 5)
     report = world.cards.tick()
     assert (report.expired, report.notified, report.held) == (1, 0, 1)
     assert world.state(card) == CardState.EXPIRED and world.bot.calls == []

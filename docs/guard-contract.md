@@ -226,8 +226,8 @@ Allow = ровно `200` + `verdict: "allow"` + верная подпись от
   "Connection Successful" и удаления вокруг него). Разрешены ровно `POST` на хост `api.telegram.org` с путём
   `/sendMessage` или `/deleteMessage`; любой другой запрос под `connect` = `403 connect_method_disabled`. Подпись
   только `platform`, под ключом организации `403 connect_needs_platform_key`. Решает окно шабата платформы:
-  объединение мест ВСЕХ тенантов (и тех, у кого нет `postiz_org_id`) и базовых мест платформы. Вне окна `200 allow`,
-  в окне `403 shabbat_window`.
+  объединение мест ВСЕХ тенантов (и тех, у кого нет `postiz_org_id`) и базы платформы (файл мест установки, читает
+  только фабрика: [shabbat.md](shabbat.md)). Вне окна `200 allow`, в окне `403 shabbat_window`.
 - `unclassified`: метод провайдера без класса сделал не-GET. Всегда `403 unclassified_method:<method>`; запрос нужен для
   `GuardEvent` (`step = unclassified`, `path = unknown`).
 
@@ -328,7 +328,7 @@ id платформы и релизов разрешает сомнение из
 | `delivery_missing` | reserve, step | нет доставки для тенанта, слота и канала поста |
 | `promotion_unproven` | reserve, step | отсутствует подходящая стадия продвижения, ID поста отличается либо адаптер записал окончательный отказ |
 | `channel_owner:<кто>` | reserve, step | канал ведёт другой публикатор |
-| `shabbat_window`, `shabbat_deadline`, `shabbat_unknown` + `shabbat_error:<код>` | reserve, step, connect, automation | `shabbat_window` означает закрытое окно, `shabbat_unknown` ошибку вычисления. `shabbat_deadline` применяется к публикации с медиа (15 мин фото, 60 видео) |
+| `shabbat_window`, `shabbat_deadline`, `shabbat_unknown` + `shabbat_error:<код>` | reserve, step, connect, automation | `shabbat_window` означает закрытое окно, `shabbat_unknown` ошибку вычисления. Код `error_no_baseline`: файл мест платформы не читается, отказ получает каждый вызов. `shabbat_deadline` применяется к публикации с медиа (15 мин фото, 60 видео) |
 | `attempt_in_flight` | reserve | живая резервация держит fence |
 | `attempt_already_used` | reserve | пара уже начата и не продолжается (в том числе по старому журналу `attempt`) |
 | `continuation_limit` | reserve | больше 20 продолжений |
