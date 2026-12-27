@@ -198,6 +198,28 @@ def test_unsendable_media_of_a_yourhelp_slot_alerts_a_day_ahead(tmp_path, tenant
     world.store.db.close()
 
 
+@pytest.mark.parametrize(("kind", "sizes", "reason"), [("photo", (11,), "over 10 MB"), ("video", (30, 30), "together over 50 MB")])
+def test_media_over_the_limits_of_the_publisher_alerts_a_day_ahead(tmp_path, tenant, client, respx_mock, kind, sizes, reason):
+    channel = tenant.channels[0]
+    tenant.slug, channel.id, channel.publisher = "yourhelp", "yourhelp-tgcamp", "telegram"
+    channel.active_publisher = ActivePublisher.FACTORY
+    world = build(tmp_path, tenant, client, respx_mock)
+    assets = []
+    for n, size in enumerate(sizes):
+        path = tmp_path / f"{n}.bin"
+        with path.open("wb") as sparse:
+            sparse.truncate(size * 1024 ** 2)
+        assets.append(Asset(tenant_slug="yourhelp", source=str(path), kind=kind))
+        world.store.add_asset(assets[-1])
+    slot = Slot(tenant_slug="yourhelp", at=WED + timedelta(hours=1), kind="post", channel_ids=[channel.id],
+                media_ids=[asset.id for asset in assets])
+    world.store.add_slot(slot)
+    world.beat()
+    media = by_name(world.run())["media"]
+    assert media.status is Status.FAIL and media.detail.endswith(f"{slot.id}: {reason}"), media
+    world.store.db.close()
+
+
 def test_the_probe_leaves_no_guard_event_and_is_never_an_allow(world):
     world.beat()
     for _ in range(3):
@@ -271,15 +293,15 @@ def test_a_tick_that_crashed_is_reported_with_its_class_name_only(world, monkeyp
 def test_a_tick_that_hangs_is_reported_only_after_its_own_limit(world):
     world.store.beat_start(world.tenant.slug, "tick", WED)   # started, never ended: running, or the process died
     with world.store.lock():                                 # a live process holds the tick lock: it is only slow
-        world.at(WED + 9 * MIN)
+        world.at(WED + 30 * MIN)
         assert statuses(world.run())["ticks"] == "ok"
-        world.at(WED + 11 * MIN)
-        assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+        world.at(WED + 32 * MIN)
+        assert "running or dead for 1920 s" in by_name(world.run())["ticks"].detail
 
 
 def test_a_tick_whose_process_died_is_caught_by_the_two_minute_rule(world):
     """A kill mid-tick leaves `finished_at` empty. The kernel drops the lock with the process, so the watchdog does not
-    wait out the ten minutes that a slow-but-alive tick is allowed."""
+    wait out the 31 minutes that a slow-but-alive tick is allowed."""
     with world.store.lock():
         pass                                                 # the lock file exists, and nobody holds it
     world.store.beat_start(world.tenant.slug, "tick", WED)
@@ -297,10 +319,10 @@ def test_a_tick_beat_without_a_lock_file_falls_back_to_the_slow_limit(world):
     world.store.beat_start(world.tenant.slug, "tick", WED)
     lock = world.store.path.with_suffix(world.store.path.suffix + ".lock")
     lock.unlink()
-    world.at(WED + 5 * MIN)
+    world.at(WED + 30 * MIN)
     assert statuses(world.run())["ticks"] == "ok"
-    world.at(WED + 11 * MIN)
-    assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+    world.at(WED + 32 * MIN)
+    assert "running or dead for 1920 s" in by_name(world.run())["ticks"].detail
 
 
 def test_a_heartbeat_from_the_future_does_not_hide_a_dead_tick(world):
@@ -370,6 +392,16 @@ def test_a_tick_without_the_token_alarms_at_once_and_recovers_when_the_post_leav
     assert FAKE_TOKEN not in " ".join(live.texts())
 
 
+def test_a_post_the_publisher_cannot_take_alarms_with_its_reason_and_nothing_is_sent(live, respx_mock):
+    send = respx_mock.post(SEND).respond(200, json={"ok": True, "result": {"message_id": 1}})
+    slot = Slot(id="slot-a", tenant_slug=live.tenant.slug, at=WED, kind="post", channel_ids=[live.tenant.channels[0].id],
+                caption="x" * 16385)
+    live.store.add_slot(slot)
+    result = minute(live, WED)
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "Telegram text is over 16384 characters" in result.detail
+    assert live.store.deliveries(slot.tenant_slug) == [] and send.call_count == 0
+
+
 def test_a_policy_block_of_a_due_slot_alarms_with_its_reason_and_a_future_slot_does_not(live):
     live.tenant.approval.mode = "manual"
     plan(live, WED + MIN)
@@ -402,6 +434,15 @@ def test_an_unknown_post_alarms_until_a_person_closes_it_and_a_reconciliation_do
     stamped(live, lambda: live.store.resolve_unknown(live.tenant.slug, "slot-b", live.tenant.channels[0].id, published=False,
                                                      message_ids=[], reason="not in the channel"))
     assert minute(live, WED + health.SLOT_ALARM + 3 * MIN).status is Status.OK
+
+
+def test_characterisation_a_killed_send_ends_unknown_with_an_alarm_and_is_never_repeated(live):
+    slot = plan(live)
+    live.store.begin_delivery(slot, slot.channel_ids[0], at=WED)      # the fence is written, then the process is gone
+    result = minute(live, WED + MIN)                                  # respx has no route: a send here would fail the test
+    assert live.store.deliveries(slot.tenant_slug)[0].state == State.UNKNOWN
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "unknown, " in result.detail
+    assert "slot-a" in live.texts()[0]
 
 
 def test_a_missed_slot_alarms_once_and_ages_out(live):
@@ -490,16 +531,82 @@ def test_a_shabbat_hold_never_alarms_even_when_the_slot_ends_missed(live):
 @pytest.mark.parametrize("error,status", [("shabbat_window", Status.OK), ("shabbat_deadline", Status.OK),
                                           ("blackout: sunset_shabbat", Status.OK), ("blackout: weekly", Status.FAIL),
                                           ("shabbat_unknown, shabbat_error:error_internal", Status.FAIL)])
-@pytest.mark.parametrize("after_the_fence", [False, True])
-def test_only_a_real_shabbat_hold_is_silent(live, error, status, after_the_fence):
+@pytest.mark.parametrize("missed", [False, True])
+def test_characterisation_only_a_real_shabbat_hold_is_silent_before_the_send_begins(live, error, status, missed):
     slot = plan(live)
-    channel = slot.channel_ids[0]
-    if after_the_fence:
-        stamped(live, lambda: live.store.checkpoint(live.store.begin_delivery(slot, channel, at=WED), Result(state=State.FAILED, error=error)))
-    else:
-        stamped(live, lambda: live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id,
-                                               details={"channel_id": channel, "error": error}))
+    stamped(live, lambda: live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id,
+                                           details={"channel_id": slot.channel_ids[0], "error": error}))
+    if missed:
+        stamped(live, lambda: live.store.miss(slot))
     assert by_name(live.run())["slots"].status is status
+
+
+def begun(live, slot, state, error):
+    """A delivery that began at the slot time and stands in `state`, with the records the tick makes of it."""
+    channel = slot.channel_ids[0]
+    delivery = live.store.begin_delivery(slot, channel, at=WED)
+    if state is State.DEFERRED:
+        live.store.event(slot.tenant_slug, "publish_blocked", slot_id=slot.id, delivery_id=delivery.id,
+                         details={"channel_id": channel, "error": error})
+        live.store.defer(delivery, at=WED, error=error)
+    else:
+        live.store.checkpoint(delivery, Result(state=state, error=error))
+
+
+@pytest.mark.parametrize("error", ["shabbat_window", "shabbat_deadline", "blackout: sunset_shabbat"])
+@pytest.mark.parametrize("state,outcome", [(State.FAILED, "failed"), (State.DEFERRED, "missed")])
+def test_shabbat_does_not_excuse_the_loss_of_a_send_that_began(live, state, outcome, error):
+    slot = plan(live)
+    stamped(live, lambda: begun(live, slot, state, error))
+    if state is State.DEFERRED:
+        stamped(live, lambda: live.store.miss(slot))
+    result = by_name(live.run())["slots"]
+    assert result.status is Status.FAIL and f"{outcome}, {error}" in result.detail
+
+
+@pytest.mark.parametrize("state,status", [(State.DEFERRED, Status.OK), (State.UNKNOWN, Status.FAIL)])
+def test_characterisation_a_begun_send_that_shabbat_holds_is_silent_and_an_uncertain_one_is_not(live, state, status):
+    slot = plan(live)
+    stamped(live, lambda: begun(live, slot, state, "shabbat_window"))
+    assert by_name(live.run())["slots"].status is status
+
+
+def test_a_post_the_window_stopped_during_the_download_is_reported_when_it_is_lost(live, respx_mock, monkeypatch):
+    w, address = live.window(), "93.184.215.14"
+    monkeypatch.setattr("content_factory.publishers.base.socket.getaddrinfo",
+                        lambda host, port, **kwargs: [(2, 1, 6, "", (address, port))])
+    photo = Asset(tenant_slug=live.tenant.slug, source="https://media.test/a.jpg", kind="photo")
+    live.store.add_asset(photo)
+    slot = Slot(id="slot-a", tenant_slug=live.tenant.slug, at=w.start - 40 * MIN, kind="post", media_ids=[photo.id],
+                channel_ids=[live.tenant.channels[0].id], caption="slot-a")
+    live.store.add_slot(slot)
+    send = respx_mock.post(SEND.replace("sendMessage", "sendPhoto")).respond(
+        400, json={"ok": False, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"})
+
+    def download(request):
+        live.at(w.start + MIN)
+        return httpx.Response(200, content=b"x")
+    file = respx_mock.get(host=address).mock(side_effect=download)
+    result = minute(live, slot.at)
+    [delivery] = live.store.deliveries(slot.tenant_slug)
+    assert delivery.state == State.DEFERRED and result.status is Status.OK  # it waits, nothing is lost yet
+    late = slot.at + timedelta(minutes=live.tenant.schedule.max_lateness_minutes + 1)
+    assert w.start + MIN < late < w.end
+    result = minute(live, late)
+    assert live.store.get_slot(slot.tenant_slug, slot.id).missed
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "missed, " in result.detail
+    assert live.io.sent == []                                         # the message itself waits for the end of the window
+    minute(live, w.end + MIN)
+    assert any("slot-a" in text for text in live.texts())
+    assert send.call_count == file.call_count == 1
+
+
+def test_a_stored_reason_with_a_media_url_is_shown_without_it(live):
+    slot = plan(live)
+    stamped(live, lambda: begun(live, slot, State.FAILED, "provider HTTP 400: Bad Request: https://media.test/a.jpg?key=hidden"))
+    result = by_name(live.run())["slots"]
+    assert result.status is Status.FAIL and "provider HTTP 400: Bad Request: ***" in result.detail
+    assert "media.test" not in " ".join([result.detail, *live.texts()])
 
 
 def test_a_reason_older_than_the_deferral_or_the_new_slot_time_is_not_reported(live):

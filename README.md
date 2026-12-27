@@ -741,6 +741,8 @@ an incomplete multi-request publication. Event records and checkpoints commit at
 - An explicit rate-limit rejection without public parts becomes `deferred` with a persisted `next_attempt_at`.
   A due retry retains the unique fence, increments attempts, rechecks all policy and restages private uploads.
   If earlier steps already produced public parts, the delivery stays `unknown` and is never replayed.
+- A refusal by our own gate (Shabbat, approval, limits) after the fence also becomes `deferred`, due at the next tick,
+  when the delivery has no external ID and no part. With either of them it becomes `unknown`.
 - Tick reconciles `accepted`/`unknown` through read-only adapter hooks when it can identify the external job.
   Telegram lost responses and Meta responses without final IDs need manual verification. No ID is invented.
   A failed reconciliation read records an event and preserves the delivery state and original error.

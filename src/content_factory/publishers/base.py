@@ -17,8 +17,13 @@ import httpx
 
 from ..config import Channel
 from ..models import Asset, Delivery, Part, Result, Slot, State
+from ..redact import redact
 
 MAX_REDIRECTS = 3
+REQUEST_TIMEOUT = 30.0  # seconds, a request that uploads no file
+# IPv6 networks whose last 32 bits are an IPv4 address: compatible (deprecated), mapped, translated (SIIT), NAT64.
+EMBEDS_IPV4 = tuple(map(ipaddress.IPv6Network, ("::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96")))
+NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
 class PublisherError(RuntimeError):
@@ -48,21 +53,33 @@ class UnsupportedOperation(PublisherError):
 
 
 class Publisher(Protocol):
+    def preflight(self, slot: Slot, channel: Channel, media: list[Asset]) -> None:
+        """Refuse a post this provider cannot take (`PublishRejected`). Called before the delivery fence, sends nothing."""
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result: ...
     def reconcile(self, delivery: Delivery) -> Result: ...
     def delete(self, part: Part) -> None: ...
 
 
 class HttpPublisher:
+    secrets: tuple[str, ...] = ()  # exact values a provider may quote back, the token among them
+
     def __init__(self, client: httpx.Client, *, gate: Callable[[], None] = lambda: None,
                  checkpoint: Callable[[Result], None] = lambda result: None):
         self.client = client
         self.gate = gate
         self.checkpoint = checkpoint
 
+    def preflight(self, slot: Slot, channel: Channel, media: list[Asset]) -> None:
+        pass
+
+    def rejected(self, what: str, why: object) -> PublishRejected:
+        """A refusal with the provider's own words. They enter the factory only here, masked first and then cut: half a
+        token would not be recognised."""
+        return PublishRejected(f"{what}: {redact(str(why), self.secrets)[:200]}" if why else what)
+
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         self.gate()
-        kwargs.setdefault("timeout", 30.0)
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
         try:
             response = self.client.request(method, url, **kwargs)
         except httpx.RequestError as exc:
@@ -100,7 +117,7 @@ class HttpPublisher:
         if response.is_error:
             # Telegram says in `description` what it refused.
             why = body.get("description") if isinstance(body, dict) and body.get("ok") is False else None
-            raise PublishRejected(f"provider HTTP {response.status_code}" + (f": {str(why)[:200]}" if why else ""))
+            raise self.rejected(f"provider HTTP {response.status_code}", why)
         try:
             return response.json()
         except (ValueError, UnicodeError):
@@ -119,7 +136,7 @@ class HttpPublisher:
                     raise PublishRejected("media download needs an https URL without credentials")
                 host = hop.raw_host.decode("ascii")
                 request = self.client.build_request(
-                    "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=30.0,
+                    "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=REQUEST_TIMEOUT,
                     headers={"Host": hop.netloc.decode("ascii"), "Accept-Encoding": "identity"},
                     extensions={"sni_hostname": host})
                 response = self.client.send(request, stream=True, follow_redirects=False)
@@ -184,10 +201,23 @@ def remote_url(asset: Asset) -> str:
     return str(url)
 
 
+def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """An IPv6 address that carries an IPv4 one can lead to it, so both must be public."""
+    if address.version == 6:
+        if address in NAT64_LOCAL:  # RFC 8215: never global, and where the IPv4 sits is the operator's choice
+            return False
+        inner = address.sixtofour
+        if any(address in network for network in EMBEDS_IPV4):
+            inner = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if inner is not None and not _is_public(inner):
+            return False
+    return address.is_global and not address.is_multicast
+
+
 def public_address(host: str, port: int) -> str:
     """An address of `host` to connect to, IPv4 first. One private address among its answers refuses the host."""
     found = [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
-    if not found or any(not a.is_global or a.is_multicast for a in found):
+    if not found or not all(map(_is_public, found)):
         raise PublishRejected("media host has no public address")
     return str(min(found, key=lambda a: a.version))
 

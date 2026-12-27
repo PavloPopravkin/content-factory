@@ -55,6 +55,7 @@ PYTHONPATH=src .venv/bin/python -m content_factory.cli mirror-drafts --tenant de
 | Ситуация | Результат |
 |---|---|
 | Отказ (4xx кроме rate limit), `PolicyBlocked`, расхождение черновика на любом шаге до promote включительно | `failed`. Пост остаётся DRAFT. До PUT ничего публичного не было, а отклонённый PUT ничего не меняет |
+| `PolicyBlocked`, который дошёл до планировщика, и в доставке нет ни id, ни частей | `deferred`, следующий тик снова спросит ворота |
 | 429 с `Retry-After` на любом вызове | `PublishDeferred`, планировщик повторит |
 | Обрыв, 5xx, мусор в ответе | `unknown` (`UnknownResult`), без повтора |
 | Postiz `ERROR` и release id есть | `unknown`, id сохранён как part: пост опубликован, упал поздний шаг |

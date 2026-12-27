@@ -12,12 +12,12 @@ from zoneinfo import ZoneInfo
 
 from .config import Schedule
 from .models import Slot
+from .publishers.telegram import POST_BYTES, UPLOAD_LIMIT
 from .storage import Store, YOURHELP_TGCAMP, utc_text
 
 KYIV = ZoneInfo("Europe/Kyiv")
 LEGACY_LATENESS = timedelta(hours=3)
 CONFIG_NAME = ".tgcamp-handoff.json"
-TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024  # Bot API limit for a sent file, the same number as in the legacy slots.py
 TIME_WAY_OUT = ("For time run `cf slot move` back to the plan time, or `cf slot cancel` if nobody should send the slot, "
                 "then repeat the handoff")
 MANUAL_ID = re.compile(r"(?:^|[-_ ])ND[-_ ]?0?(?:8|9|15)(?!\d)", re.IGNORECASE)
@@ -322,27 +322,29 @@ def _location(source: str) -> str:
     return source if source.startswith(("http://", "https://")) else os.path.realpath(source)
 
 
-def _file_problem(source: str) -> str | None:
+def _file_problem(source: str, limit: int) -> tuple[str | None, int]:
+    """Why Telegram would not get this file, and the size of a file it would get."""
     try:
         info = os.stat(source)
         if not stat.S_ISREG(info.st_mode):
-            return "not a file"
-        if info.st_size > TELEGRAM_UPLOAD_LIMIT:
-            return "over 50 MB"
+            return "not a file", 0
+        if info.st_size > limit:
+            return f"over {limit // 1024 ** 2} MB", 0
         with open(source, "rb") as file:
             file.read(1)
     except FileNotFoundError:
-        return "missing"
+        return "missing", 0
     except OSError:
-        return "unreadable"
-    return None
+        return "unreadable", 0
+    return None, info.st_size
 
 
 def media_problems(db: sqlite3.Connection, start: datetime, end: datetime | None = None, *,
                    skip: Collection[str] = ()) -> list[str]:
     """Local files Telegram would not get for the pending tgcamp slots of this time: "slot ID: reasons"."""
     problems: dict[str, list[str]] = {}
-    for ident, source in db.execute("""SELECT s.id, json_extract(a.data,'$.source')
+    totals: dict[str, int] = {}
+    for ident, source, kind in db.execute("""SELECT s.id, json_extract(a.data,'$.source'), json_extract(a.data,'$.kind')
             FROM slot_channel sc JOIN slot s ON s.tenant_slug=sc.tenant_slug AND s.id=sc.slot_id
             LEFT JOIN slot_channel_content c ON c.tenant_slug=sc.tenant_slug AND c.slot_id=sc.slot_id
                 AND c.channel_id=sc.channel_id
@@ -361,7 +363,10 @@ def media_problems(db: sqlite3.Connection, start: datetime, end: datetime | None
                                     (*YOURHELP_TGCAMP, utc_text(start), *[end and utc_text(end)] * 2)):
         if ident in skip or source.startswith(("http://", "https://")):
             continue
-        reason = _file_problem(source)
+        reason, size = _file_problem(source, UPLOAD_LIMIT.get(kind, UPLOAD_LIMIT["photo"]))
+        totals[ident] = totals.get(ident, 0) + size
+        if not reason and totals[ident] > POST_BYTES:
+            reason = f"together over {POST_BYTES // 1024 ** 2} MB"
         if reason and reason not in problems.setdefault(ident, []):
             problems[ident].append(reason)
     return [f"{ident}: {', '.join(reasons)}" for ident, reasons in problems.items() if reasons]

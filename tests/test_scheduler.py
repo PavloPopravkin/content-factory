@@ -5,7 +5,7 @@ import pytest
 
 from content_factory import shabbat
 from content_factory.config import WeeklyBlackout
-from content_factory.models import Kind, Result, State
+from content_factory.models import ChannelContent, Kind, Result, State
 from content_factory.publishers.dry import DryPublisher
 from content_factory.scheduler import publisher_for, tick
 from content_factory.storage import LockedError, Store
@@ -216,6 +216,79 @@ def test_missing_secret_preflight_no_fence(store, tenant, slot, now, client, mon
     monkeypatch.delenv(tenant.channels[0].secret_ref, raising=False)
     store.add_slot(slot)
     assert tick(store, tenant, clock=lambda: now, client=client).failed == 1
+    assert store.deliveries(tenant.slug) == []
+
+
+MB = 1024 ** 2
+
+
+@pytest.mark.parametrize("caption,sizes,why", [
+    ("x" * 16385, [], "text is over 16384 characters"),
+    ("", [], "message is empty"),
+    ("Hello", [1] * 11, "album requires 2-10 items"),
+    ("Hello", [10 * MB + 1], "photo is over 10 MB"),
+    ("Hello", [9 * MB] * 6, "together over 50 MB"),
+], ids=["text", "empty", "album", "photo", "together"])
+def test_a_post_telegram_cannot_take_stops_before_the_fence_and_leaves_once_it_is_fixed(
+        respx_mock, store, tenant, slot, photo, now, client, monkeypatch, tmp_path, caption, sizes, why):
+    telegram(tenant, monkeypatch)
+    provider = respx_mock.route(host="api.telegram.org").respond(200, json={"ok": True, "result": {"message_id": 1}})
+    store.add_asset(photo)
+    for n, size in enumerate(sizes):
+        path = tmp_path / f"{n}.jpg"
+        with path.open("wb") as sparse:
+            sparse.truncate(size)
+        asset = photo.model_copy(update={"id": f"file-{n}", "source": str(path)})
+        store.add_asset(asset)
+        slot.media_ids.append(asset.id)
+    slot.caption = caption
+    store.add_slot(slot)
+    for _ in range(2):  # a refusal before the fence is asked again by every tick
+        assert tick(store, tenant, clock=lambda: now, client=client).failed == 1
+    assert store.deliveries(tenant.slug) == [] and provider.call_count == 0
+    events = store.db.execute("SELECT details FROM event_log WHERE event='preflight_failed' AND slot_id=?", (slot.id,)).fetchall()
+    assert len(events) == 2 and all(why in row[0] for row in events)
+    store.revise(tenant.slug, slot.id, caption="Hello", at=now, channel_content={
+        slot.channel_ids[0]: ChannelContent(media_ids=[photo.id])})
+    assert tick(store, tenant, clock=lambda: now, client=client).published == 1 and provider.call_count == 1
+
+
+def test_a_long_send_does_not_make_the_next_slot_missed(respx_mock, store, tenant, slot, now, client, monkeypatch):
+    telegram(tenant, monkeypatch)
+    moment = [now]
+    slot.at = now - timedelta(minutes=1)  # sent first
+    neighbour = slot.model_copy(update={"id": "neighbour", "at": now, "caption": "Second"})
+    store.add_slot(slot)
+    store.add_slot(neighbour)
+
+    def response(request):
+        moment[0] += timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+    send = respx_mock.post(TG + "/sendMessage").mock(side_effect=response)
+    report = tick(store, tenant, clock=lambda: moment[0], client=client)
+    assert (report.published, report.missed, send.call_count) == (2, 0, 2)
+    assert not store.get_slot(tenant.slug, neighbour.id).missed
+
+
+def test_a_slot_in_time_at_the_start_of_the_tick_is_sent_whole(respx_mock, store, tenant, slot, photo, now, client, monkeypatch):
+    telegram(tenant, monkeypatch)
+    moment = [now]
+    store.add_asset(photo)
+    slot.media_ids, slot.caption = [photo.id], "x" * 1025
+    store.add_slot(slot)
+
+    def response(request):  # the text outlasts the lateness of its own slot
+        moment[0] += timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+    respx_mock.post(TG + "/sendMessage").mock(side_effect=response)
+    media = respx_mock.post(TG + "/sendPhoto").respond(200, json={"ok": True, "result": {"message_id": 2}})
+    assert tick(store, tenant, clock=lambda: moment[0], client=client).published == 1 and media.call_count == 1
+
+
+def test_characterisation_a_slot_already_late_at_the_start_of_the_tick_is_missed(store, tenant, slot, now, client):
+    store.add_slot(slot)
+    late = now + timedelta(minutes=tenant.schedule.max_lateness_minutes, seconds=1)
+    assert tick(store, tenant, clock=lambda: late, client=client).missed == 1
     assert store.deliveries(tenant.slug) == []
 
 
@@ -438,20 +511,88 @@ def test_window_opening_while_the_slot_is_hashed_writes_no_fence(respx_mock, sto
     report = tick(store, tenant, clock=lambda: moment[0], client=client, factory=spy, emit=spy.lines.append)
     assert (report.blocked, report.published, report.failed, report.unknown) == (1, 0, 0, 0)
     assert provider.call_count == 0
-    assert store.deliveries(tenant.slug) == []  # a delivery written now would end `failed` and the tick would skip it
+    assert store.deliveries(tenant.slug) == []  # refused before the fence, not after it
     assert spy.lines == [f"blocked {slot.id}/{slot.channel_ids[0]}: shabbat_window"]
 
 
-def test_window_opening_during_a_request_gate_read_sends_nothing(respx_mock, store, tenant, slot, client, monkeypatch):
-    use_publisher(tenant, monkeypatch, "telegram")
+@pytest.mark.parametrize("publisher", ["telegram", "meta"])  # the outcome belongs to the scheduler, not to an adapter
+def test_window_opening_during_a_request_gate_read_sends_nothing(respx_mock, store, tenant, slot, client, monkeypatch, publisher):
+    use_publisher(tenant, monkeypatch, publisher)
     provider = respx_mock.route().respond(200, json={"ok": True, "result": {"message_id": 1}})
     moment, inside = planned_before_window(tenant, slot, store)
     # Quick until the fence is written: only the gate of the adapter's own request reads slowly.
     crossing_read(monkeypatch, moment, inside, "history", when=lambda s: bool(s.deliveries(tenant.slug)))
     report = tick(store, tenant, clock=lambda: moment[0], client=client)
-    assert report.failed == 1 and provider.call_count == 0
+    assert report.deferred == 1 and provider.call_count == 0
     [delivery] = store.deliveries(tenant.slug)
-    assert delivery.state == State.FAILED and "shabbat_window" in delivery.error
+    assert delivery.state == State.DEFERRED and "shabbat_window" in delivery.error
+    late = slot.at + timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+    assert tick(store, tenant, clock=lambda: late, client=client).missed == 1 and provider.call_count == 0
+
+
+def window_opens_during_the_download(respx_mock, store, tenant, slot, photo, monkeypatch, caption):
+    """Telegram refuses the photo by its URL 40 minutes before the window, and the window opens while the factory
+    downloads the file. Returns the clock, the window and the requests: the sends by URL, the uploads, the downloads."""
+    use_publisher(tenant, monkeypatch, "telegram")
+    tenant.schedule.max_lateness_minutes = 3000  # the slot is still in time after the window
+    monkeypatch.setattr("content_factory.publishers.base.socket.getaddrinfo",
+                        lambda host, port, **kwargs: [(2, 1, 6, "", ("93.184.215.14", port))])
+    before = window_start(tenant) - timedelta(minutes=40)
+    window = shabbat.check(before, tenant.shabbat_locations).window
+    moment, by_url, uploads, downloads = [before], [], [], []
+    store.add_asset(photo)
+    slot.at, slot.media_ids, slot.caption = before, [photo.id], caption
+    store.add_slot(slot)
+
+    def send(request):
+        if request.headers["Content-Type"].startswith("multipart/"):
+            uploads.append(request)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 7}})
+        by_url.append(request)
+        return httpx.Response(400, json={"ok": False, "error_code": 400,
+                                         "description": "Bad Request: failed to get HTTP URL content"})
+
+    def download(request):
+        downloads.append(request)
+        moment[0] = max(moment[0], window.start + timedelta(minutes=1))
+        return httpx.Response(200, content=b"x")
+    respx_mock.post(TG + "/sendPhoto").mock(side_effect=send)
+    respx_mock.get(host="93.184.215.14").mock(side_effect=download)
+    return moment, window, by_url, uploads, downloads
+
+
+def test_a_window_that_opens_during_the_download_defers_the_post_until_the_window_ends(
+        respx_mock, store, tenant, slot, photo, client, monkeypatch):
+    moment, window, by_url, uploads, downloads = window_opens_during_the_download(
+        respx_mock, store, tenant, slot, photo, monkeypatch, "short")
+    assert tick(store, tenant, clock=lambda: moment[0], client=client).deferred == 1
+    [delivery] = store.deliveries(tenant.slug)
+    assert delivery.state == State.DEFERRED and "shabbat_window" in delivery.error
+    blocked = store.db.execute("SELECT details FROM event_log WHERE event='publish_blocked' AND delivery_id=?",
+                               (delivery.id,)).fetchall()
+    assert len(blocked) == 1 and "shabbat_window" in blocked[0][0]
+    for inside in (window.start + timedelta(minutes=2), window.end - timedelta(minutes=1)):
+        moment[0] = inside
+        assert tick(store, tenant, clock=lambda: moment[0], client=client).blocked == 1
+    assert (len(by_url), len(downloads), len(uploads)) == (1, 1, 0)
+    moment[0] = window.end + timedelta(minutes=1)
+    assert tick(store, tenant, clock=lambda: moment[0], client=client).published == 1
+    tick(store, tenant, clock=lambda: moment[0], client=client)
+    assert (len(by_url), len(downloads), len(uploads)) == (2, 2, 1)
+    [delivery] = store.deliveries(tenant.slug)
+    assert delivery.state == State.PUBLISHED and delivery.attempts == 2
+
+
+def test_characterisation_a_window_that_opens_during_the_download_after_a_sent_text_ends_unknown(
+        respx_mock, store, tenant, slot, photo, client, monkeypatch):
+    moment, window, by_url, uploads, downloads = window_opens_during_the_download(
+        respx_mock, store, tenant, slot, photo, monkeypatch, "x" * 1025)
+    text = respx_mock.post(TG + "/sendMessage").respond(200, json={"ok": True, "result": {"message_id": 1}})
+    assert tick(store, tenant, clock=lambda: moment[0], client=client).unknown == 1
+    moment[0] = window.end + timedelta(minutes=1)
+    tick(store, tenant, clock=lambda: moment[0], client=client)
+    assert store.deliveries(tenant.slug)[0].state == State.UNKNOWN
+    assert (text.call_count, len(by_url), len(downloads), len(uploads)) == (1, 1, 1, 0)
 
 
 def accepted_postiz_delivery(store, tenant, slot, monkeypatch, at):

@@ -9,7 +9,7 @@ cron or a systemd timer) and checks six things:
               `max_tick_lag` (2 minutes, the plan's "silent for more than 2 minutes"), is not stuck, did not crash;
 * `slots`     no due slot of a channel the factory owns is blocked, missed or ended without a confirmed post;
 * `media`     only for `yourhelp-tgcamp` owned by the factory: the local files of its slots of the next 24 hours exist, can
-              be read and are not over the 50 MB Telegram takes;
+              be read and fit the limits of the Telegram publisher, one by one and together;
 * `guard_api` a fully signed probe of `POST /policy/admit` (`{"phase":"probe"}` under the `platform` key) is answered,
               signed back with the platform secret, and denied
               (an `allow` answer to the probe is a failure too: that would be a fail-open bug);
@@ -60,12 +60,13 @@ from .bot.outbox import FlushReport, Outbox
 from .bot.telegram_io import TelegramIO
 from .config import ShabbatLocation, Tenant
 from .models import SECRET_REF, ActivePublisher
+from .redact import redact
 from .storage import LockedError, Store, YOURHELP_TGCAMP, lock_is_held, migration_files, utc_text
 from .yourhelp_handoff import media_problems
 
 log = logging.getLogger(__name__)
 
-TICK_SERVICE = "tick"  # same value as scheduler.BEAT_SERVICE; not imported to keep the watchdog off the publish stack
+TICK_SERVICE = "tick"  # same value as scheduler.BEAT_SERVICE; not imported to keep the watchdog off the scheduler
 # The probe answers before `decide()` runs (no GuardEvent per minute), so the tables `decide()` and the tick need are
 # checked here instead; a half-migrated or damaged database must not look healthy because the probe is cheap.
 REQUIRED_TABLES = ("tenant", "channel", "slot", "slot_channel", "slot_asset", "slot_channel_content",
@@ -84,7 +85,6 @@ SLOTS_SHOWN = 10                   # slots named in one message, newest first
 # The parts of a stored reason that mean "Shabbat holds it", from `shabbat.Verdict.reasons` and `planner`. A window that
 # cannot be computed (`shabbat_unknown`) is a fault, not a hold.
 SHABBAT_HOLD = ("shabbat_window", "shabbat_deadline", "blackout: sunset_shabbat")
-BOT_TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")  # no stored reason holds one; a message to a person must not either way
 # What a person reads. Russian on purpose: the reader is Pavel. Details after it are short English facts from the check.
 LABEL = {"db": "база фабрики", "ticks": "tick планировщика", "slots": "отправка постов по плану", "media": "файлы постов канала табора", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
 CONSEQUENCE = {
@@ -158,7 +158,7 @@ class HealthConfig:
     policy_secret: str | None = field(default=None, repr=False)
     postiz_url: str | None = None
     max_tick_lag: timedelta = timedelta(seconds=120)
-    stuck_tick: timedelta = timedelta(minutes=10)
+    stuck_tick: timedelta = timedelta(minutes=31)  # over both timeouts of cf-yourhelp-tick.service
     probe_timeout_s: float = 5.0
     guard_digest_gap: timedelta = timedelta(minutes=15)
     alert_retries: int = 5
@@ -313,20 +313,24 @@ def _held(reason: str | None) -> bool:
 
 
 def _unsent(row: sqlite3.Row, tenant: Tenant, since: str) -> str | None:
-    """Why this due slot needs a person, None when it does not."""
+    """Why this due slot needs a person, None when it does not. Shabbat excuses a slot that waits and a slot that was missed
+    before its send began. A post the factory had begun to send is reported when it is lost, whatever stopped it."""
     if row["state"] in ("failed", "unknown"):
         # No record of that state: a person closed the delivery (`delivery_resolved`), or it is an imported legacy receipt.
-        if (row["ended_at"] or "") < since or (row["state"] == "failed" and _held(row["ended_error"])):
+        if (row["ended_at"] or "") < since:
             return None
         return f"{row['state']}, {row['ended_error'] or 'no reason recorded'}"
     if row["missed"]:
-        reason = row["reason"] or row["error"]
-        if (row["missed_at"] or "") < since or _held(reason):
+        if (row["missed_at"] or "") < since:
             return None
-        if reason is None:  # no tick looked at it in time; one that did would have recorded the hold
-            verdict = shabbat.check(datetime.fromisoformat(row["at"]), tenant.shabbat_locations)
-            if not verdict.allowed and not verdict.is_error:
+        reason = row["reason"] or row["error"]
+        if row["state"] is None:  # no delivery: the send never began
+            if _held(reason):
                 return None
+            if reason is None:  # no tick looked at it in time; one that did would have recorded the hold
+                verdict = shabbat.check(datetime.fromisoformat(row["at"]), tenant.shabbat_locations)
+                if not verdict.allowed and not verdict.is_error:
+                    return None
         return f"missed, {reason or 'no tick tried to send it in time'}"
     if row["fenced"]:
         return "waits for the recovery of its Postiz draft"
@@ -343,7 +347,7 @@ def check_slots(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
             if why is not None:
                 due = datetime.fromisoformat(row["at"]).strftime("%Y-%m-%d %H:%M")
                 problems.append(f"{tenant.slug}: slot {row['id']} of {due} UTC, channel {row['channel_id']}: "
-                                f"{BOT_TOKEN.sub('***', why)[:200]}")
+                                f"{redact(why)[:200]}")
                 subjects.append(f"{tenant.slug}/{row['id']}/{row['channel_id']}")
     if problems:
         rest = len(problems) - SLOTS_SHOWN

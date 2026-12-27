@@ -25,6 +25,7 @@ from .library.history import import_history
 from .library.import_manifest import import_manifest
 from .models import ActivePublisher, Asset, BotBinding, BotMode, Kind, Member, Role, Slot
 from .receipt_view import safe_receipt
+from .redact import redact
 from .scheduler import mirror_drafts as run_mirror_drafts, tick as run_tick
 from .shadow_evidence import EXPECTED_SKIPS, Capture, SNAPSHOT_NAMES, capture_yourhelp, covered_days, snapshot_paths
 from .shadow_match import match_days
@@ -580,7 +581,7 @@ def status(ctx: typer.Context, tenant: Annotated[str, typer.Option()]) -> None:
                     ids = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                     typer.echo(f"  {delivery.channel_id}: external_ids={ids}" + (f" (+{hidden} not shown)" if hidden else ""))
                 if delivery.error:
-                    typer.echo(f"  {delivery.channel_id}: {delivery.error}")
+                    typer.echo(f"  {delivery.channel_id}: {redact(delivery.error)}")
                 if delivery.next_attempt_at:
                     typer.echo(f"  next_attempt_at={delivery.next_attempt_at.isoformat()}")
 

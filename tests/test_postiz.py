@@ -68,6 +68,11 @@ def test_inline_publish_is_draft_update_then_status_promote(fake, client, delive
     assert delivery.external_ids["stage"] == "promoted" and delivery.state == State.ACCEPTED
 
 
+def test_characterisation_a_postiz_request_keeps_its_timeout(fake, client, delivery, slot, tenant, photo):
+    publish(client, delivery, slot, setup(slot, tenant, photo), [photo])
+    assert fake.calls and all(set(c.request.extensions["timeout"].values()) == {30} for c in fake.calls)
+
+
 def test_adapter_never_sends_a_workflow_starting_post_type(fake, client, delivery, slot, tenant):
     channel = setup(slot, tenant)
     adapter, _ = publish(client, delivery, slot, channel)

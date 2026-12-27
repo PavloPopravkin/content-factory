@@ -717,7 +717,7 @@ def test_last_gate_refusal_revokes_promotion(store, tenant, tmp_path, respx_mock
         nonlocal tick_at
         save(delivery, result)
         if result.external_ids.get("stage") == "promoting":
-            tick_at += timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+            tick_at += timedelta(days=3)  # Shabbat noon: lateness is judged by the start of the tick, Shabbat by the live clock
 
     monkeypatch.setattr(store, "checkpoint", checkpoint)
     assert tick(store, tenant, clock=lambda: tick_at, client=client).failed == 1
