@@ -28,8 +28,8 @@ PAGES = sorted((ADMIN / 'pages').glob('*.html'))
 PERSON_ATTRIBUTES = ('title', 'aria-label', 'alt', 'placeholder', 'data-label')
 HTML = {'accept': 'text/html'}
 LETTER = re.compile(r'[^\W\d_]')
-# Texts the core composes; `phrase` finds them by section, so no call site names their keys.
-PHRASES = ('http', 'approval_error', 'plan_rule', 'shabbat_reason')
+PHRASES = i18n.PHRASES
+SQL = re.compile(r'\b(SELECT|INSERT|UPDATE|DELETE|AND|ORDER BY)\b')
 
 
 def forms(entry):
@@ -129,10 +129,28 @@ def test_every_key_in_use_exists_and_every_key_is_used():
 @pytest.mark.parametrize('path', PAGES, ids=lambda path: path.name)
 def test_a_template_has_no_text_of_its_own(path):
     source = re.sub(r'\{#.*?#\}', '', path.read_text(encoding='utf-8'), flags=re.DOTALL)
-    # A capitalised literal inside an expression is a text too: {{ 'Yes' if ... }}.
-    assert not re.findall(r"'[A-Z][a-z][^']*'", source)
+    # A literal inside an expression is a text too: {{ 'Yes' if ... }}, {{ "none" if ... }}, {{ n ~ ' error' }}.
+    source = re.sub(r'data-value="[^"]*"', '', source)  # read by scripts/approve_via_admin.py, not by a person
+    literals = [a or b for tag in re.findall(r'\{\{.*?\}\}|\{%.*?%\}', source, flags=re.DOTALL)
+                for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", tag)]
+    assert not [text for text in literals if re.search(r'^[A-Z][a-z]|[A-Za-z] | [A-Za-z]', text)]
+    assert not re.findall(r"""\{\{-?\s*['"][A-Za-z]""", source)
     html = re.sub(r'\{%.*?%\}|\{\{.*?\}\}', '', source, flags=re.DOTALL)
     assert not [text for text in Visible(html).texts if LETTER.search(text)]
+
+
+@pytest.mark.parametrize('name', ['views.py', 'screens.py'])
+def test_a_screen_has_no_text_of_its_own(name):
+    tree = ast.parse((ADMIN / name).read_text(encoding='utf-8'))
+    skipped = set()  # documentation, exceptions and the log: a refusal is translated by its phrase, the log is ours
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Raise) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                or isinstance(node, ast.Call) and called(node) in {'warning', 'exception', 'error', 'info'}):
+            skipped |= {id(inner) for inner in ast.walk(node)}
+    own = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+           and id(node) not in skipped and re.search(r'[A-Za-z]{2,} [A-Za-z]{2,}', node.value) and not SQL.search(node.value)}
+    known = {text for entry in i18n.catalog('en').values() for text in forms(entry)}
+    assert own - known <= {'YourHelp autopost'}  # the name of the old pipeline
 
 
 def test_the_script_takes_its_texts_from_the_page():
@@ -161,12 +179,17 @@ def codes():
             if (isinstance(node, ast.Call) and called(node) in {'event', '_event'} and len(node.args) > 1
                     and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
                 yield 'event', node.args[1].value
+    for name in ('admission.py', 'guard_journal.py'):
+        for node in ast.walk(ast.parse((SOURCE / name).read_text(encoding='utf-8'))):
+            if (isinstance(node, ast.Call) and called(node) == 'append' and getattr(node.func.value, 'id', '') == 'reasons'
+                    and isinstance(node.args[0], ast.Constant)):
+                yield 'reason', node.args[0].value
 
 
 @pytest.mark.parametrize('language', LANGUAGES)
 def test_every_stored_code_has_a_word(language):
     found = set(codes())
-    assert ('event', 'slot_approved') in found
+    assert {('event', 'slot_approved'), ('reason', 'slot_changed')} <= found
     missing = {(group, code) for group, code in found if f'code.{group}.{code}' not in i18n.catalog(language)}
     assert not missing, sorted(missing)
 

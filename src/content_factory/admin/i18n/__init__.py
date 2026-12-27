@@ -15,6 +15,8 @@ from string import Formatter
 from ...bot.i18n import (DEFAULT_LANGUAGE, LANGUAGES, Entry, check_parity, format_message, normalize_language,
                          read_catalog)
 
+# Sections whose English texts are composed by the core; `phrase` finds them by section.
+PHRASES = ("http", "approval_error", "plan_rule", "shabbat_reason")
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
@@ -26,6 +28,8 @@ def catalog(language: str) -> Mapping[str, Entry]:
 
 def validate_catalogs() -> None:
     check_parity({language: catalog(language) for language in LANGUAGES})
+    for section in PHRASES:
+        _patterns(section)  # a text that cannot be a pattern stops the start, not the first refused request
 
 
 def t(language: str | None, key: str, /, **params: object) -> str:
