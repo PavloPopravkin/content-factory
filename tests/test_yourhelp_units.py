@@ -6,7 +6,7 @@ import re
 
 import pytest
 
-from content_factory import cli
+from content_factory import cli, shabbat
 from content_factory.health import HealthConfig
 from content_factory.publishers import telegram
 
@@ -48,11 +48,13 @@ def test_a_busy_tick_lock_is_the_only_failure_without_an_alert():
     assert "SuccessExitStatus" not in unit("cf-yourhelp-health.service")["Service"]
 
 
-def test_one_upload_fits_the_limit_of_the_tick_unit():
-    """A long text before the album, ffprobe, the wait for Telegram's answer. The rest is left for sending the bytes."""
+def test_the_longest_allowed_send_fits_the_tick_unit_twice_and_the_photo_lead_once():
+    """The refused URL, the download, 50 MiB at 2 Mbit/s, Telegram's answer and four text messages. The 240 s to spare are
+    for what the sum leaves out: ffprobe, DNS, the last chunk of a download."""
+    assert telegram.WORST_SEND_S == 30 + 120 + 210 + 300 + 4 * 30
     limit = int(unit("cf-yourhelp-tick.service")["Service"]["TimeoutStartSec"].removesuffix("s"))
-    text_message, ffprobe = 30, 10
-    assert limit - (text_message + ffprobe + telegram.UPLOAD_TIMEOUT) >= 120
+    assert limit >= 2 * telegram.WORST_SEND_S + 240
+    assert shabbat.LEAD_MIN["photo"] * 60 >= telegram.WORST_SEND_S
 
 
 def test_alert_unit_does_not_depend_on_the_factory_environment():

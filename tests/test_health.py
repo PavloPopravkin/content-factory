@@ -198,6 +198,28 @@ def test_unsendable_media_of_a_yourhelp_slot_alerts_a_day_ahead(tmp_path, tenant
     world.store.db.close()
 
 
+@pytest.mark.parametrize(("kind", "sizes", "reason"), [("photo", (11,), "over 10 MB"), ("video", (30, 30), "together over 50 MB")])
+def test_media_over_the_limits_of_the_publisher_alerts_a_day_ahead(tmp_path, tenant, client, respx_mock, kind, sizes, reason):
+    channel = tenant.channels[0]
+    tenant.slug, channel.id, channel.publisher = "yourhelp", "yourhelp-tgcamp", "telegram"
+    channel.active_publisher = ActivePublisher.FACTORY
+    world = build(tmp_path, tenant, client, respx_mock)
+    assets = []
+    for n, size in enumerate(sizes):
+        path = tmp_path / f"{n}.bin"
+        with path.open("wb") as sparse:
+            sparse.truncate(size * 1024 ** 2)
+        assets.append(Asset(tenant_slug="yourhelp", source=str(path), kind=kind))
+        world.store.add_asset(assets[-1])
+    slot = Slot(tenant_slug="yourhelp", at=WED + timedelta(hours=1), kind="post", channel_ids=[channel.id],
+                media_ids=[asset.id for asset in assets])
+    world.store.add_slot(slot)
+    world.beat()
+    media = by_name(world.run())["media"]
+    assert media.status is Status.FAIL and media.detail.endswith(f"{slot.id}: {reason}"), media
+    world.store.db.close()
+
+
 def test_the_probe_leaves_no_guard_event_and_is_never_an_allow(world):
     world.beat()
     for _ in range(3):
@@ -271,15 +293,15 @@ def test_a_tick_that_crashed_is_reported_with_its_class_name_only(world, monkeyp
 def test_a_tick_that_hangs_is_reported_only_after_its_own_limit(world):
     world.store.beat_start(world.tenant.slug, "tick", WED)   # started, never ended: running, or the process died
     with world.store.lock():                                 # a live process holds the tick lock: it is only slow
-        world.at(WED + 9 * MIN)
+        world.at(WED + 30 * MIN)
         assert statuses(world.run())["ticks"] == "ok"
-        world.at(WED + 11 * MIN)
-        assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+        world.at(WED + 32 * MIN)
+        assert "running or dead for 1920 s" in by_name(world.run())["ticks"].detail
 
 
 def test_a_tick_whose_process_died_is_caught_by_the_two_minute_rule(world):
     """A kill mid-tick leaves `finished_at` empty. The kernel drops the lock with the process, so the watchdog does not
-    wait out the ten minutes that a slow-but-alive tick is allowed."""
+    wait out the 31 minutes that a slow-but-alive tick is allowed."""
     with world.store.lock():
         pass                                                 # the lock file exists, and nobody holds it
     world.store.beat_start(world.tenant.slug, "tick", WED)
@@ -297,10 +319,10 @@ def test_a_tick_beat_without_a_lock_file_falls_back_to_the_slow_limit(world):
     world.store.beat_start(world.tenant.slug, "tick", WED)
     lock = world.store.path.with_suffix(world.store.path.suffix + ".lock")
     lock.unlink()
-    world.at(WED + 5 * MIN)
+    world.at(WED + 30 * MIN)
     assert statuses(world.run())["ticks"] == "ok"
-    world.at(WED + 11 * MIN)
-    assert "running or dead for 660 s" in by_name(world.run())["ticks"].detail
+    world.at(WED + 32 * MIN)
+    assert "running or dead for 1920 s" in by_name(world.run())["ticks"].detail
 
 
 def test_a_heartbeat_from_the_future_does_not_hide_a_dead_tick(world):
@@ -368,6 +390,16 @@ def test_a_tick_without_the_token_alarms_at_once_and_recovers_when_the_post_leav
     assert minute(live, WED + 4 * MIN).status is Status.OK
     assert len(live.io.sent) == 2 and "новых сбоев нет" in live.texts()[1]
     assert FAKE_TOKEN not in " ".join(live.texts())
+
+
+def test_a_post_the_publisher_cannot_take_alarms_with_its_reason_and_nothing_is_sent(live, respx_mock):
+    send = respx_mock.post(SEND).respond(200, json={"ok": True, "result": {"message_id": 1}})
+    slot = Slot(id="slot-a", tenant_slug=live.tenant.slug, at=WED, kind="post", channel_ids=[live.tenant.channels[0].id],
+                caption="x" * 16385)
+    live.store.add_slot(slot)
+    result = minute(live, WED)
+    assert result.status is Status.FAIL and "slot-a" in result.detail and "Telegram text is over 16384 characters" in result.detail
+    assert live.store.deliveries(slot.tenant_slug) == [] and send.call_count == 0
 
 
 def test_a_policy_block_of_a_due_slot_alarms_with_its_reason_and_a_future_slot_does_not(live):

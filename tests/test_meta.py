@@ -148,6 +148,12 @@ def test_timeout_is_unknown(respx_mock, client, delivery, slot, tenant, photo, n
         adapter(client).publish(delivery, slot, channel, [photo])
 
 
+def test_characterisation_a_meta_request_keeps_its_timeout(respx_mock, client, delivery, slot, tenant):
+    feed = respx_mock.post(BASE + "/account/feed").respond(200, json={"id": "p1"})
+    adapter(client).publish(delivery, slot, setup(slot, tenant), [])
+    assert set(feed.calls[0].request.extensions["timeout"].values()) == {30}
+
+
 def test_meta_4xx_typed_error(respx_mock, client, delivery, slot, tenant):
     channel = setup(slot, tenant)
     respx_mock.post(BASE + "/account/feed").respond(403, json={"error": {"code": 190}})

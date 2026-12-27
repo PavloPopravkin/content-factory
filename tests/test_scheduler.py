@@ -5,7 +5,7 @@ import pytest
 
 from content_factory import shabbat
 from content_factory.config import WeeklyBlackout
-from content_factory.models import Kind, Result, State
+from content_factory.models import ChannelContent, Kind, Result, State
 from content_factory.publishers.dry import DryPublisher
 from content_factory.scheduler import publisher_for, tick
 from content_factory.storage import LockedError, Store
@@ -216,6 +216,79 @@ def test_missing_secret_preflight_no_fence(store, tenant, slot, now, client, mon
     monkeypatch.delenv(tenant.channels[0].secret_ref, raising=False)
     store.add_slot(slot)
     assert tick(store, tenant, clock=lambda: now, client=client).failed == 1
+    assert store.deliveries(tenant.slug) == []
+
+
+MB = 1024 ** 2
+
+
+@pytest.mark.parametrize("caption,sizes,why", [
+    ("x" * 16385, [], "text is over 16384 characters"),
+    ("", [], "message is empty"),
+    ("Hello", [1] * 11, "album requires 2-10 items"),
+    ("Hello", [10 * MB + 1], "photo is over 10 MB"),
+    ("Hello", [9 * MB] * 6, "together over 50 MB"),
+], ids=["text", "empty", "album", "photo", "together"])
+def test_a_post_telegram_cannot_take_stops_before_the_fence_and_leaves_once_it_is_fixed(
+        respx_mock, store, tenant, slot, photo, now, client, monkeypatch, tmp_path, caption, sizes, why):
+    telegram(tenant, monkeypatch)
+    provider = respx_mock.route(host="api.telegram.org").respond(200, json={"ok": True, "result": {"message_id": 1}})
+    store.add_asset(photo)
+    for n, size in enumerate(sizes):
+        path = tmp_path / f"{n}.jpg"
+        with path.open("wb") as sparse:
+            sparse.truncate(size)
+        asset = photo.model_copy(update={"id": f"file-{n}", "source": str(path)})
+        store.add_asset(asset)
+        slot.media_ids.append(asset.id)
+    slot.caption = caption
+    store.add_slot(slot)
+    for _ in range(2):  # a refusal before the fence is asked again by every tick
+        assert tick(store, tenant, clock=lambda: now, client=client).failed == 1
+    assert store.deliveries(tenant.slug) == [] and provider.call_count == 0
+    events = store.db.execute("SELECT details FROM event_log WHERE event='preflight_failed' AND slot_id=?", (slot.id,)).fetchall()
+    assert len(events) == 2 and all(why in row[0] for row in events)
+    store.revise(tenant.slug, slot.id, caption="Hello", at=now, channel_content={
+        slot.channel_ids[0]: ChannelContent(media_ids=[photo.id])})
+    assert tick(store, tenant, clock=lambda: now, client=client).published == 1 and provider.call_count == 1
+
+
+def test_a_long_send_does_not_make_the_next_slot_missed(respx_mock, store, tenant, slot, now, client, monkeypatch):
+    telegram(tenant, monkeypatch)
+    moment = [now]
+    slot.at = now - timedelta(minutes=1)  # sent first
+    neighbour = slot.model_copy(update={"id": "neighbour", "at": now, "caption": "Second"})
+    store.add_slot(slot)
+    store.add_slot(neighbour)
+
+    def response(request):
+        moment[0] += timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+    send = respx_mock.post(TG + "/sendMessage").mock(side_effect=response)
+    report = tick(store, tenant, clock=lambda: moment[0], client=client)
+    assert (report.published, report.missed, send.call_count) == (2, 0, 2)
+    assert not store.get_slot(tenant.slug, neighbour.id).missed
+
+
+def test_a_slot_in_time_at_the_start_of_the_tick_is_sent_whole(respx_mock, store, tenant, slot, photo, now, client, monkeypatch):
+    telegram(tenant, monkeypatch)
+    moment = [now]
+    store.add_asset(photo)
+    slot.media_ids, slot.caption = [photo.id], "x" * 1025
+    store.add_slot(slot)
+
+    def response(request):  # the text outlasts the lateness of its own slot
+        moment[0] += timedelta(minutes=tenant.schedule.max_lateness_minutes + 1)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+    respx_mock.post(TG + "/sendMessage").mock(side_effect=response)
+    media = respx_mock.post(TG + "/sendPhoto").respond(200, json={"ok": True, "result": {"message_id": 2}})
+    assert tick(store, tenant, clock=lambda: moment[0], client=client).published == 1 and media.call_count == 1
+
+
+def test_characterisation_a_slot_already_late_at_the_start_of_the_tick_is_missed(store, tenant, slot, now, client):
+    store.add_slot(slot)
+    late = now + timedelta(minutes=tenant.schedule.max_lateness_minutes, seconds=1)
+    assert tick(store, tenant, clock=lambda: late, client=client).missed == 1
     assert store.deliveries(tenant.slug) == []
 
 

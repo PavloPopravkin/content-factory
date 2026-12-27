@@ -357,6 +357,61 @@ def test_characterisation_a_public_address_of_each_kind_passes(dns, address):
     assert public_address("media.test", 443) == address
 
 
+# --- the size of one post -------------------------------------------------------------------------------------------
+
+MB = 1024 ** 2
+
+
+def sparse(folder, asset, *sizes):
+    """Local copies of this asset with these sizes."""
+    copies = []
+    for n, size in enumerate(sizes):
+        path = folder / f"{asset.kind}-{n}{'.mp4' if asset.kind == 'video' else '.jpg'}"
+        with path.open("wb") as file:
+            file.truncate(size)
+        copies.append(asset.model_copy(update={"id": path.stem, "source": str(path)}))
+    return copies
+
+
+@pytest.mark.parametrize("photos,videos,text,why", [
+    ((10 * MB + 1,), (), 5, "photo is over 10 MB"),
+    ((), (50 * MB + 1,), 5, "video is over 50 MB"),
+    ((5 * MB + 1,), (45 * MB,), 5, "together over 50 MB"),
+    ((), (), 16385, "text is over 16384 characters"),
+])
+def test_publish_refuses_a_post_over_the_limits_before_its_first_request(
+        respx_mock, client, delivery, slot, tenant, photo, video, tmp_path, photos, videos, text, why):
+    provider = respx_mock.route(host="api.telegram.org").respond(200, json={"ok": True, "result": {"message_id": 1}})
+    media = [*sparse(tmp_path, photo, *photos), *sparse(tmp_path, video, *videos)]
+    slot.caption = "x" * text
+    with pytest.raises(PublishRejected, match=why):
+        TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, *media), media)
+    assert provider.call_count == 0
+
+
+def test_characterisation_a_post_exactly_at_the_limits_is_sent(respx_mock, client, delivery, slot, tenant, photo, video, tmp_path):
+    media = [*sparse(tmp_path, photo, 10 * MB), *sparse(tmp_path, video, 40 * MB)]
+    slot.caption = "x" * 16384
+    text = respx_mock.post(BASE + "/sendMessage").respond(200, json={"ok": True, "result": {"message_id": 1}})
+    album = respx_mock.post(BASE + "/sendMediaGroup").respond(200, json={"ok": True, "result": [{"message_id": 2}, {"message_id": 3}]})
+    result = TelegramPublisher(client, "test-token", "chat").publish(delivery, slot, setup(slot, tenant, *media), media)
+    assert result.state == State.PUBLISHED and (text.call_count, album.call_count) == (4, 1)
+
+
+@pytest.mark.parametrize("local", [False, True], ids=["two URLs", "a local file and a URL"])
+def test_downloads_that_make_the_post_too_large_are_not_uploaded(respx_mock, client, delivery, slot, tenant, photo, dns,
+                                                                 monkeypatch, tmp_path, local):
+    monkeypatch.setattr("content_factory.publishers.telegram.POST_BYTES", 10, raising=False)
+    first = sparse(tmp_path, photo, 6)[0] if local else photo.model_copy(update={"id": "first"})
+    album = attempts(respx_mock.post(BASE + "/sendMediaGroup"), (400, REFUSED),
+                     (200, {"ok": True, "result": [{"message_id": 1}, {"message_id": 2}]}))
+    respx_mock.get(host=PUBLIC).respond(200, content=b"x" * 6)
+    with pytest.raises(PublishRejected, match="could not take the file by its URL; .* together over"):
+        TelegramPublisher(client, "test-token", "chat").publish(
+            delivery, slot, setup(slot, tenant, first, photo), [first, photo])
+    assert album.call_count == 1
+
+
 def test_gate_before_every_call(respx_mock, client, delivery, slot, tenant, photo):
     slot.caption = "x" * 1025
     checkpoints = []

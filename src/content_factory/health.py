@@ -9,7 +9,7 @@ cron or a systemd timer) and checks six things:
               `max_tick_lag` (2 minutes, the plan's "silent for more than 2 minutes"), is not stuck, did not crash;
 * `slots`     no due slot of a channel the factory owns is blocked, missed or ended without a confirmed post;
 * `media`     only for `yourhelp-tgcamp` owned by the factory: the local files of its slots of the next 24 hours exist, can
-              be read and are not over the 50 MB Telegram takes;
+              be read and fit the limits of the Telegram publisher, one by one and together;
 * `guard_api` a fully signed probe of `POST /policy/admit` (`{"phase":"probe"}` under the `platform` key) is answered,
               signed back with the platform secret, and denied
               (an `allow` answer to the probe is a failure too: that would be a fail-open bug);
@@ -66,7 +66,7 @@ from .yourhelp_handoff import media_problems
 
 log = logging.getLogger(__name__)
 
-TICK_SERVICE = "tick"  # same value as scheduler.BEAT_SERVICE; not imported to keep the watchdog off the publish stack
+TICK_SERVICE = "tick"  # same value as scheduler.BEAT_SERVICE; not imported to keep the watchdog off the scheduler
 # The probe answers before `decide()` runs (no GuardEvent per minute), so the tables `decide()` and the tick need are
 # checked here instead; a half-migrated or damaged database must not look healthy because the probe is cheap.
 REQUIRED_TABLES = ("tenant", "channel", "slot", "slot_channel", "slot_asset", "slot_channel_content",
@@ -158,7 +158,7 @@ class HealthConfig:
     policy_secret: str | None = field(default=None, repr=False)
     postiz_url: str | None = None
     max_tick_lag: timedelta = timedelta(seconds=120)
-    stuck_tick: timedelta = timedelta(minutes=10)
+    stuck_tick: timedelta = timedelta(minutes=31)  # over both timeouts of cf-yourhelp-tick.service
     probe_timeout_s: float = 5.0
     guard_digest_gap: timedelta = timedelta(minutes=15)
     alert_retries: int = 5

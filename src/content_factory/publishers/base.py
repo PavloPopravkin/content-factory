@@ -20,6 +20,7 @@ from ..models import Asset, Delivery, Part, Result, Slot, State
 from ..redact import redact
 
 MAX_REDIRECTS = 3
+REQUEST_TIMEOUT = 30.0  # seconds, a request that uploads no file
 # IPv6 networks whose last 32 bits are an IPv4 address: compatible (deprecated), mapped, translated (SIIT), NAT64.
 EMBEDS_IPV4 = tuple(map(ipaddress.IPv6Network, ("::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96")))
 NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -52,6 +53,8 @@ class UnsupportedOperation(PublisherError):
 
 
 class Publisher(Protocol):
+    def preflight(self, slot: Slot, channel: Channel, media: list[Asset]) -> None:
+        """Refuse a post this provider cannot take (`PublishRejected`). Called before the delivery fence, sends nothing."""
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result: ...
     def reconcile(self, delivery: Delivery) -> Result: ...
     def delete(self, part: Part) -> None: ...
@@ -66,6 +69,9 @@ class HttpPublisher:
         self.gate = gate
         self.checkpoint = checkpoint
 
+    def preflight(self, slot: Slot, channel: Channel, media: list[Asset]) -> None:
+        pass
+
     def rejected(self, what: str, why: object) -> PublishRejected:
         """A refusal with the provider's own words. They enter the factory only here, masked first and then cut: half a
         token would not be recognised."""
@@ -73,7 +79,7 @@ class HttpPublisher:
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
         self.gate()
-        kwargs.setdefault("timeout", 30.0)
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
         try:
             response = self.client.request(method, url, **kwargs)
         except httpx.RequestError as exc:
@@ -130,7 +136,7 @@ class HttpPublisher:
                     raise PublishRejected("media download needs an https URL without credentials")
                 host = hop.raw_host.decode("ascii")
                 request = self.client.build_request(
-                    "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=30.0,
+                    "GET", hop.copy_with(host=public_address(host, hop.port or 443)), timeout=REQUEST_TIMEOUT,
                     headers={"Host": hop.netloc.decode("ascii"), "Accept-Encoding": "identity"},
                     extensions={"sni_hostname": host})
                 response = self.client.send(request, stream=True, follow_redirects=False)

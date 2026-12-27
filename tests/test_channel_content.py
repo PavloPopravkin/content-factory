@@ -212,7 +212,7 @@ def test_the_send_gate_stops_when_the_channels_text_changed_during_submission(st
             gate()
             published.append(channel.id)
             return Result(state="published")
-        return SimpleNamespace(publish=publish)
+        return SimpleNamespace(preflight=lambda *args: None, publish=publish)
 
     tick(store, tenant, clock=lambda: now, client=client, factory=factory)
     assert published == []

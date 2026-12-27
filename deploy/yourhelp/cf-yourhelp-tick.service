@@ -13,7 +13,8 @@ EnvironmentFile=/secure/automation/content-factory/yourhelp/tick.env
 ExecStartPre=/usr/bin/mountpoint -q /secure
 ExecStart=/usr/bin/env ${CF_BIN} tick --tenant yourhelp
 # A killed send becomes `unknown` on the next tick and is never repeated.
-TimeoutStartSec=480s
+# Two of the longest allowed sends (`telegram.WORST_SEND_S`) and 240 s to spare.
+TimeoutStartSec=1800s
 TimeoutStopSec=20s
 # Another process holds the database lock; the next minute tries again. The watchdog reports a lock that stays busy.
 SuccessExitStatus=75

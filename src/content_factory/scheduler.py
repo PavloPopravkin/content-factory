@@ -152,6 +152,10 @@ def _sync_draft(store: Store, adapter: PostizPublisher, slot: Slot, channel: Cha
         raise
 
 
+def _late(slot: Slot, tenant: Tenant, at: datetime) -> bool:
+    return at - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes)
+
+
 def mirror_drafts(store: Store, tenant: Tenant, *, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                   factory: Factory = publisher_for, client: httpx.Client | None = None,
                   emit: Callable[[str], None] = lambda text: None) -> MirrorReport:
@@ -230,7 +234,7 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
                     configs[slug] = Tenant.model_validate(data)
                 owner = configs[slug]
                 due = store.get_slot(slug, slot_id)
-                if now - due.at > timedelta(minutes=owner.schedule.max_lateness_minutes):
+                if _late(due, owner, now):
                     continue
                 channel = owner.channel(channel_id)
                 credential_ref = channel.secret_ref
@@ -462,6 +466,9 @@ def _repair_terminal_postiz_deliveries(store: Store, tenant_slug: str) -> None:
 
 def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: Factory,
           client: httpx.Client, emit: Callable[[str], None], wire: Callable[[Publisher], None]) -> TickReport:
+    # Lateness is judged by the start of the tick: a slot in time now is sent in this tick, however long the sends before
+    # it take. Shabbat is always asked on the live clock.
+    at = clock()
     report = TickReport()
     slug, managed = YOURHELP_TGCAMP
     if (slug == tenant.slug and any(c.id == managed and c.publisher == "dry" for c in tenant.channels)
@@ -511,7 +518,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                  and store.slot_in_publisher_window(slot, c)]
         deliveries = {d.channel_id: d for d in store.deliveries(tenant.slug, slot.id)}
         pending = [c for c in owned if c not in deliveries or deliveries[c].state == State.DEFERRED]
-        if pending and clock() - slot.at > timedelta(minutes=tenant.schedule.max_lateness_minutes):
+        if pending and _late(slot, tenant, at):
             store.miss(slot)
             report.missed += 1
             emit(f"missed {slot.id}: maximum lateness exceeded")
@@ -543,7 +550,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 media = store.media(fresh.for_channel(channel_id))
                 history = store.history(tenant.slug)
                 attempts = store.channel_attempts(tenant.slug)
-                late = clock() - fresh.at > timedelta(minutes=tenant.schedule.max_lateness_minutes)
+                late = _late(fresh, tenant, at)
                 violations = admit(fresh.model_copy(update={"at": clock(), "channel_ids": [channel_id]}), tenant,
                                    history, channel_attempts=attempts)
                 # LAST step, after every read, hash and history load above: a read that outlasts the opening of the
@@ -592,6 +599,7 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                         ref = _draft_ref(row)
                         adapter.lookup_draft = lambda slot, channel: ref
                         _wire_draft_update(store, adapter, key)
+                adapter.preflight(slot, channel, media)
                 # LAST step before the fence: the hash, the adapter and the draft lookup above took time, and a
                 # delivery written after the window opened would only be stopped at its first request.
                 send_gate()

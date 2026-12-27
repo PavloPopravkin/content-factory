@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 import json
+import math
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -10,20 +11,49 @@ import httpx
 
 from ..config import Channel
 from ..models import Asset, Delivery, Part, Result, Slot, State
-from .base import HttpPublisher, PublishRejected, UnknownResult, media_file, validate_context, video_metadata
+from .base import (REQUEST_TIMEOUT, HttpPublisher, PublishRejected, UnknownResult, media_file, validate_context,
+                   video_metadata)
 
-UPLOAD_TIMEOUT = 300.0  # seconds; Telegram answers after it has processed the file. The tick unit allows 480 s in all
+UPLOAD_TIMEOUT = 300.0  # seconds; Telegram answers after it has processed the file
 DOWNLOAD_TIMEOUT = 120.0  # seconds for all files of one post
 # Telegram answered 400 because it could not take a file by its URL: nothing was posted, and an upload may still pass.
 URL_REFUSED = re.compile(r"(?:provider HTTP|Telegram error) 400: .*(?:failed to get HTTP URL content"
                          r"|wrong file identifier/HTTP URL specified|wrong type of the web page content"
                          r"|WEBPAGE_[A-Z_]+|EXTERNAL_URL_INVALID)", re.IGNORECASE | re.DOTALL)
 UPLOAD_LIMIT = {"photo": 10 * 1024 ** 2, "video": 50 * 1024 ** 2}  # bytes, Bot API multipart
+POST_BYTES = 50 * 1024 ** 2  # all uploaded files of one post
+TEXT_LIMIT, TEXT_PARTS = 4096, 4  # characters in one message, messages in one post
+UPLOAD_SPEED = 2_000_000 / 8  # bytes per second, the slowest link a send is planned for
+# Seconds of the longest allowed send: the refused URL, the download, the bytes, Telegram's answer, the text messages.
+# The limits of the tick unit and of the watchdog stand on it (tests/test_yourhelp_units.py).
+WORST_SEND_S = math.ceil(REQUEST_TIMEOUT + DOWNLOAD_TIMEOUT + POST_BYTES / UPLOAD_SPEED + UPLOAD_TIMEOUT
+                         + TEXT_PARTS * REQUEST_TIMEOUT)
 SUFFIXES = {"photo": (".jpg", ".jpeg", ".png", ".webp"), "video": (".mp4", ".mov", ".m4v")}  # the first is the default
 
 
 def _is_url(asset: Asset) -> bool:
     return asset.source.startswith(("http://", "https://"))
+
+
+def _kind(asset: Asset) -> str:
+    return "video" if asset.kind == "video" else "photo"
+
+
+def _check_files(media: list[Asset]) -> None:
+    """The local files exist and fit the limits, one by one and together. A URL has no size until it is downloaded."""
+    total = 0
+    for asset in media:
+        if _is_url(asset):
+            continue
+        path, limit = Path(asset.source), UPLOAD_LIMIT[_kind(asset)]
+        if not path.is_file():
+            raise PublishRejected("Telegram media file does not exist")
+        size = path.stat().st_size
+        if size > limit:
+            raise PublishRejected(f"Telegram {_kind(asset)} is over {limit // 1024 ** 2} MB")
+        total += size
+    if total > POST_BYTES:
+        raise PublishRejected(f"Telegram files of one post are together over {POST_BYTES // 1024 ** 2} MB")
 
 
 class UrlRefused(PublishRejected):
@@ -74,7 +104,7 @@ class TelegramPublisher(HttpPublisher):
                 name = f"media{i}"
                 attachments[name] = media_file(stack, asset)
                 source = f"attach://{name}"
-            item = {"type": "video" if asset.kind == "video" else "photo", "media": source}
+            item = {"type": _kind(asset), "media": source}
             if asset.kind == "video":
                 item.update(video_metadata(asset))
                 item["supports_streaming"] = True
@@ -102,36 +132,38 @@ class TelegramPublisher(HttpPublisher):
         """The same media with every URL fetched into a temporary directory that `stack` removes."""
         folder = Path(stack.enter_context(TemporaryDirectory(prefix="cf-telegram-")))
         deadline = time.monotonic() + DOWNLOAD_TIMEOUT
-        local = []
+        local = list(media)
         for i, asset in enumerate(media):
             if _is_url(asset):
-                kind = "video" if asset.kind == "video" else "photo"
+                kind = _kind(asset)
                 suffix = Path(httpx.URL(asset.source).path).suffix.lower()
                 path = folder / f"media{i}{suffix if suffix in SUFFIXES[kind] else SUFFIXES[kind][0]}"
                 self.download(asset.source, path, limit=UPLOAD_LIMIT[kind], deadline=deadline)
-                asset = asset.model_copy(update={"source": str(path)})
-            local.append(asset)
+                local[i] = asset.model_copy(update={"source": str(path)})
+                _check_files(local)  # this size is known only now
         return local
 
-    def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
-        validate_context(delivery, slot, channel, media)
+    def preflight(self, slot: Slot, channel: Channel, media: list[Asset]) -> None:
         if len(media) > 10:
             raise PublishRejected("Telegram album requires 2-10 items")
-        # Validate files before sending a separate long caption.
-        for asset in media:
-            if not asset.source.startswith(("http://", "https://")):
-                if not Path(asset.source).is_file():
-                    raise PublishRejected("Telegram media file does not exist")
+        caption = slot.for_channel(channel.id).caption
+        if not media and not caption.strip():
+            raise PublishRejected("Telegram message is empty")
+        if len(caption) > TEXT_PARTS * TEXT_LIMIT:
+            raise PublishRejected(f"Telegram text is over {TEXT_PARTS * TEXT_LIMIT} characters")
+        _check_files(media)
+
+    def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
+        self.preflight(slot, channel, media)
+        validate_context(delivery, slot, channel, media)
         parts = []
         caption = slot.for_channel(channel.id).caption
         if not media or len(caption) > 1024:
-            # Plain text avoids entity parsing ambiguity; Telegram limits messages to 4096 characters.
-            for start in range(0, len(caption), 4096):
-                result = self._call("sendMessage", json={"chat_id": self.chat_id, "text": caption[start:start + 4096]})
+            # Plain text avoids entity parsing ambiguity; Telegram limits the length of a message.
+            for start in range(0, len(caption), TEXT_LIMIT):
+                result = self._call("sendMessage", json={"chat_id": self.chat_id, "text": caption[start:start + TEXT_LIMIT]})
                 parts.extend(self._messages(delivery, result, "message"))
             if not media:
-                if not caption:
-                    raise PublishRejected("Telegram message is empty")
                 return self.save(delivery, state=State.PUBLISHED, ids=delivery.external_ids, parts=parts)
             caption = ""
         with ExitStack() as stack:
