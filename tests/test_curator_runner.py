@@ -574,7 +574,8 @@ def test_a_slot_in_the_shabbat_window_is_rejected_even_without_a_blackout_rule(m
 
 
 def test_a_commerce_style_tenant_cannot_run_without_a_facts_policy(make, store, tenant, tmp_path):
-    wwg = tenant.model_copy(update={"slug": "wwg", "facts_ref": "facts.json", "facts_version": "v1"})
+    wwg = tenant.model_copy(update={"slug": "wwg", "facts_ref": "facts.json", "facts_version": "v1",
+                                    "languages": tenant.languages.model_copy(update={"content": ["en"]})})
     store.register(wwg)
     with pytest.raises(CuratorConfigError, match="facts"):
         make(emit(tmp_path, out()), tn=wwg)
@@ -585,7 +586,8 @@ def test_a_commerce_style_tenant_cannot_run_without_a_facts_policy(make, store, 
 
 
 def test_free_prose_with_a_number_or_guarantee_never_becomes_a_slot(make, store, tenant, photos, tmp_path):
-    wwg = tenant.model_copy(update={"slug": "wwg", "facts_ref": "facts.json", "facts_version": "v1"})
+    wwg = tenant.model_copy(update={"slug": "wwg", "facts_ref": "facts.json", "facts_version": "v1",
+                                    "languages": tenant.languages.model_copy(update={"content": ["en"]})})
     store.register(wwg)
     asset = Asset(tenant_slug="wwg", source=photos[0].source, kind="photo")
     store.add_asset(asset)
@@ -1125,7 +1127,8 @@ def wwg_tenant(store, tenant, tmp_path, photos, **channel):
     """A commerce-shaped tenant on the demo channels with the sample facts file and its policy."""
     channels = [tenant.channels[0].model_copy(update=channel)] if channel else tenant.channels
     wwg = tenant.model_copy(update={"slug": "wwg", "facts_ref": "facts.json", "facts_version": "v1",
-                                    "channels": channels})
+                                    "channels": channels,
+                                    "languages": tenant.languages.model_copy(update={"content": ["en"]})})
     store.register(wwg)
     assets = []
     for photo in photos:
