@@ -22,6 +22,7 @@ from ..importers.common import IMPORT_RUN_EVENT
 from ..library import catalog
 from ..models import Asset, AssetOrigin, Role, Slot, State
 from ..storage import Store, utc_text
+from . import i18n
 from .auth import Session
 
 PAGE_SIZE = 50
@@ -33,8 +34,6 @@ IMG_HOSTS_ENV = "CF_ADMIN_IMG_HOSTS"
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HTTPS_ORIGIN = re.compile(rf"https://(?:{_LABEL}\.)*{_LABEL}(?::[0-9]{{1,5}})?")
 THUMBS_SHOWN = 3
-# Words the owner reads on a card. "not required" is never shown: a tenant without approval has no approval chip.
-APPROVAL_LABELS = {"awaiting": "awaiting approval", "approved": "approved", "stale": "re-approval needed"}
 LEGACY_SOURCES = {"legacy_yourhelp": "YourHelp autopost", "legacy_autopost": "autopost"}
 
 
@@ -101,7 +100,7 @@ def image_origins(value: str | Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(origins))
 
 
-def thumbnails(slot_id: str, media: list[dict[str, Any]], img_hosts: tuple[str, ...]) -> dict[str, Any]:
+def thumbnails(slot_id: str, media: list[dict[str, Any]], img_hosts: tuple[str, ...], lang: str) -> dict[str, Any]:
     """Small tiles for a slot card. A photo becomes an <img> when the media route serves its file or when it is at an
     allowlisted https origin (the browser loads it, the server never does); a video, a missing file or any other URL
     is a plain tile of its kind, never a broken image."""
@@ -114,7 +113,7 @@ def thumbnails(slot_id: str, media: list[dict[str, Any]], img_hosts: tuple[str, 
 
     items = [{"kind": row["kind"], "image_url": image_url(row)} for row in media]
     counts = Counter(row["kind"] for row in media)
-    label = ", ".join(f"{n} {kind}{'' if n == 1 else 's'}" for kind, n in sorted(counts.items()))
+    label = ", ".join(i18n.t(lang, f"media.{kind}", n=n) for kind, n in sorted(counts.items()))
     return {"tiles": items[:THUMBS_SHOWN], "more": max(0, len(items) - THUMBS_SHOWN), "label": label}
 
 
@@ -148,7 +147,14 @@ def tenant_data(store: Store, slug: str) -> dict[str, Any]:
         error = str(exc)
     summary = TenantSummary(slug, row["name"], raw.get("kind", "unknown"), raw.get("timezone", "UTC"),
                             raw.get("languages", {}).get("ops", "en"))
-    return {"summary": summary, "config": raw, "error": error}
+    # `lang` is the language of every page of this tenant; a value without a catalog, or none, is English.
+    ops = summary.ops_language
+    return {"summary": summary, "config": raw, "error": error,
+            "lang": i18n.normalize_language(ops if isinstance(ops, str) else None)}
+
+
+def language(data: dict[str, Any] | None) -> str:
+    return data["lang"] if data else i18n.DEFAULT_LANGUAGE
 
 
 def zone(data: dict[str, Any] | None) -> ZoneInfo:
@@ -163,10 +169,10 @@ def verdict(at: datetime, data: dict[str, Any] | None, media: str | None = None)
         if data and data["error"]:
             raise ValueError(data["error"])
         result = shabbat.check(at, data["config"]["shabbat_locations"] if data else (), media=media)
-        return {"allowed": result.allowed, "code": result.code.value, "reason": result.reason,
-                "resume_at": result.resume_at}
+        return {"allowed": result.allowed, "code": result.code.value, "resume_at": result.resume_at,
+                "reason": i18n.shabbat_reason(language(data), result.reason)}
     except Exception as exc:
-        return {"allowed": False, "code": "error", "reason": str(exc), "resume_at": None}
+        return {"allowed": False, "code": "error", "reason": i18n.shabbat_reason(language(data), str(exc)), "resume_at": None}
 
 
 def banner(now: datetime, data: dict[str, Any] | None) -> ShabbatBanner | None:
@@ -177,25 +183,16 @@ def banner(now: datetime, data: dict[str, Any] | None) -> ShabbatBanner | None:
     return ShabbatBanner(kind, result["reason"], result["resume_at"])
 
 
-def actor_name(store: Store, slug: str, actor: str) -> str:
+def actor_name(store: Store, slug: str, actor: str, lang: str) -> str:
     if actor.startswith("tg:") and actor[3:].isdigit():
         member = store.member_by_tg(slug, int(actor[3:]))
         if member:
             return member.display_name
-    return f"{actor} (no member)"
+    return i18n.t(lang, "common.no_member", actor=actor)
 
 
-def approver_rows(store: Store, slug: str) -> list[dict[str, Any]]:
-    return [{"actor": actor, "name": actor_name(store, slug, actor)} for actor in store.approvers(slug)]
-
-
-def human_size(size: int | None) -> str:
-    if size is None:
-        return "unknown"
-    for power, suffix in ((3, "GiB"), (2, "MiB"), (1, "KiB")):
-        if size >= 1024 ** power:
-            return f"{size / 1024 ** power:.1f} {suffix}"
-    return f"{size} B"
+def approver_rows(store: Store, slug: str, lang: str) -> list[dict[str, Any]]:
+    return [{"actor": actor, "name": actor_name(store, slug, actor, lang)} for actor in store.approvers(slug)]
 
 
 def preview_type(asset: Asset) -> str | None:
@@ -213,8 +210,7 @@ def asset_row(asset: Asset) -> dict[str, Any]:
 
     post = asset.meta.get("post")
     post = post if isinstance(post, dict) else {}
-    human = human_size(asset.size)
-    return {"id": asset.id, "kind": asset.kind, "origin": asset.origin or "unspecified", "size": human,
+    return {"id": asset.id, "kind": asset.kind, "origin": asset.origin or "unspecified", "size": asset.size,
             "width": asset.width, "height": asset.height, "duration": asset.duration,
             "captured_at": asset.captured_at, "hashed": asset.sha256 is not None,
             "tags": strings("tags"), "derivatives": strings("derivatives"), "source_url": public_url(asset.source),
@@ -251,7 +247,7 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
                 store.pin_asset(asset)
         current_hash = store.content_hash(slot, media=hashed)
     except Exception:
-        hash_error = "Current content hash could not be computed."
+        hash_error = i18n.t(data["lang"], "slot.hash_error")
     required = (data["config"]["approval"]["mode"] == "manual"
                 or slot.kind in data["config"]["approval"]["require_for_kinds"])
     history = store.approvals(slug, slot.id)
@@ -286,21 +282,21 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
             "preview_ok": all(a["previewable"] or a["source_url"] for a in shown)}
 
 
-def card_state(row: dict[str, Any], now: datetime) -> dict[str, Any]:
+def card_state(row: dict[str, Any], now: datetime, lang: str) -> dict[str, Any]:
     """What a card says about one post, in the owner's words: the approval chip only when this post needs approval,
     then where the post stands. A post with no delivery yet is `planned` while its time is ahead."""
-    chips = [(row["approval"], APPROVAL_LABELS[row["approval"]])] if row["required"] else []
+    states = [row["approval"]] if row["required"] else []
     if row["delivery"]:
-        chips.append((row["delivery"], row["delivery"].replace("_", " ")))
-    chips += [(state, state) for state in ("cancelled", "missed") if row[state]]
+        states.append(row["delivery"])
+    states += [state for state in ("cancelled", "missed") if row[state]]
     phase = None
     if not (row["delivery"] or row["cancelled"] or row["missed"]):
         phase = "planned" if row["at"] > now else "not_sent"
-        chips.append((phase, phase.replace("_", " ")))
-    return {"chips": chips, "planned": phase == "planned"}
+        states.append(phase)
+    return {"chips": [(state, i18n.word(lang, "chip", state)) for state in states], "planned": phase == "planned"}
 
 
-def plan_source(store: Store, slug: str) -> dict[str, Any] | None:
+def plan_source(store: Store, slug: str, lang: str) -> dict[str, Any] | None:
     """Where a shadow plan comes from: only when every channel is still owned by a legacy publisher, so the old
     pipeline, not the factory, publishes these posts. The snapshot time is the newest recorded import run."""
     # The channel table is authoritative for owners: a channel missing from the stored config still counts.
@@ -310,7 +306,7 @@ def plan_source(store: Store, slug: str) -> dict[str, Any] | None:
     names = dict.fromkeys(LEGACY_SOURCES.get(owner, owner.removeprefix("legacy_")) for owner in owners)
     run = store.db.execute("SELECT at FROM event_log WHERE tenant_slug=? AND event=? ORDER BY at DESC,rowid DESC LIMIT 1",
                            (slug, IMPORT_RUN_EVENT)).fetchone()
-    return {"name": " and ".join(names), "snapshot_at": moment(run["at"]) if run else None}
+    return {"name": f" {i18n.t(lang, 'plan.source_and')} ".join(names), "snapshot_at": moment(run["at"]) if run else None}
 
 
 def approval_rows(store: Store, slug: str, rows: list[dict[str, Any]], data: dict[str, Any],
@@ -326,7 +322,7 @@ def approval_rows(store: Store, slug: str, rows: list[dict[str, Any]], data: dic
             AND (ts<? OR (ts=? AND rowid<?)) ORDER BY ts DESC,rowid DESC LIMIT 1""",
             (slug, sid, record["ts"], record["ts"], record["sequence"])).fetchone()
         result.append({**record, "ts": moment(record["ts"]), "at": slot["at"],
-                       "actor_name": actor_name(store, slug, record["actor"]),
+                       "actor_name": actor_name(store, slug, record["actor"], data["lang"]),
                        "previous_hash": previous[0] if previous else None,
                        "hash_changed": bool(previous and previous[0] != record["content_hash"]),
                        "current": bool(slot["approved"] and record["via"] != "import"
@@ -335,24 +331,24 @@ def approval_rows(store: Store, slug: str, rows: list[dict[str, Any]], data: dic
     return result
 
 
-def approve_panel(store: Store, session: Session, slot: dict[str, Any]) -> dict[str, Any]:
+def approve_panel(store: Store, session: Session, slot: dict[str, Any], lang: str) -> dict[str, Any]:
     reason = None
     if session.role != Role.APPROVER:
-        reason = "Only approvers may approve this post."
+        reason = i18n.t(lang, "approve.only_approvers")
     elif not store.is_approver(session.tenant_slug, f"tg:{session.member.tg_user_id}"):
-        reason = "You are not a designated approver for this tenant."
+        reason = i18n.t(lang, "approve.not_designated")
     elif slot["cancelled"]:
-        reason = "This post is cancelled."
+        reason = i18n.t(lang, "approve.cancelled")
     elif slot["missed"]:
-        reason = "This post was missed."
+        reason = i18n.t(lang, "approve.missed")
     elif slot["hash"] is None:
         reason = slot["hash_error"]
     elif slot["approved"]:
-        reason = "This post is already approved."
+        reason = i18n.t(lang, "approve.already_approved")
     elif not slot["required"]:
-        reason = "Approval is not required for this post."
+        reason = i18n.t(lang, "approve.not_required")
     elif not slot["preview_ok"]:
-        reason = "A media file of this post cannot be shown on this page, so it cannot be approved here."
+        reason = i18n.t(lang, "approve.media_hidden")
     return {"can_approve": reason is None, "reason_not": reason, "slot_version": slot["version"],
             "content_hash": slot["hash"], "slot_id": slot["id"], "message": None, "history": []}
 
@@ -376,9 +372,9 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
                 img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     slug = session.tenant_slug
     row = slot_row(store, slug, slot, data, verify=True)
-    row.update(card_state(row, now))
+    row.update(card_state(row, now, data["lang"]))
     for asset in row["media"]:
-        asset["image_url"] = thumbnails(slot.id, [asset], img_hosts)["tiles"][0]["image_url"]
+        asset["image_url"] = thumbnails(slot.id, [asset], img_hosts, data["lang"])["tiles"][0]["image_url"]
     channels = channels_view(store, slug, data, now)["channels"]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? AND slot_id=? ORDER BY ts DESC,rowid DESC""", (slug, slot.id))]
@@ -390,9 +386,10 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
     guards = guard_rows(store, slug, slot_id=slot.id)
     # A shadow plan (the old pipeline publishes) shows the post, not the factory's approval and hash machinery: there
     # those rows are never real, and red "could not be computed" reads as an error to the owner.
-    return {"slot": row, "source": plan_source(store, slug), "channels": [c for c in channels if c["id"] in slot.channel_ids],
+    return {"slot": row, "source": plan_source(store, slug, data["lang"]),
+            "channels": [c for c in channels if c["id"] in slot.channel_ids],
             "approvals": approval_rows(store, slug, records, data, {slot.id: row}), "deliveries": deliveries, "guards": guards,
-            "approve": approve_panel(store, session, row)}
+            "approve": approve_panel(store, session, row, data["lang"])}
 
 
 def inbox_view(store: Store, slug: str, query: Mapping[str, str]) -> dict[str, Any]:
@@ -459,9 +456,9 @@ def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str,
     rows = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, begin, begin + timedelta(days=9))
             if start <= slot.at.astimezone(tz).date() < start + timedelta(days=7)]
     for row in rows:
-        row.update(card_state(row, now), thumbs=thumbnails(row["id"], row["media"], img_hosts))
+        row.update(card_state(row, now, data["lang"]), thumbs=thumbnails(row["id"], row["media"], img_hosts, data["lang"]))
     approval = data["config"]["approval"]
-    return {"week": start, "prev_week": start-timedelta(weeks=1), "next_week": start+timedelta(weeks=1),
+    return {"week": start, "today": now.astimezone(tz).date(), "prev_week": start-timedelta(weeks=1), "next_week": start+timedelta(weeks=1),
             "days": [{"date": start+timedelta(days=n), "slots": [r for r in rows
                         if r["at"].astimezone(tz).date() == start+timedelta(days=n)]} for n in range(7)],
             "totals": {"slots": len(rows), "published": sum(r["delivery"] == "published" for r in rows),
@@ -471,13 +468,13 @@ def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str,
                        "blocked": sum(not r["shabbat"]["allowed"] for r in rows)},
             # An auto-approval tenant has no approval to count: its stats would read "0 approved".
             "approval_counts": approval["mode"] == "manual" or bool(approval["require_for_kinds"]),
-            "source": plan_source(store, slug)}
+            "source": plan_source(store, slug, data["lang"])}
 
 
 def approvals_view(store: Store, slug: str, data: dict[str, Any], now: datetime,
                    img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     rows = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, now, open_only=True)]
-    waiting = [{**r, "thumbs": thumbnails(r["id"], r["media"], img_hosts)} for r in rows
+    waiting = [{**r, "thumbs": thumbnails(r["id"], r["media"], img_hosts, data["lang"])} for r in rows
                if r["required"] and not r["approved"]]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? ORDER BY ts DESC,rowid DESC LIMIT 50""", (slug,))]
@@ -485,7 +482,7 @@ def approvals_view(store: Store, slug: str, data: dict[str, Any], now: datetime,
 
 
 def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
-    config = data["config"]
+    config, lang = data["config"], data["lang"]
     locations = config.get("shabbat_locations", [])
     try:
         today = now.astimezone(ZoneInfo(locations[0]["tz"])).date()
@@ -501,7 +498,8 @@ def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) ->
         day = friday+timedelta(weeks=n)
         groups, windows = [], []
         deny = bool(data["error"] or baseline_error)
-        for label, places in (("Tenant locations", locations), ("Platform baseline", baseline)):
+        for label, places in ((i18n.t(lang, "policy.tenant_locations"), locations),
+                              (i18n.t(lang, "policy.platform_baseline"), baseline)):
             rows = []
             for place in places:
                 name = place["name"] if isinstance(place, dict) else place.name
@@ -518,7 +516,8 @@ def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) ->
                 rows.append(row)
             groups.append({"label": label, "rows": rows})
         if baseline_error:
-            groups[-1]["rows"].append({"name": "places file", "timezone": shabbat.Code.ERR_NO_BASELINE.value,
+            groups[-1]["rows"].append({"name": i18n.t(lang, "policy.places_file"),
+                                       "timezone": i18n.word(lang, "shabbat", shabbat.Code.ERR_NO_BASELINE.value),
                                        "start": None, "end": None, "error": baseline_error})
         merged: list[shabbat.Window] = []
         for window in sorted(windows, key=lambda w: w.start):
@@ -531,7 +530,7 @@ def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) ->
     return {"verdict": verdict(now, data), "weeks": weeks, "limits": config["schedule"],
             "approval_mode": ("required" if config["approval"]["mode"] == "manual" else
                               "required_for" if config["approval"]["require_for_kinds"] else "none"),
-            "require_for_kinds": config["approval"]["require_for_kinds"], "approvers": approver_rows(store, slug),
+            "require_for_kinds": config["approval"]["require_for_kinds"], "approvers": approver_rows(store, slug, lang),
             "facts_ref": config.get("facts_ref"), "facts_version": config.get("facts_version"), "config_error": data["error"]}
 
 
@@ -597,7 +596,7 @@ def journal_view(store: Store, slug: str, query: Mapping[str, str]) -> dict[str,
     return {"tab": tab, "state": state, "page": page, "rows": rows[:PAGE_SIZE], "has_next": len(rows) > PAGE_SIZE}
 
 
-def members_view(store: Store, slug: str) -> dict[str, Any]:
+def members_view(store: Store, slug: str, lang: str = i18n.DEFAULT_LANGUAGE) -> dict[str, Any]:
     rows = []
     actors = set()
     for member in store.db.execute("""SELECT m.*,COUNT(p.postiz_user_id) AS postiz_users FROM member m
@@ -606,62 +605,70 @@ def members_view(store: Store, slug: str) -> dict[str, Any]:
         actor = f"tg:{member['tg_user_id']}"
         actors.add(actor)
         rows.append({**dict(member), "created_at": moment(member["created_at"]), "approver": store.is_approver(slug, actor)})
-    return {"members": rows, "orphans": [r for r in approver_rows(store, slug) if r["actor"] not in actors]}
+    return {"members": rows, "orphans": [r for r in approver_rows(store, slug, lang) if r["actor"] not in actors]}
 
 
-def tick_heartbeat(store: Store, slug: str, now: datetime) -> tuple[str, str]:
+def tick_heartbeat(store: Store, slug: str, now: datetime, lang: str) -> tuple[str, str]:
     """The publish tick's `service_beat` row (T5.3). The limit is the watchdog's own, so page and alert agree."""
     row = store.db.execute("SELECT started_at,finished_at,error FROM service_beat WHERE tenant_slug=? AND service=?",
                            (slug, TICK_SERVICE)).fetchone()
     if row is None:
-        return "warn", "No tick recorded"
+        return "warn", i18n.t(lang, "health.tick_none")
     started, finished = moment(row["started_at"]), moment(row["finished_at"])
     last = max(started, finished) if finished else started
     age = int((now-last).total_seconds())
-    what = "finished" if finished else "running since"
-    detail = f"Last tick {what} {last:%Y-%m-%d %H:%M:%SZ} ({age} s ago)"
+    at = i18n.utc_text(lang, last, seconds=True)
+    detail = (i18n.t(lang, "health.tick_finished", at=at, age=age) if finished else
+              i18n.t(lang, "health.tick_running", at=at, age=age))
     if row["error"]:
-        return "fail", f"{detail}; it failed ({row['error']})"
+        return "fail", i18n.t(lang, "health.tick_failed", detail=detail, error=row["error"])
     if finished is None and now-started > HealthConfig.stuck_tick:
-        return "fail", f"{detail}; it began over {int(HealthConfig.stuck_tick.total_seconds())} s ago and has not ended"
+        return "fail", i18n.t(lang, "health.tick_stuck", detail=detail, limit=int(HealthConfig.stuck_tick.total_seconds()))
     if age < -60 or (finished is not None and age > HealthConfig.max_tick_lag.total_seconds()):
-        return "warn", f"{detail}; the watchdog limit is {int(HealthConfig.max_tick_lag.total_seconds())} s"
+        return "warn", i18n.t(lang, "health.tick_late", detail=detail, limit=int(HealthConfig.max_tick_lag.total_seconds()))
     return "ok", detail
 
 
 def health_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
-    checks = []
+    checks, lang = [], data["lang"]
 
     def add(name: str, status: str, detail: str) -> None:
         checks.append({"name": name, "status": status, "detail": detail})
 
+    def text(key: str, **params: object) -> str:
+        return i18n.t(lang, f"health.{key}", **params)
+
     migration = store.db.execute("""SELECT sm.name FROM schema_migrations sm CROSS JOIN tenant t
         WHERE t.tenant_slug=? ORDER BY sm.version DESC LIMIT 1""", (slug,)).fetchone()
-    add("Database", "ok", f"Connected; latest migration: {migration[0] if migration else 'none'}")
+    add(text("database"), "ok", text("connected", migration=migration[0] if migration else i18n.t(lang, "common.none")))
     latest = store.db.execute("SELECT at,event FROM event_log WHERE tenant_slug=? ORDER BY at DESC,rowid DESC LIMIT 1", (slug,)).fetchone()
-    add("Last activity", "ok" if latest else "warn", f"{moment(latest['at']):%Y-%m-%d %H:%MZ} {latest['event']}" if latest else "No activity recorded")
-    add("Tick heartbeat", *tick_heartbeat(store, slug, now))
+    add(text("last_activity"), "ok" if latest else "warn",
+        f"{i18n.utc_text(lang, moment(latest['at']))} {i18n.word(lang, 'event', latest['event'])}" if latest else text("no_activity"))
+    add(text("tick"), *tick_heartbeat(store, slug, now, lang))
     result = verdict(now, data)
-    add("Shabbat now", "ok" if result["allowed"] else "fail" if result["code"].startswith("error") else "warn", result["reason"])
+    add(text("shabbat_now"), "ok" if result["allowed"] else "fail" if result["code"].startswith("error") else "warn", result["reason"])
     guards = guard_rows(store, slug, since=now-timedelta(days=1))
     reasons = Counter(reason for r in guards if r["verdict"] == "deny" for reason in r["reasons"])
-    top = "; ".join(f"{reason} ({n})" for reason, n in reasons.most_common(5)) or "none"
-    add("Guard events (24h)", "warn" if reasons else "ok",
-        f"allow={sum(r['verdict'] == 'allow' for r in guards)}, deny={sum(r['verdict'] == 'deny' for r in guards)}; top deny reasons: {top}")
+    top = "; ".join(f"{i18n.reason(lang, reason)} ({n})" for reason, n in reasons.most_common(5)) or i18n.t(lang, "common.none")
+    add(text("guard"), "warn" if reasons else "ok",
+        text("guard_counts", allow=sum(r["verdict"] == "allow" for r in guards),
+             deny=sum(r["verdict"] == "deny" for r in guards), top=top))
     unknown = store.db.execute("SELECT COUNT(*) FROM delivery WHERE tenant_slug=? AND state='unknown'", (slug,)).fetchone()[0]
     failed = store.db.execute("SELECT COUNT(*) FROM delivery WHERE tenant_slug=? AND state='failed' AND created_at>=?",
                               (slug, utc_text(now-timedelta(days=1)))).fetchone()[0]
-    add("Unknown deliveries", "warn" if unknown else "ok", str(unknown))
-    add("Failed deliveries (24h)", "fail" if failed else "ok", str(failed))
+    add(text("unknown"), "warn" if unknown else "ok", str(unknown))
+    add(text("failed"), "fail" if failed else "ok", str(failed))
     stuck = store.db.execute("SELECT COUNT(*) FROM attempt WHERE tenant_slug=? AND state IN ('sent','unknown')", (slug,)).fetchone()[0]
-    add("Stuck attempts", "warn" if stuck else "ok", str(stuck))
+    add(text("stuck"), "warn" if stuck else "ok", str(stuck))
     jobs = {r["state"]: r["n"] for r in store.db.execute("SELECT state,COUNT(*) AS n FROM curator_job WHERE tenant_slug=? GROUP BY state", (slug,))}
     run = store.db.execute("SELECT outcome FROM curator_run WHERE tenant_slug=? ORDER BY started_at DESC,rowid DESC LIMIT 1", (slug,)).fetchone()
-    queue = ", ".join(f"{n} {state}" for state, n in sorted(jobs.items())) or "no jobs"
-    add("Curator", "fail" if jobs.get("failed") else "ok", f"{queue}; last run: {run[0] if run else 'none'}")
+    queue = ", ".join(text("job_count", count=n, state=i18n.word(lang, "curator", state))
+                      for state, n in sorted(jobs.items())) or text("no_jobs")
+    add(text("curator"), "fail" if jobs.get("failed") else "ok",
+        text("curator_detail", queue=queue, outcome=i18n.word(lang, "outcome", run[0]) if run else i18n.t(lang, "common.none")))
     waiting = approvals_view(store, slug, data, now)["waiting"]
     count = sum(r["at"] <= now+timedelta(hours=48) for r in waiting)
-    add("Awaiting approval (48h)", "warn" if count else "ok", str(count))
+    add(text("awaiting"), "warn" if count else "ok", str(count))
     return {"checks": checks}
 
 

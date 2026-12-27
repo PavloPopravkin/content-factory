@@ -19,7 +19,7 @@ from ..models import Role
 from ..shabbat import baseline
 from ..storage import Store
 from .auth import AdminContext, AuthSettings, router as auth_router, utc_now
-from . import screens, views
+from . import i18n, screens, views
 
 LOG = logging.getLogger(__name__)
 
@@ -62,6 +62,7 @@ def create_app(db_path: str | Path, settings: AuthSettings, *, policy_app: FastA
     csp = content_security_policy(img_hosts)
     path = Path(db_path)
     baseline()  # an installation without its Shabbat places file does not start
+    i18n.validate_catalogs()  # a broken text catalog neither
     # Fail at start, not on the first click: the admin tables come from migration 010.
     if not path.is_file():
         raise RuntimeError(f"factory database {path} does not exist; run `cf db migrate` first")

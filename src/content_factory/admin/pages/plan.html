@@ -2,25 +2,25 @@
 {% from '_icons.html' import icon %}
 {% from '_ui.html' import badge, link, thumbs with context %}
 {% block content %}
-<header class="page-head"><div><h1>Plan</h1><p>Week of {{ week }}</p>{% if source %}<p class="page-note" data-cf="plan-source">{{ icon('lock-key') }}<span>Plan from {{ source.name }}, {% if source.snapshot_at %}snapshot {{ source.snapshot_at|local('UTC') }} UTC ({{ source.snapshot_at|ago(now) }}){% else %}snapshot time not recorded{% endif %}. Read only: the old pipeline publishes.</span></p>{% endif %}</div><nav class="page-actions" aria-label="Week">{{ link('/cf/plan?week=' ~ prev_week, 'Previous week', 'arrow-left') }}{{ link('/cf/plan', 'Today', 'calendar-blank') }}{{ link('/cf/plan?week=' ~ next_week, 'Next week', 'arrow-right') }}</nav></header>
-{% set stats = [('Posts', totals.slots), ('Published', totals.published), ('Planned', totals.planned)] + ([('Awaiting approval', totals.awaiting), ('Approved', totals.approved)] if approval_counts else []) + [('Blocked by Shabbat', totals.blocked)] %}
+<header class="page-head"><div><h1>{{ word('screen', 'plan') }}</h1><p>{{ t('common.week_of', day=week|day) }}</p>{% if source %}<p class="page-note" data-cf="plan-source">{{ icon('lock-key') }}<span>{% if source.snapshot_at %}{{ t('plan.source_snapshot', source=source.name, at=source.snapshot_at|local('UTC'), ago=source.snapshot_at|ago(now)) }}{% else %}{{ t('plan.source_no_time', source=source.name) }}{% endif %}</span></p>{% endif %}</div><nav class="page-actions" aria-label="{{ t('plan.week_nav') }}">{{ link('/cf/plan?week=' ~ prev_week, t('plan.previous_week'), 'arrow-left') }}{{ link('/cf/plan', t('plan.today'), 'calendar-blank') }}{{ link('/cf/plan?week=' ~ next_week, t('plan.next_week'), 'arrow-right') }}</nav></header>
+{% set stats = [(t('plan.posts'), totals.slots), (t('plan.published'), totals.published), (t('plan.planned'), totals.planned)] + ([(t('plan.awaiting'), totals.awaiting), (t('plan.approved'), totals.approved)] if approval_counts else []) + [(t('plan.blocked'), totals.blocked)] %}
 <div class="stats">{% for label, value in stats %}<div class="stat"><span class="stat-value">{{ value }}</span><span class="stat-label">{{ label }}</span></div>{% endfor %}</div>
 <div id="plan-body" class="week">
-{% for day in days %}<section class="day{% if (day.date.strftime('%a') ~ ' ' ~ day.date.day ~ ' ' ~ day.date.strftime('%b')) == (now|local).rsplit(' ', 1)[0] %} today{% endif %}">
-<h2 class="day-head"><strong>{{ day.date.strftime('%a') }}</strong><span>{{ day.date.strftime('%d %b') }}</span></h2>
+{% for day in days %}<section class="day{% if day.date == today %} today{% endif %}">
+<h2 class="day-head"><strong>{{ day.date|weekday }}</strong><span>{{ '%02d'|format(day.date.day) }} {{ day.date|month }}</span></h2>
 <div class="day-slots">{% for slot in day.slots %}<article class="slot{% if slot.planned %} is-planned{% endif %}{% if slot.cancelled %} is-cancelled{% endif %}" data-slot-id="{{ slot.id }}">
-<div class="slot-top"><a href="/cf/plan/{{ slot.id|urlencode }}" hx-get="/cf/plan/{{ slot.id|urlencode }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{{ slot.at|local }}</a>{{ badge(slot.kind) }}</div>
+<div class="slot-top"><a href="/cf/plan/{{ slot.id|urlencode }}" hx-get="/cf/plan/{{ slot.id|urlencode }}" hx-target="#main" hx-push-url="true" hx-indicator="#main">{{ slot.at|local }}</a>{{ badge(slot.kind, word('kind', slot.kind)) }}</div>
 {{ thumbs(slot.thumbs) }}
 <p class="slot-text">{{ slot.caption|excerpt(90) }}</p>
-{% for own in slot.own if own.caption is not none %}<p class="slot-text"><span class="muted">{{ own.channel_id }}</span> {{ (own.caption or 'No text')|excerpt(90) }}</p>
-{% endfor %}<div class="slot-meta">{% for channel in slot.channel_ids %}<span class="badge">{{ channel }}</span>{% endfor %}{% if slot.media_count and not slot.thumbs.tiles %}<span class="muted">{{ slot.media_count }} media</span>{% endif %}</div>
+{% for own in slot.own if own.caption is not none %}<p class="slot-text"><span class="muted">{{ own.channel_id }}</span> {{ (own.caption or t('common.no_text'))|excerpt(90) }}</p>
+{% endfor %}<div class="slot-meta">{% for channel in slot.channel_ids %}<span class="badge">{{ channel }}</span>{% endfor %}{% if slot.media_count and not slot.thumbs.tiles %}<span class="muted">{{ t('media.total', n=slot.media_count) }}</span>{% endif %}</div>
 <div class="slot-meta" data-cf="slot-status">{% for state, label in slot.chips %}{{ badge(state, label) }}{% endfor %}</div>
-{% if not slot.shabbat.allowed %}<p class="slot-meta">{{ badge('deny', 'Shabbat not allowed') }}{% if slot.shabbat.resume_at %}<span class="muted">until {{ slot.shabbat.resume_at|local }}</span>{% endif %}</p>{% endif %}
+{% if not slot.shabbat.allowed %}<p class="slot-meta">{{ badge('deny', t('common.shabbat_denied')) }}{% if slot.shabbat.resume_at %}<span class="muted">{{ t('plan.until', at=slot.shabbat.resume_at|local) }}</span>{% endif %}</p>{% endif %}
 {% if slot.hash_error and not source %}<p class="alert alert-bad" role="alert">{{ slot.hash_error }}</p>{% endif %}
-{% if slot.refusal %}<p class="slot-note">{{ icon('prohibit') }}<span>Refused {{ slot.refusal.ts|local }}, {{ slot.refusal.reasons|join(', ')|excerpt(70) }}</span></p>{% endif %}
-{% if slot.required and not source %}<p class="slot-meta"><span class="hash muted" title="{{ slot.hash or 'unavailable' }}">{{ slot.hash|short if slot.hash else 'Hash unavailable' }}</span></p>{% endif %}
-{% for id in slot.preview_ids %}<a class="btn btn-quiet" aria-label="Preview in Postiz" title="Preview in Postiz" href="/p/{{ id|urlencode }}" target="_blank" rel="noopener">{{ icon('link-simple') }}Preview</a>{% endfor %}
-</article>{% else %}<p class="day-empty">No posts</p>{% endfor %}</div>
+{% if slot.refusal %}<p class="slot-note">{{ icon('prohibit') }}<span>{{ t('plan.refused', at=slot.refusal.ts|local, reasons=slot.refusal.reasons|map('reason')|join(', ')|excerpt(70)) }}</span></p>{% endif %}
+{% if slot.required and not source %}<p class="slot-meta"><span class="hash muted" title="{{ slot.hash or t('common.unavailable') }}">{{ slot.hash|short if slot.hash else t('common.hash_unavailable') }}</span></p>{% endif %}
+{% for id in slot.preview_ids %}<a class="btn btn-quiet" aria-label="{{ t('plan.preview_postiz') }}" title="{{ t('plan.preview_postiz') }}" href="/p/{{ id|urlencode }}" target="_blank" rel="noopener">{{ icon('link-simple') }}{{ t('common.preview') }}</a>{% endfor %}
+</article>{% else %}<p class="day-empty">{{ t('plan.no_posts') }}</p>{% endfor %}</div>
 </section>{% endfor %}
 </div>
 {% endblock %}

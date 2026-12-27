@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ lang }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="{{ screen|title }} for the content factory{% if tenant %} of {{ tenant.name }}{% endif %}.">
+  <meta name="description" content="{% if tenant %}{{ t('base.description_tenant', screen=word('screen', screen), tenant=tenant.name) }}{% else %}{{ t('base.description', screen=word('screen', screen)) }}{% endif %}">
   <meta name="cf-csrf" content="{{ session.csrf if session else '' }}">
   <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0}'>
-  <title>{{ screen|title }} | Content factory{% if tenant %} | {{ tenant.name }}{% endif %}</title>
+  <title>{{ word('screen', screen) }} | {{ t('base.brand') }}{% if tenant %} | {{ tenant.name }}{% endif %}</title>
   <link rel="stylesheet" href="/cf/static/admin.css">
   <script src="/cf/static/htmx.min.js" defer></script>
   <script src="/cf/static/admin.js" defer></script>
@@ -15,16 +15,17 @@
 {% from '_icons.html' import icon %}
 <div class="shell">
   <aside class="rail">
-    <a class="brand" href="/cf/plan" aria-label="Content factory, home">{{ icon('queue') }}<span>Content factory</span></a>
-    {% if tenant %}<div class="rail-tenant"><strong data-tenant="{{ tenant.slug }}">{{ tenant.name }}</strong><span>{{ tenant.kind }}, {{ tenant.timezone }}</span></div>{% endif %}
-    <nav class="nav" aria-label="Main"><ul>{% for item in nav %}<li><a href="{{ item.href }}"{% if item.active %} aria-current="page"{% endif %}>{{ icon(item.icon) }}<span>{{ item.label }}</span></a></li>{% endfor %}</ul></nav>
-    {% if session %}<div class="rail-foot">{% if session.member %}<span>{{ session.member.display_name }}</span><span>{{ session.role|role_label }}</span>{% endif %}{% if session.platform_admin %}<span class="badge st-info">Platform admin</span>{% endif %}</div>{% endif %}
+    <a class="brand" href="/cf/plan" aria-label="{{ t('base.home') }}">{{ icon('queue') }}<span>{{ t('base.brand') }}</span></a>
+    {% if tenant %}<div class="rail-tenant"><strong data-tenant="{{ tenant.slug }}">{{ tenant.name }}</strong><span>{{ word('tenant_kind', tenant.kind) }}, {{ tenant.timezone }}</span></div>{% endif %}
+    <nav class="nav" aria-label="{{ t('base.nav') }}"><ul>{% for item in nav %}<li><a href="{{ item.href }}"{% if item.active %} aria-current="page"{% endif %}>{{ icon(item.icon) }}<span>{{ item.label }}</span></a></li>{% endfor %}</ul></nav>
+    {% if session %}<div class="rail-foot">{% if session.member %}<span>{{ session.member.display_name }}</span><span>{{ word('role', session.role) }}</span>{% endif %}{% if session.platform_admin %}<span class="badge st-info">{{ t('base.platform_admin') }}</span>{% endif %}</div>{% endif %}
   </aside>
   <div class="workspace"><main id="main" tabindex="-1">
     {% include '_banner.html' %}
     {% block content %}{% endblock %}
   </main>
-  <div id="net-error" class="alert alert-bad" role="alert" hidden></div></div>
+  {# admin.js shows one of these texts when a request fails; it has no words of its own. #}
+  <div id="net-error" class="alert alert-bad" role="alert" data-unanswered="{{ t('net.unanswered') }}" data-session-ended="{{ t('net.session_ended') }}" data-forbidden="{{ t('net.forbidden') }}" data-refused="{{ t('net.refused', status='{status}') }}" hidden></div></div>
 </div>
 </body>
 </html>

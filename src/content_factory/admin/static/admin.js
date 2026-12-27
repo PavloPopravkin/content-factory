@@ -54,24 +54,25 @@
   });
 
   // A request that never arrived (the factory is down, the session ended) must not look like a slow page.
+  // The texts are data-* attributes of the notice (base.html), in the language of the page.
   var notice = document.getElementById("net-error");
-  function show(text) {
+  function show(name, status) {
     if (notice) {
-      notice.textContent = text;
+      notice.textContent = (notice.getAttribute(name) || "").replace("{status}", String(status));
       notice.hidden = false;
     }
   }
   document.body.addEventListener("htmx:sendError", function () {
-    show("The factory did not answer. Nothing was changed. Try again in a moment.");
+    show("data-unanswered", 0);
   });
   document.body.addEventListener("htmx:responseError", function (event) {
     var status = event.detail.xhr ? event.detail.xhr.status : 0;
     if (status === 401) {
-      show("Your session ended. Open this page again from Postiz.");
+      show("data-session-ended", status);
     } else if (status === 403) {
-      show("Your role cannot do this.");
+      show("data-forbidden", status);
     } else {
-      show("The factory refused the request (" + status + "). Nothing was changed.");
+      show("data-refused", status);
     }
   });
   document.body.addEventListener("htmx:beforeRequest", function () {
