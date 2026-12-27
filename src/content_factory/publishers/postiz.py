@@ -272,11 +272,16 @@ class PostizPublisher(HttpPublisher):
         post_id = post["id"]
         remember(post_id)
         self._validate_draft(post, post_id, channel, (date,))
+        self.record_draft_fingerprint(post_id, fingerprint(post))
         return post_id
 
     def draft_exists(self, ref: DraftRef, slot: Slot, channel: Channel) -> bool:
-        return self._read_draft(ref.post_id, ref.publish_date, channel, pending_date=ref.pending_date,
-                                slot=slot, missing_ok=True) is not None
+        post = self._read_draft(ref.post_id, ref.publish_date, channel, pending_date=ref.pending_date,
+                                slot=slot, missing_ok=True)
+        if post is not None and ref.fingerprint is None:
+            # The budget can postpone the write well beyond this first successful read.
+            self.record_draft_fingerprint(ref.post_id, fingerprint(post))
+        return post is not None
 
     def _read_draft(self, post_id: str, date: str, channel: Channel, *, pending_date: str | None = None,
                     slot: Slot | None = None, missing_ok: bool = False) -> dict[str, Any] | None:
@@ -347,8 +352,13 @@ class PostizPublisher(HttpPublisher):
                 existing = None
             else:
                 current_date = _postiz_minute(current.get("publishDate"))
-                if (existing.fingerprint is not None and existing.pending_date is None
-                        and fingerprint(current) != existing.fingerprint):
+                # After a lost reply only a move to the requested date can be verified against the old draft.
+                digest = fingerprint(current)
+                if existing.fingerprint is None:
+                    self.record_draft_fingerprint(existing.post_id, digest)
+                elif digest != existing.fingerprint and (
+                        current_date != existing.pending_date
+                        or fingerprint({**current, "publishDate": existing.publish_date}) != existing.fingerprint):
                     raise PublishRejected("Postiz draft changed after it was recorded")
         images = self._upload(media, note, uploaded_images)
         if existing is None:
@@ -357,6 +367,11 @@ class PostizPublisher(HttpPublisher):
             note({"post_id": post_id, "publish_date": date, "stage": STAGE_DRAFT})
             if missing_id is not None:
                 self.record_replacement(missing_id, post_id, date)
+            if showcase:
+                # The first update can be refused too. Keep Postiz's normalized draft as the baseline.
+                created = self._read_draft(post_id, date, channel)
+                assert created is not None
+                self.record_draft_fingerprint(post_id, fingerprint(created))
         else:
             post_id = existing.post_id
         # State-neutral update: the controller validates it as a real publication (provider rules, length).

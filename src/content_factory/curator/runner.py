@@ -66,7 +66,7 @@ from .. import shabbat
 from ..bot.dbutil import immediate
 from ..config import Tenant
 from ..facts import FactsPolicy
-from ..library.catalog import published_asset_ids
+from ..library.catalog import AssetUse, asset_use
 from ..models import SECRET_REF, Asset, AssetOrigin, Kind, Model, Slot, new_id
 from ..planner import admit, blackout_violations
 from ..storage import Store
@@ -868,8 +868,10 @@ class CuratorRunner:
     def _planned(self, now: datetime) -> list[dict[str, Any]]:
         """Slots already in the plan for the next weeks: their times count against gaps and caps, their media are
         taken. Text is left out: the curator plans around them, it does not rewrite them."""
+        pending = set(self.store.pending_slot_assets(self.tenant.slug))
+        delivered = self.store.delivered_asset_ids(self.tenant.slug)
         return [{"at": _ts(s.at), "kind": s.kind.value, "channels": s.channel_ids,
-                 "media": list(dict.fromkeys([*s.media_ids, *s.all_media_ids]))}
+                 "media": [m for m in s.all_media_ids if (s.id, m) in pending or m in delivered]}
                 for s in self.store.slots(self.tenant.slug)
                 if not s.cancelled and not s.missed and now <= s.at <= now + PLAN_HORIZON]
 
@@ -986,7 +988,7 @@ class CuratorRunner:
         existing = self.store.slots(self.tenant.slug)
         known = {s.id for s in existing}
         own = {slot_id_for(self.tenant.slug, job.batch_key, i) for i in range(len(job.output["slots"]))}
-        published = published_asset_ids(self.store, self.tenant.slug)
+        used = asset_use(self.store, self.tenant.slug, own=own)
         made: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
         for index, proposal in enumerate(job.output["slots"]):
@@ -1002,7 +1004,7 @@ class CuratorRunner:
             if job.batch_key.startswith(BOT_BATCH_PREFIX) and set(proposal["media"]) != batch_assets:
                 rejected.append({"index": index, "reasons": ["a bot slot must contain all media from its batch"]})
                 continue
-            slot, reasons = self._judge(proposal, slot_id, batch_assets, existing, own, published)
+            slot, reasons = self._judge(proposal, slot_id, batch_assets, existing, used)
             if slot is not None:
                 try:
                     if not self._add_slot(claim, slot, own):
@@ -1033,8 +1035,7 @@ class CuratorRunner:
             if held is None:
                 db.rollback()
                 return False
-            taken = self._media_taken(slot, self.store.slots(self.tenant.slug), own,
-                                      published_asset_ids(self.store, self.tenant.slug))
+            taken = self._media_taken(slot, asset_use(self.store, self.tenant.slug, own=own))
             if taken:
                 raise ValueError("; ".join(taken))
             self.store.add_slot(slot)  # commits on success, rolls back on its own failure
@@ -1045,19 +1046,17 @@ class CuratorRunner:
         return True
 
     @staticmethod
-    def _media_taken(slot: Slot, existing: list[Slot], own: set[str], published: set[str]) -> list[str]:
-        """Why the frames of `slot` are not free: already published, or planned by a slot of ANOTHER batch (library
-        catalog leaves unsent slots to the curator). Reuse inside one batch is the curator's own editorial choice."""
+    def _media_taken(slot: Slot, used: AssetUse) -> list[str]:
         reasons = []
-        gone = sorted(m for m in slot.media_ids if m in published)
+        gone = sorted(m for m in slot.media_ids if m in used.published)
         if gone:
             reasons.append(f"media already published: {gone}")
-        for other in existing:
-            if other.id in own or other.cancelled or other.missed:
-                continue
-            taken = sorted({*other.media_ids, *other.all_media_ids} & set(slot.media_ids))
-            if taken:
-                reasons.append(f"media already planned in slot {other.id}: {taken}")
+        planned: dict[str, list[str]] = {}
+        for asset_id in sorted(slot.media_ids):
+            if asset_id in used.planned:
+                planned.setdefault(used.planned[asset_id], []).append(asset_id)
+        for owner, taken in planned.items():
+            reasons.append(f"media already planned in slot {owner}: {taken}")
         return reasons
 
     def _visual_rules(self) -> dict[str, str]:
@@ -1101,7 +1100,7 @@ class CuratorRunner:
         return reasons
 
     def _judge(self, proposal: dict[str, Any], slot_id: str, batch_assets: set[str], existing: list[Slot],
-               own: set[str], published: set[str]) -> tuple[Slot | None, list[str]]:
+               used: AssetUse) -> tuple[Slot | None, list[str]]:
         """Slot or reasons. Contract validity is not enough: the plan's own gates (L0) decide admission.
 
         The caption the slot keeps is the RENDERED one (claims written by the factory from FactClaim); the
@@ -1118,7 +1117,7 @@ class CuratorRunner:
         outside = [m for m in slot.media_ids if m not in batch_assets]
         if outside:
             reasons.append(f"media outside the batch: {sorted(outside)}")
-        reasons.extend(self._media_taken(slot, existing, own, published))
+        reasons.extend(self._media_taken(slot, used))
         if slot.at <= self._now():
             reasons.append("slot time is not in the future")
         for channel_id in slot.channel_ids:

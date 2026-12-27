@@ -2,11 +2,16 @@
 from datetime import timedelta
 import json
 
-from botkit import (BOT, MULTI, SINGLE, VIEWER, World, build_gateway, message, nonce_of, tap, world)  # noqa: F401
+import pytest
+
+import botkit
+from botkit import BOT, MULTI, SINGLE, VIEWER, World, build_gateway, message, nonce_of, tap
 from content_factory.bot.ingress import asset_id, parse_update
-from content_factory.bot.telegram_io import FakeTelegramIO
+from content_factory.bot.telegram_io import DownloadRejected, FakeTelegramIO
 from content_factory.models import Asset
 from content_factory.storage import Store
+
+world = botkit.world
 
 
 def batch_ids(world: World) -> dict[int, str | None]:
@@ -251,9 +256,10 @@ def test_a_file_over_the_bot_api_limit_is_refused_once_and_the_person_is_told(wo
     assert "20 МБ" in told
 
 
-def test_a_failed_download_is_retried_later_and_not_in_a_loop(world):
+@pytest.mark.parametrize("error", [ConnectionError("reset"), DownloadRejected("download: HTTP 404", code=404)])
+def test_a_failed_download_is_retried_later_and_not_in_a_loop(world, error):
     world.io.files[(BOT, "p1")] = b"jpeg"
-    world.io.failures.append(ConnectionError("reset"))
+    world.io.failures.append(error)
     world.post(message(1, SINGLE, photo="p1"))
     world.gw.pump()
     world.gw.pump()

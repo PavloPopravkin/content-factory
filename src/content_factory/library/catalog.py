@@ -59,10 +59,22 @@ def ensure_digest(store: Store, tenant: str, asset_id: str) -> Asset:
     if asset.sha256 is not None and asset.meta.get("digest_stat") == key:
         return asset
     with path.open("rb") as file:
-        asset.sha256 = hashlib.file_digest(file, "sha256").hexdigest()
-    asset.size = st.st_size
-    asset.meta["digest_stat"] = key
-    store.update_asset(asset)
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    # Hash without the writer lock. An approval may have pinned the file in the meantime.
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        asset = store.get_asset(tenant, asset_id)
+        if Path(asset.source) != path:
+            raise ValueError("asset source changed while hashing")
+        if asset.sha256 is not None and asset.sha256 != digest and store.db.execute(
+                """SELECT 1 FROM slot_asset WHERE tenant_slug=? AND asset_id=?
+                   UNION ALL SELECT 1 FROM slot_channel_asset WHERE tenant_slug=? AND asset_id=? LIMIT 1""",
+                (tenant, asset_id, tenant, asset_id)).fetchone():
+            raise ValueError("media changed since it was pinned for a slot")
+        asset.sha256 = digest
+        asset.size = st.st_size
+        asset.meta["digest_stat"] = key
+        store.update_asset(asset)
     return asset
 
 
@@ -77,27 +89,53 @@ def ensure_digests(store: Store, tenant: str) -> DigestReport:
         try:
             ensure_digest(store, tenant, asset.id)
             report.digested += 1
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             report.problems.append(f"{asset.id} ({asset.source}): {exc}")
     return report
 
 
-def published_asset_ids(store: Store, tenant: str) -> set[str]:
-    """Library assets that must not be offered again: delivered or linked to a past post, plus every byte-identical
-    copy (same sha256, so only files whose digest is already known)."""
-    assets = store.assets(tenant)
-    published = store.delivered_asset_ids(tenant) | {
+def _published(assets: list[Asset], delivered: set[str]) -> set[str]:
+    excluded = delivered | {
         a.meta[SAME_AS] for a in assets if a.origin == AssetOrigin.HISTORY and SAME_AS in a.meta
     }
     legacy_sources = {a.source for a in assets if a.origin == AssetOrigin.HISTORY and "legacy_importer" in a.meta}
-    published.update(a.id for a in assets if a.source in legacy_sources)
-    # Identical bytes are the same frame, whether the digest comes from a delivered file or from a history export.
-    digests = {a.sha256 for a in assets if a.sha256 is not None and (a.origin == AssetOrigin.HISTORY or a.id in published)}
-    return published | {a.id for a in assets if a.origin != AssetOrigin.HISTORY and a.sha256 in digests}
+    excluded.update(a.id for a in assets if a.source in legacy_sources)
+    digests = {a.sha256 for a in assets if a.sha256 is not None and (a.origin == AssetOrigin.HISTORY or a.id in excluded)}
+    return excluded | {a.id for a in assets if a.origin != AssetOrigin.HISTORY and a.sha256 in digests}
+
+
+def published_asset_ids(store: Store, tenant: str) -> set[str]:
+    """Delivered or linked to a past post, plus known byte-identical copies."""
+    return _published(store.assets(tenant), store.delivered_asset_ids(tenant))
+
+
+@dataclass(frozen=True)
+class AssetUse:
+    published: set[str]
+    planned: dict[str, str]  # asset ID -> a slot reserving it
+
+
+def asset_use(store: Store, tenant: str, *, own: set[str], assets: list[Asset] | None = None) -> AssetUse:
+    """A batch may reuse its own planned frames. Published frames always stay unavailable."""
+    if assets is None:
+        assets = store.assets(tenant)
+    digests = {a.id: a.sha256 for a in assets if a.sha256}
+    planned: dict[str, str] = {}
+    by_digest: dict[str, str] = {}
+    for slot, asset in store.pending_slot_assets(tenant):
+        if slot not in own:
+            planned.setdefault(asset, slot)
+            if asset in digests:
+                by_digest.setdefault(digests[asset], slot)
+    for asset, digest in digests.items():
+        if digest in by_digest:
+            planned.setdefault(asset, by_digest[digest])
+    return AssetUse(_published(assets, store.delivered_asset_ids(tenant)), planned)
 
 
 def available_assets(store: Store, tenant: str, kind: str | None = None) -> list[Asset]:
-    published = published_asset_ids(store, tenant)
-    return [a for a in store.assets(tenant)
-            if a.kind != "voice" and a.origin != AssetOrigin.HISTORY
-            and a.id not in published and (kind is None or a.kind == kind)]
+    assets = store.assets(tenant)
+    used = asset_use(store, tenant, own=set(), assets=assets)
+    return [a for a in assets
+            if a.kind != "voice" and a.origin != AssetOrigin.HISTORY and a.id not in used.published
+            and a.id not in used.planned and (kind is None or a.kind == kind)]

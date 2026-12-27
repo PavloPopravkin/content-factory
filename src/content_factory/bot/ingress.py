@@ -35,7 +35,7 @@ from ..shabbat import Verdict
 from ..storage import Store
 from .dbutil import immediate, parse_stamp, stamp
 from .sessions import OPEN, Batch, BatchState, Choice, Sessions
-from .telegram_io import MAX_DOWNLOAD_BYTES, FileTooLarge, Rejected, TelegramIO, WindowClosed
+from .telegram_io import MAX_DOWNLOAD_BYTES, DownloadRejected, FileTooLarge, Rejected, TelegramIO, WindowClosed
 from .voice import InvalidAudio, VOICE_RUNTIME
 
 log = logging.getLogger(__name__)
@@ -297,9 +297,7 @@ class Ingress:
                                (bot_id, transcriber is not None)).fetchall()
         for r in rows:
             row = _ingress(r)
-            made = asset_id(bot_id, row.update_id)
-            if self.db.execute("SELECT 1 FROM asset WHERE id=?", (made,)).fetchone():
-                self._link(row, made)  # a crash between the Asset and this link: finish the link, make nothing new
+            if self._restore_link(row):
                 continue
             now = clock()
             if self._retry_at.get((bot_id, row.update_id), now) > now:
@@ -337,7 +335,7 @@ class Ingress:
         dest = media_dir / row.tenant_slug / f"{row.bot_id}-{row.update_id}{suffix}"
         voice = file.kind == "voice"
         if voice and voice_attempts >= VOICE_MAX_ATTEMPTS:
-            self._reject(row, "transcription_failed", report)
+            self._reject(row, "transcription_failed", report, discard=dest)
             return
         try:
             if not (voice and dest.is_file()):  # download renames a complete file to dest; STT may be retried
@@ -349,10 +347,15 @@ class Ingress:
             self._reject(row, "too_large", report)
             return
         except Rejected as exc:
-            if exc.retry_after is not None or exc.code == 429:  # rate limited: the file is fine, ask again later
-                self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=(exc.retry_after or RETRY_AFTER_S) + 1)
+            # Keep refreshing refused photo/video URLs as before. A rate limit is temporary for any file.
+            if exc.retry_after is not None or exc.code == 429 or (isinstance(exc, DownloadRejected) and not voice):
+                retry_at = clock() + timedelta(seconds=(exc.retry_after or RETRY_AFTER_S) + 1)
+                if voice:
+                    self._save_voice_attempt(row, voice_attempts, retry_at)
+                else:
+                    self._retry_at[(row.bot_id, row.update_id)] = retry_at
                 return
-            self._reject(row, f"rejected: {exc}"[:200], report)
+            self._reject(row, "voice_download_failed" if voice else f"rejected: {exc}"[:200], report)
             return
         except Exception as exc:  # unknown: try again later, not in a tight loop
             log.warning("media intake %s/%s failed: %s", row.bot_id, row.update_id, type(exc).__name__)
@@ -370,7 +373,13 @@ class Ingress:
             self.store.add_asset(asset)
             report.created.append(asset.id)
         except sqlite3.IntegrityError:
-            pass  # another process made this very Asset a moment ago
+            # Asset IDs are global. A duplicate key alone does not establish ownership.
+            if self._restore_link(row):
+                return
+            if not self.db.execute("SELECT 1 FROM asset WHERE id=?", (asset.id,)).fetchone():
+                raise
+            self._reject(row, "asset_id_conflict", report, discard=dest)
+            return
         self._link(row, asset.id)
         self._retry_at.pop((row.bot_id, row.update_id), None)
 
@@ -397,12 +406,12 @@ class Ingress:
             self._save_voice_attempt(row, previous_attempts, None)
             report.blocked = True
         except InvalidAudio:
-            self._reject(row, "invalid_audio", report)
+            self._reject(row, "invalid_audio", report, discard=dest)
         except Exception as exc:
             log.warning("voice transcription %s/%s attempt %d failed: %s",
                         row.bot_id, row.update_id, attempt, type(exc).__name__)
             if attempt >= VOICE_MAX_ATTEMPTS:
-                self._reject(row, "transcription_failed", report)
+                self._reject(row, "transcription_failed", report, discard=dest)
             else:
                 self._save_voice_attempt(row, attempt, clock() + backoff)
         return None
@@ -418,10 +427,31 @@ class Ingress:
             self.db.execute("UPDATE ingress_update SET asset_id=?,voice_retry_at=NULL WHERE bot_id=? AND update_id=?",
                             (made, row.bot_id, row.update_id))
 
-    def _reject(self, row: IngressRow, reason: str, report: MaterializeReport) -> None:
+    def _restore_link(self, row: IngressRow) -> bool:
+        """A crash between add_asset and _link must not cost us a successful download."""
+        made = asset_id(row.bot_id, row.update_id)
+        if not self.db.execute("SELECT 1 FROM asset WHERE tenant_slug=? AND id=?", (row.tenant_slug, made)).fetchone():
+            return False
+        self._link(row, made)
+        return True
+
+    def _reject(self, row: IngressRow, reason: str, report: MaterializeReport, *, discard: Path | None = None) -> None:
         with immediate(self.db):
-            self.db.execute("UPDATE ingress_update SET media_error=?,voice_retry_at=NULL WHERE bot_id=? AND update_id=?",
-                            (reason, row.bot_id, row.update_id))
+            # Recheck under the write lock: the failure can be older than a successful transcription.
+            if self._restore_link(row):
+                return
+            if not self.db.execute("""UPDATE ingress_update SET media_error=?,voice_retry_at=NULL
+                    WHERE bot_id=? AND update_id=? AND media_error IS NULL AND asset_id IS NULL""",
+                    (reason, row.bot_id, row.update_id)).rowcount:
+                return
             if self.on_reject is not None:
                 self.on_reject(row, reason)
+            # A separately registered asset can reference the same file under another ID.
+            if discard is not None and not self.db.execute(
+                    "SELECT 1 FROM asset WHERE json_extract(data,'$.source')=? LIMIT 1", (str(discard),)).fetchone():
+                try:
+                    discard.unlink(missing_ok=True)
+                except OSError as exc:
+                    log.warning("cannot remove rejected voice %s/%s: %s", row.bot_id, row.update_id, type(exc).__name__)
+        self._retry_at.pop((row.bot_id, row.update_id), None)
         report.rejected.append((row, reason))

@@ -559,18 +559,33 @@ class Store:
         if changed != 1:
             raise ValueError(f"asset {asset.id} not found for tenant {asset.tenant_slug}")
 
+    # Match Slot.for_channel, including an explicit empty list overriding the shared media.
+    _CHANNEL_MEDIA = """WITH media AS (
+        SELECT sc.tenant_slug,sc.slot_id,sc.channel_id,sa.asset_id
+        FROM slot_channel sc JOIN slot_asset sa USING (tenant_slug,slot_id)
+        LEFT JOIN slot_channel_content c USING (tenant_slug,slot_id,channel_id)
+        WHERE sc.tenant_slug=:tenant AND c.own_media IS NOT 1
+        UNION ALL
+        SELECT tenant_slug,slot_id,channel_id,asset_id FROM slot_channel_asset WHERE tenant_slug=:tenant)
+    """
+
     def delivered_asset_ids(self, tenant: str) -> set[str]:
-        """Assets of slots with a delivery that may be public: already-published frames. A failed delivery still
-        counts when it keeps a saved part (e.g. one story of a sequence went out before the next one failed).
-        The shared list counts whichever channel was delivered, a channel's own list only with its own delivery."""
-        return {r[0] for r in self.db.execute("""SELECT sa.asset_id FROM
-                (SELECT tenant_slug,slot_id,NULL AS channel_id,asset_id FROM slot_asset
-                 UNION ALL SELECT tenant_slug,slot_id,channel_id,asset_id FROM slot_channel_asset) sa
-            JOIN delivery d ON d.tenant_slug=sa.tenant_slug AND d.slot_id=sa.slot_id
-                AND (sa.channel_id IS NULL OR d.channel_id=sa.channel_id)
-            WHERE sa.tenant_slug=? AND (d.state IN ('submitting','accepted','published','unknown')
-                OR EXISTS (SELECT 1 FROM part p WHERE p.tenant_slug=d.tenant_slug AND p.delivery_id=d.id))""",
-                                                  (tenant,))}
+        """A failed delivery still counts when a public part went out before the failure."""
+        return {r[0] for r in self.db.execute(self._CHANNEL_MEDIA + """
+            SELECT asset_id FROM media JOIN delivery d USING (tenant_slug,slot_id,channel_id)
+            WHERE d.state IN ('submitting','accepted','published','unknown')
+               OR EXISTS (SELECT 1 FROM part p WHERE p.tenant_slug=d.tenant_slug AND p.delivery_id=d.id)""",
+                                               {"tenant": tenant})}
+
+    def pending_slot_assets(self, tenant: str) -> list[tuple[str, str]]:
+        """Frames still waiting for a send or an explicit retry, earliest slot first."""
+        rows = self.db.execute(self._CHANNEL_MEDIA + """
+            SELECT m.slot_id,m.asset_id FROM media m
+            JOIN slot s ON s.tenant_slug=m.tenant_slug AND s.id=m.slot_id
+            LEFT JOIN delivery d ON d.tenant_slug=m.tenant_slug AND d.slot_id=m.slot_id AND d.channel_id=m.channel_id
+            WHERE NOT (s.cancelled OR s.missed) AND (d.id IS NULL OR d.state='deferred')
+            ORDER BY s.at,s.id""", {"tenant": tenant})
+        return [(r[0], r[1]) for r in rows]
 
     def media(self, slot: Slot) -> list[Asset]:
         """Every asset the slot publishes; for one channel pass `slot.for_channel(channel_id)`."""
@@ -1096,7 +1111,7 @@ class Store:
         for part in result.parts:
             if part.tenant_slug != delivery.tenant_slug or part.delivery_id != delivery.id:
                 raise ValueError("part tenant/delivery mismatch")
-        row = self.db.execute("SELECT state,external_ids FROM delivery WHERE tenant_slug=? AND id=?",
+        row = self.db.execute("SELECT state,external_ids,error FROM delivery WHERE tenant_slug=? AND id=?",
                               (delivery.tenant_slug, delivery.id)).fetchone()
         if row is None:
             raise ValueError("delivery does not belong to tenant")
@@ -1104,16 +1119,27 @@ class Store:
             raise ValueError("an existing result cannot return to submitting")
         if row["state"] == State.PUBLISHED and result.state != State.PUBLISHED:
             raise ValueError("published is terminal")
-        merged = {**json.loads(row["external_ids"]), **result.external_ids}
-        with self.db:
-            self.db.execute("UPDATE delivery SET state=?,external_ids=?,error=? WHERE tenant_slug=? AND id=?",
-                            (result.state, json.dumps(merged), result.error, delivery.tenant_slug, delivery.id))
-            self._insert_parts(delivery, result.parts)
-            self._event(delivery.tenant_slug, result.state, slot_id=delivery.slot_id,
-                        delivery_id=delivery.id, details={"error": result.error, "external_ids": merged})
+        previous = json.loads(row["external_ids"])
+        merged = previous | result.external_ids
+        error = result.error
+        if row["state"] == result.state == State.UNKNOWN and not error:
+            error = row["error"]
+        # A poll is not another delivery event. Parts are unique by kind and provider ID, not their local UUID.
+        unchanged = (row["state"] == result.state and result.state in (State.ACCEPTED, State.UNKNOWN)
+                     and previous == merged and row["error"] == error)
+        if unchanged and result.parts:
+            known = {(p.kind, p.external_id) for p in self.parts(delivery.tenant_slug, delivery.id)}
+            unchanged = all((p.kind, p.external_id) in known for p in result.parts)
+        if not unchanged:
+            with self.db:
+                self.db.execute("UPDATE delivery SET state=?,external_ids=?,error=? WHERE tenant_slug=? AND id=?",
+                                (result.state, json.dumps(merged), error, delivery.tenant_slug, delivery.id))
+                self._insert_parts(delivery, result.parts)
+                self._event(delivery.tenant_slug, result.state, slot_id=delivery.slot_id,
+                            delivery_id=delivery.id, details={"error": error, "external_ids": merged})
         delivery.external_ids = merged
         delivery.state = result.state
-        delivery.error = result.error
+        delivery.error = error
 
     def resolve_unknown(self, tenant: str, slot_id: str, channel_id: str, *, published: bool,
                         message_ids: list[int], reason: str) -> State:

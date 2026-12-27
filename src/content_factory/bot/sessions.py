@@ -123,9 +123,11 @@ class Sessions:
                               (bot_id, tg_user_id, group_id)).fetchone()
         return self.batch(row[0]) if row else None
 
-    def counts(self, batch_id: str) -> dict[str, int]:
-        found = dict(self.db.execute("SELECT kind,COUNT(*) FROM ingress_update WHERE batch_id=? GROUP BY kind",
-                                     (batch_id,)).fetchall())
+    def counts(self, batch_id: str, *, saved_voice_only: bool = False) -> dict[str, int]:
+        # With transcription enabled the bot can confirm a voice note only after it becomes an Asset.
+        found = dict(self.db.execute("""SELECT kind,COUNT(*) FROM ingress_update WHERE batch_id=?
+            AND (kind<>'voice' OR (media_error IS NULL AND (NOT ? OR asset_id IS NOT NULL))) GROUP BY kind""",
+                                     (batch_id, saved_voice_only)).fetchall())
         return {kind: int(found.get(kind, 0)) for kind in ("media", "text", "voice")}
 
     # --- writing batches -------------------------------------------------------------------------------------
@@ -184,8 +186,9 @@ class Sessions:
         """Collection ended. Files with a tenant go to the curator; a question nobody answered is abandoned (the files
         stay recorded with no tenant, visible to the admin)."""
         with immediate(self.db):
-            items = self.counts(batch.batch_id)
-            state = BatchState.READY if batch.state == BatchState.COLLECTING and sum(items.values()) else BatchState.ABANDONED
+            # A rejected voice may still have a usable caption, even though we cannot acknowledge the audio.
+            items = self.db.execute("SELECT 1 FROM ingress_update WHERE batch_id=? LIMIT 1", (batch.batch_id,)).fetchone()
+            state = BatchState.READY if batch.state == BatchState.COLLECTING and items else BatchState.ABANDONED
             changed = self.db.execute(
                 "UPDATE bot_batch SET state=?,closed_at=? WHERE batch_id=? AND state IN ('choosing','collecting')",
                 (state.value, stamp(at), batch.batch_id)).rowcount
@@ -267,10 +270,11 @@ class Sessions:
             self.db.execute("UPDATE bot_batch SET acked_media=?,acked_text=?,acked_voice=? WHERE batch_id=?",
                             (counts["media"], counts["text"], counts["voice"], batch_id))
 
-    def to_acknowledge(self, bot_id: str, at: datetime) -> list[Batch]:
+    def to_acknowledge(self, bot_id: str, at: datetime, *, saved_voice_only: bool = False) -> list[Batch]:
         """Find unacknowledged items after ACK_QUIET. An explicit finish has its own reply."""
         return [b for b in (_batch(r) for r in self.db.execute(
             """SELECT * FROM bot_batch WHERE bot_id=? AND state IN ('collecting','ready')
                 AND finish_requested=0 AND claimed_at IS NULL AND last_at<=?""",
             (bot_id, stamp(at - ACK_QUIET))))
-                if any(n > getattr(b, f"acked_{kind}") for kind, n in self.counts(b.batch_id).items())]
+                if any(n > getattr(b, f"acked_{kind}") for kind, n in
+                       self.counts(b.batch_id, saved_voice_only=saved_voice_only).items())]

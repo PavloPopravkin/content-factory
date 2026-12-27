@@ -110,7 +110,6 @@ def _sync_draft(store: Store, adapter: PostizPublisher, slot: Slot, channel: Cha
                 work: sqlite3.Row | None) -> None:
     key = (slot.tenant_slug, slot.id, channel.id)
     db = store.db
-    _wire_draft_update(store, adapter, key)
     uploads = tuple(json.loads(work["uploads"])) if (
         work is not None and work["slot_hash"] == slot_hash and work["upload_scope"] == adapter.rate_scope
         and work["uploads"] is not None) else ()
@@ -146,9 +145,15 @@ def _sync_draft(store: Store, adapter: PostizPublisher, slot: Slot, channel: Cha
                              uploaded_images=uploads, before_create=before_create,
                              before_update=before_update, after_update=adapter.after_draft_update)
     except (PublishRejected, PublishDeferred, PolicyBlocked):
-        if row is None:
-            with db:
+        with db:
+            if row is None:
                 db.execute(f"DELETE FROM postiz_draft WHERE {_DRAFT_KEY} AND post_id IS NULL", key)
+            # A refused update never moved the draft. Restore the earlier evidence, including any
+            # unresolved move. A successful update already cleared pending_date before its verification GET.
+            previous = (minute(slot.at), None, None) if row is None else (
+                row["publish_date"], row["pending_date"], row["slot_hash"])
+            db.execute(f"""UPDATE postiz_draft SET publish_date=?,pending_date=?,slot_hash=?
+                WHERE {_DRAFT_KEY} AND pending_date IS NOT NULL""", (*previous, *key))
         raise
 
 
@@ -175,9 +180,10 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
     channels = {c.id: c for c in tenant.channels if c.publisher == "postiz"}
     drafts = {(r["slot_id"], r["channel_id"]): r for r in store.db.execute(
         "SELECT * FROM postiz_draft WHERE tenant_slug=?", (tenant.slug,))}
+    # Read the slot version before its pause. A later revision is caught by gate() and schedule().
+    slots = store.slots(tenant.slug)
     work = {(r["slot_id"], r["channel_id"]): r for r in store.db.execute(
         "SELECT * FROM postiz_mirror_work WHERE tenant_slug=?", (tenant.slug,))}
-    slots = store.slots(tenant.slug)
     targets = [(slot, channel_id) for slot in slots for channel_id in slot.channel_ids if channel_id in channels]
 
     def next_attempt(target: tuple[Slot, str]) -> datetime:
@@ -187,22 +193,32 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             return datetime.fromisoformat(row["next_attempt_at"])
         return datetime.min.replace(tzinfo=timezone.utc)
 
-    def schedule(key: tuple[str, str, str], delay: timedelta, *, clear_uploads: bool = False,
-                 write_failed: bool = False) -> None:
-        previous = work.get(key[1:])
+    def schedule(slot: Slot, channel_id: str, delay: timedelta, *, clear_uploads: bool = False,
+                 write_failed: bool = False, retry_create: bool = False) -> None:
+        key = (tenant.slug, slot.id, channel_id)
+        previous = work.get((slot.id, channel_id))
         failures = previous["write_failures"] if previous is not None else 0
         if clear_uploads:
             failures = 0
         elif write_failed:
             failures += 1
-            delay = max(delay, min(delay * 2 ** min(failures - 1, 5), _MIRROR_MAX_WRITE_BACKOFF))
+        if failures > 1 and (write_failed or retry_create):
+            # A pending create blocks publication. Search promptly and delay the next write instead.
+            fence = store.db.execute(f"SELECT 1 FROM postiz_draft WHERE {_DRAFT_KEY} AND post_id IS NULL",
+                                     key).fetchone()
+            if fence is None:
+                delay = max(delay, min(delay * 2 ** min(failures - 1, 5), _MIRROR_MAX_WRITE_BACKOFF))
         with store.db:
-            store.db.execute("""INSERT INTO postiz_mirror_work
+            # A concurrent edit, cancellation or miss reset the pause. Only schedule for the slot we read.
+            changed = store.db.execute("""INSERT INTO postiz_mirror_work
                 (tenant_slug,slot_id,channel_id,next_attempt_at,write_failures)
-                VALUES (?,?,?,?,?) ON CONFLICT(tenant_slug,slot_id,channel_id)
+                SELECT tenant_slug,id,?,?,? FROM slot
+                WHERE tenant_slug=? AND id=? AND version=? AND cancelled=? AND missed=?
+                ON CONFLICT(tenant_slug,slot_id,channel_id)
                 DO UPDATE SET next_attempt_at=excluded.next_attempt_at,write_failures=excluded.write_failures""",
-                             (*key, utc_text(clock() + delay), failures))
-            if clear_uploads:
+                (channel_id, utc_text(clock() + delay), failures, tenant.slug, slot.id,
+                 slot.version, slot.cancelled, slot.missed)).rowcount
+            if changed and clear_uploads:
                 store.db.execute(f"""UPDATE postiz_mirror_work SET slot_hash=NULL,upload_scope=NULL,uploads=NULL
                                      WHERE {_DRAFT_KEY}""", key)
 
@@ -323,6 +339,7 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             if not isinstance(adapter, PostizPublisher):
                 raise ValueError("draft mirror needs a Postiz publisher")
             scopes[(tenant.slug, channel_id)] = adapter.rate_scope
+            _wire_draft_update(store, adapter, key)
 
             if row is not None and row["post_id"] is None:
                 def remember(post_id: str) -> None:
@@ -337,7 +354,8 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
                     drafts.pop((slot.id, channel_id))
                     report.deferred += 1
                     emit(f"draft fence cleared {slot.id}/{channel_id}: no matching Postiz post")
-                    schedule(key, _MIRROR_INTERVAL, clear_uploads=True)
+                    # Preserve the failed write count and reusable uploads until creation succeeds.
+                    schedule(slot, channel_id, _MIRROR_INTERVAL, clear_uploads=remove, retry_create=not remove)
                     continue
                 row = store.db.execute(f"SELECT * FROM postiz_draft WHERE {_DRAFT_KEY}", key).fetchone()
                 drafts[(slot.id, channel_id)] = row
@@ -358,8 +376,10 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             missing = False
             if row is not None:
                 missing = not adapter.draft_exists(_draft_ref(row), slot, channel)
+                if not missing and row["fingerprint"] is None:
+                    row = store.db.execute(f"SELECT * FROM postiz_draft WHERE {_DRAFT_KEY}", key).fetchone()
                 if not missing and row["slot_hash"] == slot_hash:
-                    schedule(key, _MIRROR_INTERVAL, clear_uploads=True)
+                    schedule(slot, channel_id, _MIRROR_INTERVAL, clear_uploads=True)
                     continue
             # Only writes to POST /posts count towards API_LIMIT. A read or DELETE can run even
             # while the bucket is empty or reserved for a due publication.
@@ -376,7 +396,7 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
                 row = None
             _sync_draft(store, adapter, slot, channel, row, media, slot_hash,
                         None if missing else work.get((slot.id, channel_id)))
-            schedule(key, _MIRROR_INTERVAL, clear_uploads=True)
+            schedule(slot, channel_id, _MIRROR_INTERVAL, clear_uploads=True)
             report.synced += 1
         except PolicyBlocked as exc:
             report.deferred += 1
@@ -385,12 +405,12 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             if reserved:
                 assert isinstance(adapter, PostizPublisher)
                 store.postpone_postiz(tenant.slug, adapter.rate_scope, adapter.api_limit, clock(), exc.retry_after)
-            schedule(key, max(_MIRROR_INTERVAL, timedelta(seconds=exc.retry_after)), write_failed=reserved)
+            schedule(slot, channel_id, max(_MIRROR_INTERVAL, timedelta(seconds=exc.retry_after)), write_failed=reserved)
             report.deferred += 1
             emit(f"draft deferred {slot.id}/{channel_id}: {exc}")
         except (PublisherError, ValueError, OSError) as exc:
             delay = _MIRROR_REJECTION_BACKOFF if isinstance(exc, PublishRejected) else _MIRROR_INTERVAL
-            schedule(key, delay, write_failed=reserved)
+            schedule(slot, channel_id, delay, write_failed=reserved)
             report.failed += 1
             emit(f"draft sync failed {slot.id}/{channel_id}: {exc}")
     return report
@@ -493,8 +513,11 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
                 raise PolicyBlocked(", ".join(violations))
 
         try:
-            adapter = factory(tenant.channel(delivery.channel_id), client, read_gate,
-                              lambda result, d=delivery: store.checkpoint(d, result))
+            channel = tenant.channel(delivery.channel_id)
+            # The direct Bot API has no lookup for a lost reply. Only delivery-resolve can add evidence.
+            if delivery.state == State.UNKNOWN and channel.publisher == "telegram":
+                continue
+            adapter = factory(channel, client, read_gate, lambda result, d=delivery: store.checkpoint(d, result))
             wire(adapter)
             read_gate()
             result = adapter.reconcile(delivery)

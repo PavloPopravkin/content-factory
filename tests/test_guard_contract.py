@@ -12,13 +12,13 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from content_factory import guard_journal, scheduler
+from content_factory import guard_journal, health, scheduler
 from content_factory.admission import ReserveRequest, StepRequest, decide, decide_step, link_post
 from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.models import IMPORTED_DELIVERY_PREFIX, ActivePublisher, Result, Slot, State
 from content_factory.publishers.postiz import PostizPublisher
 from content_factory.shabbat import check as shabbat_check
-from content_factory.storage import Store, Via
+from content_factory.storage import Store, Via, utc_text
 from guardkit import (KEYS, LEASE_S, ORG, ORG_KEY, OTHER_KEY, OTHER_ORG, POST, SECRET, WED, Clock, build_world,
                       rows, second_tenant)
 
@@ -693,6 +693,13 @@ def test_next_tick_repairs_a_late_report_after_a_previous_terminal_checkpoint(
     assert (event["tenant_slug"], event["slot_id"], event["delivery_id"]) == (
         repaired.tenant_slug, repaired.slot_id, repaired.id)
     assert json.loads(event["details"])["previous_state"] == terminal
+    at = world.clock()
+    with world.store.db:
+        world.store.db.execute("UPDATE event_log SET at=? WHERE event='delivery_guard_late_effect'", (utc_text(at),))
+    alarm = health.check_slots(world.store.db, [world.tenant], at)
+    assert alarm.status is health.Status.FAIL and "late effect" in alarm.detail
+    expired = at + health.SLOT_ALARM + timedelta(seconds=1)
+    assert health.check_slots(world.store.db, [world.tenant], expired).status is health.Status.OK
 
 
 @pytest.mark.parametrize("case", ["different_post", "different_slot", "different_publisher", "legacy_import",
