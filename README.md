@@ -127,6 +127,8 @@ clean() {
     docker compose --env-file "$state/compose.env" --env-file "$state/clean.env" -p postiz-cf-clean \
     -f deploy/compose.test.yml -f deploy/compose.demo.yml "${ipam[@]}" -f deploy/compose.clean.yml "$@")
 }
+# Later blocks add these below. A value inherited from the caller's shell is dropped here, before any block reads it.
+unset factory_rev postiz_image stt_image stt_image_id photo_update photo_message voice_update voice_message close_update close_message voice_words slot
 RC
 } > cf-clean.rc
 cat cf-clean.rc
@@ -144,8 +146,12 @@ git clone --quiet ${CF_FACTORY_REF:+--branch "$CF_FACTORY_REF"} "$CF_FACTORY_SRC
 git clone --quiet ${CF_POSTIZ_REF:+--branch "$CF_POSTIZ_REF"} "$CF_POSTIZ_SRC" "$postiz"
 python3 -m venv "$venv"
 "$venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir "$factory"
-printf '%s=%q\n' factory_rev "$(git -C "$factory" rev-parse HEAD | cut -c1-7)" \
-  postiz_image "postiz-cf-clean:$(git -C "$postiz" rev-parse HEAD | cut -c1-7)" >> cf-clean.rc
+# The voice note of block 8: without it the run would stop only there, after the builds.
+test -s "$factory/examples/clean-install/materials/voice.ogg" ||
+  { echo "voice fixture missing: examples/clean-install/materials/voice.ogg is not in the factory clone" >&2; exit 1; }
+factory_rev=$(git -C "$factory" rev-parse HEAD | cut -c1-7)
+postiz_image=postiz-cf-clean:$(git -C "$postiz" rev-parse HEAD | cut -c1-7)
+printf '%s=%q\n' factory_rev "$factory_rev" postiz_image "$postiz_image" >> cf-clean.rc
 tail -n 2 cf-clean.rc
 ```
 <!-- /clean-install:2 -->
@@ -165,19 +171,29 @@ test "$(docker image inspect "$postiz_image" --format '{{index .Config.Labels "c
 <!-- /clean-install:3 -->
 
 **4. Build the speech service.** `cft-stt` is whisper.cpp v1.8.2 with its model (about 600 MB, checked by SHA-256),
-built from the factory's [deploy/stt](deploy/stt). The bot sends voice notes to it; this run sends a photo and text.
+built from the factory's [deploy/stt](deploy/stt). The bot sends the voice note of block 8 to it. The image gets a tag
+of this install alone (`postiz-cf-clean-stt:whisper-v1.8.2-<random>`), so the build never moves or reuses an image of
+another project; block 13 removes that tag. A second run of the block builds the recorded tag again (fast while Docker
+keeps the build cache), and only while the tag is free or still names the image this install built.
 
 <!-- clean-install:4 -->
 ```bash
 . ./cf-clean.rc
-# Fork detail not final: compose.demo.yml runs the image cft-stt:whisper-v1.8.2, a name without the project prefix.
-# A build over an existing tag would move the image under other Compose projects of this host, so the image is built
-# only when the tag is missing.
-if docker image inspect cft-stt:whisper-v1.8.2 >/dev/null 2>&1; then
-  echo "cft-stt:whisper-v1.8.2 is present: reused"
-else
-  docker build -t cft-stt:whisper-v1.8.2 "$factory/deploy/stt"
+recorded=${stt_image:-}  # set when this block runs a second time
+[ -n "$recorded" ] || stt_image=postiz-cf-clean-stt:whisper-v1.8.2-$(openssl rand -hex 4)
+# `docker image ls` prints nothing for a free tag and fails when the daemon does not answer; `inspect` fails for both.
+present=$(docker image ls -q "$stt_image")
+if [ -n "$present" ]; then
+  found=$(docker image inspect --format '{{.Id}}' "$stt_image")
+  [ "$found" = "${stt_image_id:-}" ] ||
+    { echo "$stt_image is $found, this install built ${stt_image_id:-nothing}: not built over" >&2; exit 1; }
 fi
+[ -n "$recorded" ] || printf '%s=%q\n' stt_image "$stt_image" >> cf-clean.rc
+docker build -t "$stt_image" "$factory/deploy/stt"
+stt_image_id=$(docker image inspect --format '{{.Id}}' "$stt_image")  # a failed inspect stops here, nothing is recorded
+sed -i '/^stt_image_id=/d' cf-clean.rc
+printf '%s=%q\n' stt_image_id "$stt_image_id" >> cf-clean.rc
+tail -n 2 cf-clean.rc
 ```
 <!-- /clean-install:4 -->
 
@@ -214,20 +230,21 @@ cf tenant validate "$state/tenants/demo/tenant.yaml"
 (
   cd "$postiz"
   umask 077
-  python3 - "$state" "$factory_rev" > "$state/clean.env" <<'PY'
+  python3 - "$state" "$factory_rev" "$stt_image" > "$state/clean.env" <<'PY'
 import json
 import os
 from pathlib import Path
 import secrets
 import sys
 
-state, rev = str(Path(sys.argv[1]).resolve()), sys.argv[2]
+state, rev, stt_image = str(Path(sys.argv[1]).resolve()), sys.argv[2], sys.argv[3]
 identity = json.loads(Path("deploy/stand/fixtures/identity.json").read_text())
 # The overlay binds $CFT_CLEAN_STATE/factory-data; compose.demo.yml still requires CFT_DEMO_DATA, the overlay replaces it.
 print(f"CFT_CLEAN_STATE={state}")
 print(f"CF_TENANTS_ROOT={state}/tenants")
 print(f"CFT_DEMO_DATA={state}/factory-data")
 print(f"CFT_DEMO_FACTORY_REV={rev}")
+print(f"CFT_STT_IMAGE={stt_image}")
 print(f"CFT_DEMO_UID={os.getuid()}")
 print(f"CFT_DEMO_GID={os.getgid()}")
 print(f"CFT_DEMO_ORG_API_KEY={identity['org_api_key']}")
@@ -250,6 +267,9 @@ the Postiz web user is an organization admin linked to that member.
 ```bash
 . ./cf-clean.rc
 clean config -q
+# A fork without CFT_STT_IMAGE would run the shared tag of another project: refuse before anything starts.
+clean config --images | grep -Fx -e "$stt_image" >/dev/null ||
+  { echo "the rendered compose does not run $stt_image (does the fork's compose.demo.yml read CFT_STT_IMAGE?)" >&2; exit 1; }
 # The up recreates stand containers and adds the overlay's, and it may do so before it fails: record the project's
 # IDs again whatever the up said, so that block 13 can remove what is there, then let the block fail on the up.
 up=0
@@ -278,10 +298,16 @@ clean logs --tail 5 cft-tick
 ```
 <!-- /clean-install:7 -->
 
-**8. Materials into the bot.** A synthetic photo (drawn here, no camera, no stock), a caption, then "готово", which
-closes the batch. The simulator turns each request into a real Telegram update for the bot. The block waits for the
-bot's success reply to "готово" (`batch_finished` in `src/content_factory/bot/texts.py`, in any of its languages) and
-fails after 120 s with the bot's answers when any other reply, an error text included, came instead.
+**8. Materials into the bot.** A synthetic photo (drawn here, no camera, no stock) with a caption, a synthetic voice
+note ([examples/clean-install/materials](examples/clean-install/materials/README.md)), then "готово", which closes the
+batch. The simulator turns each request into a real Telegram update for the bot. The block keeps the ID of each update in
+`cf-clean.rc`: a second run sends nothing again and goes on waiting for the same updates. A send whose answer was lost
+stays there as `unconfirmed`: the bot may already have that update, so the next run sends nothing and stops; remove the
+install with block 13 and start a new one. The block waits for the bot's success reply after this "готово"
+(`batch_finished` in `src/content_factory/bot/texts.py`, in any of its languages) and fails with the bot's answers when
+only other replies, an error text included, came within the limit. Then it waits for the transcript of `cft-stt`: at
+least two of the three key words of the note, whatever the case and the punctuation. Both limits are estimates from the
+bot's constants with half as much again on top: about five minutes for the reply, about fifteen for the transcript.
 
 <!-- clean-install:8 -->
 ```bash
@@ -299,34 +325,95 @@ for x in (330, 470, 610, 750):
     draw.arc((x - 60, 560, x + 60, 820), 250, 290, fill="#f3d9a4", width=14)
 image.save(sys.argv[1], "JPEG", quality=88)
 PY
-curl -fsS --form-string 'text=Свіжий житній хліб з печі' -F 'photo=@materials/kolos-bread.jpg;type=image/jpeg' \
-  "http://127.0.0.1:$CFT_PORT/sim/inject"
-echo
-curl -fsS -H 'Content-Type: application/json' -d '{"text":"готово"}' "http://127.0.0.1:$CFT_PORT/sim/inject"
-echo
-"$venv/bin/python" - "http://127.0.0.1:$CFT_PORT/sim/log?wait=0" <<'PY'
+send() {  # NAME_update CURL-ARGS...: one update to the bot, sent once; records its ID and its message's (NAME_message)
+  local name=$1 answer ids
+  shift
+  if [ "${!name:-}" = unconfirmed ]; then
+    echo "$name is unconfirmed: the bot may already have this update, nothing is sent again; start a new install" >&2
+    exit 1
+  fi
+  if [ -n "${!name:-}" ]; then echo "$name=${!name}: sent before"; return; fi
+  echo "$name=unconfirmed" >> cf-clean.rc  # before the send: a lost answer must not lead to a second one
+  answer=$(curl -fsS "$@" "http://127.0.0.1:$CFT_PORT/sim/inject")
+  ids=$("$venv/bin/python" -c 'import json, sys
+update = json.loads(sys.argv[1])["update"]
+print(int(update["update_id"]), int(update["message"]["message_id"]))' "$answer")
+  sed -i "s/^$name=unconfirmed\$/$name=${ids% *}\n${name%_update}_message=${ids#* }/" cf-clean.rc
+  . ./cf-clean.rc
+  echo "$name=${!name}"
+}
+send photo_update --form-string 'text=Свіжий житній хліб з печі' -F 'photo=@materials/kolos-bread.jpg;type=image/jpeg'
+send voice_update -F "voice=@$factory/examples/clean-install/materials/voice.ogg;type=audio/ogg"
+send close_update -H 'Content-Type: application/json' -d '{"text":"готово"}'
+"$venv/bin/python" - "http://127.0.0.1:$CFT_PORT/sim/log?wait=0" "$close_message" <<'PY'
 import json
 import sys
 import time
 import urllib.request
 
 from content_factory.bot.texts import TEXTS
+from content_factory.bot.voice import VOICE_RUNTIME
 
 # The reply that closes a batch ("Сбор материалов завершён. Готовлю пост."): the same phrase of every language.
 success = {phrases["batch_finished"] for phrases in TEXTS.values()}
-deadline = time.monotonic() + 120
+# The bot may transcribe the voice note before it answers: one transcription (90 s) and 90 s for everything else, x 1.5.
+limit = int(1.5 * (VOICE_RUNTIME.total_seconds() + 90))
+close = int(sys.argv[2])  # the log numbers the messages of both sides in one sequence: later answers have a higher ID
+deadline = time.monotonic() + limit
 while True:
     with urllib.request.urlopen(sys.argv[1], timeout=30) as reply:
         messages = json.load(reply)["messages"]
-    done = [i for i, m in enumerate(messages) if m.get("side") != "bot" and m.get("text") == "готово"]
-    answers = [m.get("text", "") for m in messages[done[-1] + 1:] if m.get("side") == "bot"] if done else []
+    answers = [m.get("text", "") for m in messages if m.get("side") == "bot" and m["id"] > close]
     finished = any(answer in success for answer in answers)
     if finished or time.monotonic() > deadline:
         for message in messages:
             print(f"{message.get('side')}: {message.get('text', '')[:120]}")
         if not finished:
-            sys.exit(f"the bot did not answer 'готово' with the batch-finished reply within 120 s (answers: {answers})")
+            sys.exit(f"the bot did not answer 'готово' with the batch-finished reply within {limit} s (answers: {answers})")
         break
+    time.sleep(2)
+PY
+voice_words="bread bakery morning"  # of the text in examples/clean-install/materials/README.md
+printf '%s=%q\n' voice_words "$voice_words" >> cf-clean.rc
+"$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$voice_update" "$voice_words" <<'PY'
+import re
+import sqlite3
+import sys
+import time
+
+from content_factory.bot.app import BotSettings
+from content_factory.bot.ingress import RETRY_AFTER_S, VOICE_MAX_ATTEMPTS, VOICE_RETRY_STEP
+from content_factory.bot.voice import VOICE_RUNTIME
+
+db, update, words = sys.argv[1], int(sys.argv[2]), sys.argv[3].split()
+# An estimate, not a bound: one failed download and its pause (60 s), every transcription up to its limit (3 x 90 s),
+# the growing pauses between them (60 + 120 s), the wait for the bot's next round before each of these (4 x 2 s), and
+# 60 s for the HTTP calls around them. Half as much again on top covers what the sum leaves out.
+limit = int(1.5 * (RETRY_AFTER_S + VOICE_MAX_ATTEMPTS * VOICE_RUNTIME.total_seconds()
+                   + sum(n * VOICE_RETRY_STEP.total_seconds() for n in range(1, VOICE_MAX_ATTEMPTS))
+                   + (VOICE_MAX_ATTEMPTS + 1) * BotSettings.pump_interval + 60))
+deadline = time.monotonic() + limit
+while True:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    try:
+        voice = con.execute("""SELECT u.media_error, u.asset_id, json_extract(a.data, '$.transcript'), u.voice_attempts
+                               FROM ingress_update u LEFT JOIN asset a ON a.id=u.asset_id AND a.tenant_slug=u.tenant_slug
+                               WHERE u.tenant_slug='kolos' AND u.kind='voice' AND u.bot_id='7001' AND u.update_id=?""",
+                            (update,)).fetchone()
+    finally:
+        con.close()
+    if voice and voice[0]:
+        sys.exit(f"the voice note was not transcribed: {voice[0]}")
+    if voice and voice[1]:
+        transcript = voice[2] or ""
+        heard = set(re.findall(r"\w+", transcript.casefold()))
+        if len(heard.intersection(words)) < 2:
+            sys.exit(f"the transcript has fewer than two of the words {words}: {transcript!r}")
+        print(f"voice transcript: {transcript}")
+        break
+    if time.monotonic() > deadline:
+        sys.exit(f"no transcript of the voice note within {limit} s "
+                 + (f"({voice[3]} attempts)" if voice else f"(the bot stored no voice note of kolos in update {update})"))
     time.sleep(2)
 PY
 ```
@@ -498,15 +585,30 @@ PY
 <!-- /clean-install:12 -->
 
 **13. Teardown.** `reset.sh --teardown` removes exactly the containers, volumes and networks recorded in
-`state/objects.json`, by ID, and refuses (changing nothing) when the install differs from the record. Images and the
-install directory stay; remove the directory yourself.
+`state/objects.json`, by ID, and refuses (changing nothing) when the install differs from the record. Then the speech
+image of block 4 goes: its own tag, and only while that tag still names the image this install built. The other images
+and the install directory stay; remove the directory yourself.
 
 <!-- clean-install:13 -->
 ```bash
 . ./cf-clean.rc
 # Removes exactly the IDs recorded in block 7, never by label or name; a dry run first prints what it will remove.
-(cd "$postiz" && deploy/stand/reset.sh --teardown "$state")
-(cd "$postiz" && deploy/stand/reset.sh --teardown "$state" --apply)
+if [ -f "$state/objects.json" ]; then
+  (cd "$postiz" && deploy/stand/reset.sh --teardown "$state")
+  (cd "$postiz" && deploy/stand/reset.sh --teardown "$state" --apply)
+else
+  echo "no $state/objects.json: the install stopped before its containers were recorded"
+fi
+# By tag, never by ID and never with --force: the same image under another project's tag stays.
+if [ -n "${stt_image:-}" ]; then
+  present=$(docker image ls -q "$stt_image")  # empty: no such image; a daemon that does not answer fails the block
+  if [ -n "$present" ]; then
+    found=$(docker image inspect --format '{{.Id}}' "$stt_image")
+    [ "$found" = "${stt_image_id:-}" ] ||
+      { echo "$stt_image is now $found, this install built ${stt_image_id:-nothing}: left alone" >&2; exit 1; }
+    docker image rm "$stt_image"
+  fi
+fi
 ```
 <!-- /clean-install:13 -->
 
@@ -517,7 +619,7 @@ result. Nothing of the caller's environment reaches the install:
 
 - Preflight, before anything starts: the Shabbat window through `content_factory.shabbat` for the whole run horizon
   (default 180 minutes, `--horizon`): window open or near prints `HOLD` and exits 10; then the port (not 4007, 4017,
-  4027 or 4047, and free); then the host, one line naming the first requirement it lacks (Linux amd64; git, curl,
+  4027 or 4047, and free); then the voice fixture (OGG Opus, under 100 KB); then the host, one line naming the first requirement it lacks (Linux amd64; git, curl,
   `ss`, `openssl`; rootful Docker on `/var/run/docker.sock` with Compose v2 and buildx; python3 3.12 or newer with
   `venv`; `/usr/bin/python3` with the system tzdata; bubblewrap that starts a jail); then 25 GB free next to the root
   and in the Docker root.
@@ -533,12 +635,15 @@ result. Nothing of the caller's environment reaches the install:
   config, which holds the install's secrets); at the end no credential file in `home/`.
 - Checks: exactly one receipt in the stub, with a message ID; the delivery of the slot is `published` and `cf status`
   shows, under the slot's own line, a `release_id` equal to the receipt's message ID (a missing ID never matches);
-  the approval audit says `via=admin` for the slot's current version; `demo` has no Postiz row.
+  the approval audit says `via=admin` for the slot's current version; `demo` has no Postiz row; the voice
+  note that block 8 sent (found by its update ID) has a transcript with its key words, the slot was made by the curator
+  job of that note's batch, and the transcript is in the notes of that job.
 - Without `--keep` it then runs block 13 and removes only its own root; with `--keep` the install stays up, for a
   recording. It never names another Compose project.
 
-It prints one line, `PASS curator=offline voice=skipped dist=build t=<seconds>s` (exit 0) or `FAIL <step> <reason>`
-(exit 1). `dist=cache` appears only when `build.sh` reported that it reused the dist cache; an empty or stale cache
+It prints one line, `PASS curator=offline voice=ok dist=build t=<seconds>s` (exit 0) or `FAIL <step> <reason>`
+(exit 1). Voice is part of every run: a missing fixture fails the preflight, a missing transcript fails step `bot`, a
+transcript that did not reach the curator fails `check-voice`. `dist=cache` appears only when `build.sh` reported that it reused the dist cache; an empty or stale cache
 gives `dist=build`. The logs of every block are in `<root>/check/logs`; a failed run keeps the root.
 
 ## CLI

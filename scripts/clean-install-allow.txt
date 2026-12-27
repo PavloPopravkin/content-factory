@@ -36,6 +36,15 @@ factory tests/shadow_yh_daily_mock.sh
 factory tests/test_shadow_daily.py
 factory tests/test_importers.py home/www/server-root/scripts/lib/shabbat.py
 
+# Units, backup and handoff of the author's own server; no block of the clean install reads them.
+factory deploy/yourhelp/*
+factory ops/*
+factory tests/test_yourhelp_units.py
+factory tests/test_yourhelp_bootstrap.py
+factory tests/test_yourhelp_handoff.py
+factory tests/test_postiz_prod_backup.py
+factory src/content_factory/shadow_evidence.py /root/compute/yourhelp-autopost
+
 # --- factory: source lines that only look like author paths ---
 factory src/content_factory/models.py environment/vault name
 factory src/content_factory/storage.py mint and spend

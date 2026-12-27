@@ -15,8 +15,8 @@
 #
 # Preflight, before anything is created or started: the README blocks; the Shabbat window through the factory's
 # content_factory.shabbat (the places of examples/tenants/{kolos,demo} plus the platform envelope) for the whole
-# horizon of the run (exit 10, HOLD); the port (not 4007, 4017, 4027, 4047, and free on 127.0.0.1); the host, each
-# requirement named when it is missing (Linux amd64, git, curl, ss, openssl, rootful Docker on /var/run/docker.sock
+# horizon of the run (exit 10, HOLD); the port (not 4007, 4017, 4027, 4047, and free on 127.0.0.1); the voice fixture
+# examples/clean-install/materials/voice.ogg (OGG Opus, under 100 KB); the host, each requirement named when it is missing (Linux amd64, git, curl, ss, openssl, rootful Docker on /var/run/docker.sock
 # with compose v2 and buildx, python3 3.12+ with venv, /usr/bin/python3 with system tzdata, bubblewrap that starts a
 # jail); 25 GB free next to the root and in the Docker root.
 # Gates: the factory clone's README has the same blocks; no author path (any user's /home/<user>/ or /Users/<user>/
@@ -24,12 +24,14 @@
 # `docker compose config` lies under the root (only the bind list is kept, the config holds secrets); at the end no
 # credential file in $root/home. Checks: one receipt with a message_id in the stub, the slot's delivery published
 # with that release ID, shown by `cf status` under the slot's own line, the approval audit via=admin of the slot's
-# current version, no Postiz row of tenant demo.
+# current version, no Postiz row of tenant demo, the slot made by the curator job of the batch of the voice note that
+# block 8 sent (by its update ID), with the transcript (and its key words) in that job's notes. Every run includes
+# voice: voice=ok is printed only after that check.
 # A relative --postiz-src, --factory-src or --dist-cache is resolved against the caller's cwd, not the root.
 # Without --keep the teardown block runs and a passing run removes its root; with --keep the install stays up.
 # Only the project of the README (postiz-cf-clean) is used; a block naming another project fails the preflight.
 #
-# Output: one line on stdout, `PASS curator=offline voice=<ok|skipped> dist=<build|cache> t=<seconds>s` or
+# Output: one line on stdout, `PASS curator=offline voice=ok dist=<build|cache> t=<seconds>s` or
 # `FAIL <step> <reason>`, or `HOLD shabbat ...`; dist=cache only when build.sh printed dist=cache (it reused the
 # cache). Progress goes to stderr, block logs to $root/check/logs.
 # Exit: 0 PASS, 1 FAIL, 2 usage, 10 HOLD (Shabbat window open or within the horizon; nothing started).
@@ -48,6 +50,7 @@ MIN_FREE_GB=25
 CLEAN_PATH=/usr/local/bin:/usr/bin:/bin
 DOCKER_SOCK=/var/run/docker.sock   # reset.sh pins this socket; rootless Docker has another one
 SYSTEM_PYTHON=/usr/bin/python3     # the command of examples/tenants/kolos/curator.yaml
+VOICE_FIXTURE=$REPO/examples/clean-install/materials/voice.ogg
 BLOCK_TIMEOUT=${CF_CLEAN_BLOCK_TIMEOUT:-3600}
 
 say() { printf '[clean-install %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
@@ -194,6 +197,24 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", int(sys.argv[1])))
     except OSError:
         sys.exit(1)
+PY
+}
+
+# voice_problem FILE: prints why the voice note cannot be used, or nothing.
+voice_problem() {
+  python3 -I - "$1" <<'PY'
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as source:
+        data = source.read(100_001)
+except OSError as exc:
+    print(f"voice fixture {sys.argv[1]}: {exc.strerror} (see the README next to it)")
+    sys.exit()
+if not data.startswith(b"OggS") or b"OpusHead" not in data[:256]:
+    print(f"voice fixture {sys.argv[1]} is not OGG Opus")
+elif len(data) > 100_000:
+    print(f"voice fixture {sys.argv[1]} is over 100 KB")
 PY
 }
 
@@ -454,7 +475,25 @@ if not db["kolos_drafts"] or not db["kolos_drafts"][0][0]:
     fail("check-audit", "no Postiz DRAFT recorded for the slot")
 if db["demo_postiz"][0][0] != 0:
     fail("check-demo", f"tenant demo has {db['demo_postiz'][0][0]} Postiz rows")
-print(f"receipt message {message}, published, via=admin, demo untouched")
+# Voice: what the bot stored for the update block 8 sent, and what the curator job of this slot was given to read. The
+# two belong together by the batch: an equal text in the job of another batch proves nothing.
+voices, jobs = db["voices"], db["curator_jobs"]
+words = (check / "voice-words.txt").read_text(encoding="utf-8").split()
+if len(voices) != 1:
+    fail("check-voice", f"{len(voices)} voice notes of kolos for the update that block 8 sent, expected 1")
+transcript, media_error, batch = voices[0]
+if missing(transcript):
+    fail("check-voice", f"the voice note has no transcript (media_error {media_error})")
+if len(set(re.findall(r"\w+", transcript.casefold())).intersection(words)) < 2:
+    fail("check-voice", f"the transcript has fewer than two of the words {words}: {transcript!r}")
+if len(jobs) != 1:
+    fail("check-voice", f"{len(jobs)} curator jobs made slot {slot}, expected 1")
+job_batch, notes = jobs[0]
+if missing(batch) or job_batch != batch:
+    fail("check-voice", f"the voice note is in batch {batch}, slot {slot} was made from batch {job_batch}")
+if transcript not in (notes or ""):
+    fail("check-voice", f"the transcript is not in the notes of the curator job of slot {slot}")
+print(f"receipt message {message}, published, via=admin, demo untouched, voice in the curator's notes")
 PY
 }
 
@@ -473,13 +512,16 @@ with urllib.request.urlopen("https://cft-fake/receipts", context=context, timeou
 PY
 cf status --tenant kolos > check/status.txt
 printf '%s\n' "$slot" > check/slot.txt
-"$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" > check/db.json <<'PY'
+printf '%s\n' "$voice_words" > check/voice-words.txt
+"$venv/bin/python" - "$state/factory-data/factory.sqlite3" "$slot" "$voice_update" > check/db.json <<'PY'
 import json
 import sqlite3
 import sys
 
+from content_factory.curator.runner import BOT_ATTEMPT_SUFFIX, BOT_BATCH_PREFIX
+
 con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
-slot = sys.argv[2]
+slot, voice_update = sys.argv[2], int(sys.argv[3])
 
 
 def rows(sql, *args):
@@ -494,6 +536,18 @@ print(json.dumps({
     "kolos_drafts": rows("SELECT post_id FROM postiz_draft WHERE tenant_slug='kolos' AND slot_id=?", slot),
     "demo_postiz": rows("""SELECT (SELECT count(*) FROM postiz_draft WHERE tenant_slug='demo')
                                 + (SELECT count(*) FROM postiz_post WHERE tenant_slug='demo')"""),
+    "voices": rows("""SELECT json_extract(a.data, '$.transcript'), u.media_error, u.batch_id FROM ingress_update u
+                      LEFT JOIN asset a ON a.id=u.asset_id AND a.tenant_slug=u.tenant_slug
+                      WHERE u.tenant_slug='kolos' AND u.kind='voice' AND u.bot_id='7001' AND u.update_id=?""",
+                   voice_update),
+    # The batch of the job, from its key ("bot:<batch>", "bot:<batch>:attempt:<n>"; any other key names no batch), and
+    # its notes. A job's input is frozen when it is queued: these notes are what the runner wrote into input.json.
+    "curator_jobs": [[key.removeprefix(BOT_BATCH_PREFIX).partition(BOT_ATTEMPT_SUFFIX)[0]
+                      if key.startswith(BOT_BATCH_PREFIX) else None, notes] for key, notes in rows(
+        """SELECT j.batch_key, json_extract(j.input, '$.notes') FROM curator_job j
+           WHERE j.tenant_slug='kolos' AND j.state='done' AND EXISTS (
+             SELECT 1 FROM json_each(j.result, '$.slots') s
+             WHERE json_extract(s.value, '$.slot_id')=?)""", slot)],
 }))
 PY
 SH
@@ -524,6 +578,16 @@ dist_used() {
   local last
   last=$(sed -n 's/^dist=//p' "$1" 2>/dev/null | tail -n 1) || last=
   if [[ $last == cache ]]; then echo cache; else echo build; fi
+}
+
+# project_left: what Docker still holds of the install's project; exit 1 when the daemon does not answer, because an
+# empty list proves nothing then.
+project_left() {
+  local label="label=com.docker.compose.project=$PROJECT" containers volumes networks
+  containers=$(clean_docker ps -aq --filter "$label") || return 1
+  volumes=$(clean_docker volume ls -q --filter "$label") || return 1
+  networks=$(clean_docker network ls -q --filter "$label") || return 1
+  echo "$(wc -w <<<"$containers") containers, $(wc -w <<<"$volumes") volumes, $(wc -w <<<"$networks") networks"
 }
 
 # run_clean ROOT LOG FILE [VAR=VALUE...]: one block or snippet from the root, with nothing of this environment.
@@ -585,6 +649,8 @@ main() {
   fi
   problem=$(port_problem "$port")
   if [[ -n $problem ]]; then result_fail preflight "$problem"; return 1; fi
+  problem=$(voice_problem "$VOICE_FIXTURE")
+  if [[ -n $problem ]]; then result_fail preflight "$problem"; return 1; fi
   problem=$(host_problem)
   if [[ -n $problem ]]; then result_fail preflight "$problem"; return 1; fi
   mkdir -p -- "$root_parent"
@@ -639,20 +705,26 @@ main() {
   }
   snippet() {  # step writer
     "$2" "$root/check/$1.sh"
-    run_clean "$root" "$root/check/logs/$1.log" "$root/check/$1.sh" ||
+    run_clean "$root" "$root/check/logs/$1.log" "$root/check/$1.sh" DOCKER_HOST="unix://$DOCKER_SOCK" ||
       { fail_at "$1" "$(last_line "$root/check/logs/$1.log")"; return 1; }
   }
   rc_value() {  # name: a value of cf-clean.rc (its paths), read by bash itself
     bash --noprofile --norc -c '. "$1/cf-clean.rc"; printf %s "${!2}"' _ "$root" "$1"
   }
   teardown() {
-    [[ -f $root/state/objects.json ]] || { say "nothing recorded, nothing to tear down"; return 0; }
+    if [[ ! -f $root/state/objects.json ]]; then
+      # Stopped before the stand: at most the speech image of block 4 is there, and the teardown block removes it.
+      grep -q '^stt_image=' "$root/cf-clean.rc" 2>/dev/null || { say "nothing recorded, nothing to tear down"; return 0; }
+      run_step ${#STEPS[@]}
+      return
+    fi
     run_step ${#STEPS[@]} || return 1
     # The teardown block exits 0: the project must also be empty and the port free.
     local left
-    left="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | wc -l) containers,"
-    left+=" $(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l) volumes,"
-    left+=" $(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT" | wc -l) networks"
+    if ! left=$(project_left); then
+      failed_reason="docker does not answer after the teardown: $PROJECT is not proven empty"
+      return 1
+    fi
     if [[ $left != "0 containers, 0 volumes, 0 networks" ]] || [[ -n $(ss -Hltn "sport = :$port") ]]; then
       failed_reason="after the teardown $PROJECT still has $left; port $port: $(ss -Hltn "sport = :$port" | wc -l) listeners"
       return 1
@@ -706,7 +778,7 @@ main() {
     fail_at "${reason%% *}" "${reason#* }"; finish_fail; return 1
   fi
   say "checks: $reason"
-  local seconds=$((SECONDS - started)) curator=custom voice=skipped dist=build
+  local seconds=$((SECONDS - started)) curator=custom voice=ok dist=build   # check_result has proven the voice
   grep -F 'offline_curator.py' "$root/state/tenants/kolos/curator.yaml" >/dev/null 2>&1 && curator=offline
   # dist=cache only when build.sh said it reused the cache; an empty or stale cache means a full build.
   dist=$(dist_used "$root/check/logs/3-${STEPS[2]}.log")
