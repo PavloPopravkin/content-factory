@@ -33,12 +33,15 @@ from ..facts import FactsPolicy
 _BRACES = re.compile(r"\{\{(.*?)\}\}", re.S)
 _WORD = re.compile(r"#?\w+")
 # What may stand between the words of a closed prose: spaces, ASCII punctuation and pictures. A list of what is allowed,
-# because Unicode draws letters in dozens of blocks (circled, squared, flags, combining, braille). Within the emoji
-# blocks the numbered dingbats and the pictures of words (BACK, TOP, 18, ABC, 100) stay out.
-_FREE = re.compile("[\\s!-/:-@\\[-`{-~\u2026"
-                   "\u2600-\u2775\u2794-\u27bf\ufe0f\u200d"
-                   "\U0001f300-\U0001f4ae\U0001f4b0-\U0001f518\U0001f525-\U0001f64f\U0001f680-\U0001f6ff"
-                   "\U0001f900-\U0001faff]")
+# because Unicode draws letters in dozens of blocks (circled, squared, flags, combining, braille).
+_PICTURE = (r"\u203c\u2049\u2194-\u2199\u231a\u231b\u23e9-\u23f3\u25aa\u25ab\u25b6\u25c0\u2600-\u27bf\u2b05-\u2b07\u2b1b\u2b1c"
+            r"\u2b50\u2b55\ufe0f\u200d\U0001f300-\U0001f64f\U0001f680-\U0001f6ff\U0001f7e0-\U0001f7eb\U0001f900-\U0001f9ff"
+            r"\U0001fa70-\U0001faff")
+# Pictures that show a word or a number: recycling codes, dice, numbered dingbats, ATM, 24, 8, calendar, 100, ZZZ,
+# BACK to ABC, clock faces, font sizes, WC, information, medals.
+_WRITTEN = (r"\u2673-\u2679\u2680-\u2685\u2776-\u2793\U0001f3e7\U0001f3ea\U0001f3b1\U0001f4a4\U0001f4af\U0001f4c5\U0001f4c6"
+            r"\U0001f519-\U0001f524\U0001f550-\U0001f567\U0001f5d3\U0001f5da\U0001f5db\U0001f6be\U0001f6c8\U0001f947-\U0001f949")
+_FREE = re.compile(rf"(?![{_WRITTEN}])[\s!-/:-@\[-`{{-~\u2026{_PICTURE}]")
 _REF = re.compile(r"claim:([a-z][a-z0-9_]*)(?:\.([0-9]{1,2}))?")
 
 
