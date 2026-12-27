@@ -10,10 +10,11 @@ from content_factory.facts import load_facts_policy
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "tenants"
 KOLOS = EXAMPLES / "kolos"
+YIA = Path(__file__).resolve().parents[1] / "tenants" / "yia"
 
 
 @pytest.mark.parametrize(
-    "directory", sorted(path for path in EXAMPLES.iterdir() if path.is_dir()), ids=lambda path: path.name
+    "directory", [*sorted(path for path in EXAMPLES.iterdir() if path.is_dir()), YIA], ids=lambda path: path.name
 )
 def test_example_tenant_validates_with_cli(directory):
     result = CliRunner().invoke(app, ["tenant", "validate", str(directory)])
@@ -52,3 +53,40 @@ def test_kolos_keeps_the_platform_rules_of_the_demo_tenant():
     assert channel.active_publisher == "factory" and channel.secret_ref == tenant.postiz_api_key_ref
     assert tenant.schedule.blackout == demo.schedule.blackout  # weekly and sunset Shabbat, the same margins
     assert tenant.shabbat_locations
+
+
+def test_yia_is_a_dry_charity_that_waits_for_approval():
+    tenant = load_tenant(YIA)
+
+    assert (tenant.slug, tenant.kind, tenant.approval.mode) == ("yia", "charity", "manual")
+    assert {c.id: c.type for c in tenant.channels} == {"yia-fb": "fb_page", "yia-ig": "ig"}
+    assert all(c.publisher == "dry" and c.active_publisher == "factory" for c in tenant.channels)
+    assert tenant.schedule.daily_caps["post"] == 1 and tuple(tenant.schedule.hours) == ("10:00", "20:00")
+    assert [place.name for place in tenant.shabbat_locations] == ["odesa"]
+
+
+def test_yia_sample_captions_compose_from_pinned_facts():
+    import re
+
+    from content_factory.curator.compose import compose
+
+    tenant = load_tenant(YIA)
+    policy = load_facts_policy(YIA / "claims.yaml", YIA / tenant.facts_ref, tenant_slug=tenant.slug)
+    assert tenant.facts_version == policy.version
+
+    # The indented blocks of curator.md are the captions the curator is told to copy.
+    text = (YIA / "curator.md").read_text(encoding="utf-8")
+    captions = [block for block in re.findall(r"(?:^(?: {4}.*)?\n)+", text, re.MULTILINE) if "{{claim:" in block]
+    assert len(captions) == 10
+    for caption in captions:
+        refs = re.findall(r"\{\{claim:([a-z][a-z0-9_]*)\}\}", caption)
+        composed = compose(caption, sorted(set(refs)), policy)
+        assert composed.ok, (caption, composed.reasons)
+
+
+def test_yia_disputed_claims_stay_on_hold():
+    tenant = load_tenant(YIA)
+    policy = load_facts_policy(YIA / "claims.yaml", YIA / tenant.facts_ref, tenant_slug=tenant.slug)
+
+    held = {claim.fact_id for claim in policy.claims.values() if claim.status == "hold"}
+    assert held == {"mentoring_lessons_done", "warrior_anonymous", "camp_years"}

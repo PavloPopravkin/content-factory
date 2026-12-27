@@ -1,0 +1,134 @@
+# Фонд "Молодь в Дії": закритий перелік тверджень (docs/facts.md).
+#
+# Кожне речення взяте дослівно з публічного сайту фонду, дата читання 2026-12-27. Самі речення, адреса сторінки
+# (source) і дата (checkedAt) лежать у facts.json, тут лише шлях до них. Цифра в тексті цього файлу не
+# завантажиться. Змінив facts.json - онови facts_version у tenant.yaml, старі апруви тоді недійсні.
+#
+# Дослівність: лапки замінені на прямі, довге тире на коротке, крапка в кінці заголовка додана.
+# Сум зборів, реквізитів і "зібрано" тут немає навмисно: вони змінюються.
+# hold = твердження є на сайті, але спірне. Куратор його не бачить, доки Pavel не вирішить.
+schema_version: 1
+tenant: yia
+facts_schema_version: 1
+
+claims:
+  # --- Фонд. https://youthinaction.com.ua/ , 2026-12-27
+  fund_mission: {texts: ["{text}"], slots: {text: fund.mission.text}}
+  fund_place: {texts: ["{text}."], slots: {text: fund.place.text}}
+  fund_motto: {texts: ["{home} {act}"], slots: {home: fund.home.text, act: fund.act.text}}
+  fund_why: {texts: ["{text}"], slots: {text: fund.why.text}}
+  fund_history: {texts: ["{text}"], slots: {text: fund.history.text}}
+  fund_founded: {texts: ["{text}"], slots: {text: fund.founded.text}}
+  fund_light: {texts: ["{text}"], slots: {text: fund.light.text}}
+  fund_site: {texts: ["{url}"], slots: {url: fund.site.text}, kind: url}
+
+  # --- Волонтерство. https://youthinaction.com.ua/ , 2026-12-27
+  volunteer_join: {texts: ["{text}"], slots: {text: volunteer.join.text}}
+  volunteer_lead: {texts: ["{text}"], slots: {text: volunteer.lead.text}}
+  volunteer_idea: {texts: ["{text}"], slots: {text: volunteer.idea.text}}
+  volunteer_form: {texts: ["{text}"], slots: {text: volunteer.form.text}}
+  volunteer_review: {texts: ["{text}"], slots: {text: volunteer.review.text}}
+  volunteer_answer: {texts: ["{text}"], slots: {text: volunteer.answer.text}}
+  volunteer_start: {texts: ["{text}."], slots: {text: volunteer.start.text}}
+
+  # --- Завершені проєкти, розділ "Завершені збори". https://youthinaction.com.ua/ , 2026-12-27
+  # Назва завжди йде разом із роками і словом "завершених".
+  done_clean_odesa:
+    texts: ["Серед завершених проєктів фонду - \"{title}\", {period}."]
+    slots: {title: completed.cleanOdesa.title, period: completed.cleanOdesa.period}
+  done_smile:
+    texts: ["Серед завершених проєктів фонду - \"{title}\", {period}."]
+    slots: {title: completed.smile.title, period: completed.smile.period}
+  done_water:
+    texts: ["Серед завершених проєктів фонду - \"{title}\", {period}."]
+    slots: {title: completed.water.title, period: completed.water.period}
+  done_forward:
+    texts: ["Серед завершених проєктів фонду - \"{title}\", {period}."]
+    slots: {title: completed.forward.title, period: completed.forward.period}
+
+  # --- Менторство, триває. https://youthinaction.com.ua/donation/mentorstvo-cherez-navchannya/ , 2026-12-27
+  mentoring_status: {texts: ["{text}."], slots: {text: mentoring.status.text}}
+  mentoring_what: {texts: ["{text}"], slots: {text: mentoring.what.text}}
+  mentoring_chance: {texts: ["{text}"], slots: {text: mentoring.chance.text}}
+  mentoring_visits: {texts: ["{text}"], slots: {text: mentoring.visits.text}}
+  mentoring_approach: {texts: ["{text}"], slots: {text: mentoring.approach.text}}
+  mentoring_future: {texts: ["{text}"], slots: {text: mentoring.future.text}}
+  mentoring_support: {texts: ["{text}"], slots: {text: mentoring.support.text}}
+  mentoring_monthly: {texts: ["{text}."], slots: {text: mentoring.monthly.text}}
+  mentoring_teachers: {texts: ["{text}."], slots: {text: mentoring.teachers.text}}
+  mentoring_lessons_done:
+    texts: ["{text}"]
+    slots: {text: mentoring.lessonsDone.text}
+    hold: "число уроків росте: Pavel підтверджує актуальне перед публікацією"
+
+  # --- CUPS, завершено у 2025. https://youthinaction.com.ua/donation/cups/ , 2026-12-27
+  cups_closed:
+    texts: ["CUPS. {text}: {period}."]
+    slots: {text: cups.closed.text, period: cups.closed.period}
+  cups_idea: {texts: ["{text}"], slots: {text: cups.idea.text}}
+  cups_stand: {texts: ["{text}"], slots: {text: cups.stand.text}}
+  cups_guests: {texts: ["{text}"], slots: {text: cups.guests.text}}
+  cups_change: {texts: ["{text}"], slots: {text: cups.change.text}}
+  cups_sets: {texts: ["{text}"], slots: {text: cups.sets.text}}
+  cups_medicine: {texts: ["{text}"], slots: {text: cups.medicine.text}}
+  cups_windows: {texts: ["{text}"], slots: {text: cups.windows.text}}
+  cups_addresses:
+    texts: ["{count} {text}."]
+    slots: {count: cups.addresses.count, text: cups.addresses.text}
+  cups_thanks: {texts: ["{text}"], slots: {text: cups.thanks.text}}
+  cups_link: {texts: ["{url}"], slots: {url: cups.link.text}, kind: url}
+
+  # --- Підтримка воїна, діє. https://youthinaction.com.ua/donation/pidtrymka-voina/ , 2026-12-27
+  # warrior_limits і warrior_crisis обов'язкові в кожному пості про асистента (policy.md).
+  warrior_title: {texts: ["{text}."], slots: {text: warrior.title.text}}
+  warrior_what: {texts: ["{text}"], slots: {text: warrior.what.text}}
+  # Джерело: головна сторінка, картка проєкту.
+  warrior_cost: {texts: ["{text}."], slots: {text: warrior.cost.text}}
+  warrior_anonymous:
+    texts: ["{text}"]
+    slots: {text: warrior.anonymous.text}
+    hold: "правило 2.4 на тій самій сторінці: фонд обробляє запитання і відповіді; Pavel вирішує, чи писати 'анонімно'"
+  warrior_limits: {texts: ["{text}"], slots: {text: warrior.limits.text}}
+  warrior_not_medical: {texts: ["{text}"], slots: {text: warrior.notMedical.text}}
+  # Один нероздільний блок: номер не може піти в пост без свого підпису.
+  warrior_crisis:
+    texts: ["{text} Lifeline Ukraine: {lifeline}. Лінія підтримки ветеранів і родин Українського ветеранського фонду: {veterans}. При загрозі життю: {emergency}."]
+    slots:
+      text: warrior.crisis.text
+      lifeline: warrior.crisis.lifeline
+      veterans: warrior.crisis.veterans
+      emergency: warrior.crisis.emergency
+  warrior_link: {texts: ["{url}"], slots: {url: warrior.link.text}, kind: url}
+
+  # --- Табір. https://youthinaction.com.ua/camp-home/ , 2026-12-27
+  # Сторінка підписана "Upgrade Camp", дат сезону на ній немає: про набір і зміни не пишемо.
+  camp_hero: {texts: ["{text}"], slots: {text: camp.hero.text}}
+  camp_air: {texts: ["{text}"], slots: {text: camp.air.text}}
+  camp_place: {texts: ["{text}"], slots: {text: camp.place.text}}
+  camp_friends: {texts: ["{text}"], slots: {text: camp.friends.text}}
+  camp_nature: {texts: ["{text}"], slots: {text: camp.nature.text}}
+  camp_workshops: {texts: ["{text}"], slots: {text: camp.workshops.text}}
+  camp_evenings: {texts: ["{text}"], slots: {text: camp.evenings.text}}
+  camp_years:
+    texts: ["{text}."]
+    slots: {text: camp.years.text}
+    hold: "решта лічильників сторінки стоїть на нулі, рік відліку не вказано: Pavel називає число"
+
+# Збіг за цілими словами, тому кожна форма окремо. Медичні обіцянки і Social Family лежать у facts.json
+# (prohibitedPublicClaims) і діють разом із цим списком.
+blocked_phrases:
+  - грант
+  - гранта
+  - гранту
+  - грантом
+  - гранті
+  - гранти
+  - грантів
+  - грантам
+  - грантами
+  - грантах
+  - грантовий
+  - грантова
+  - грантове
+  - грантові
+  - грантових
