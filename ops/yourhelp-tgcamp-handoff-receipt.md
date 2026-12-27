@@ -58,7 +58,7 @@ export CF_DB=<абсолютный путь рабочей базы>            
 export CF_TENANTS_ROOT=<рабочий каталог тенантов на /secure>  # то же значение, что в tick.env и health.env
 ```
 
-1. **Выпуск.** Собрать новый каталог из принятого коммита после ревью и полного прогона. Каталог `372a2ccb266b` устарел. Старый каталог не менять.
+1. **Выпуск.** Собрать новый каталог из принятого коммита после ревью и полного прогона. Каталоги `372a2ccb266b`, `9235723f8e61` и `842fd459809a` устарели: в них нет п.12, п.14 и п.15. До первого тика файл `/etc/content-factory/platform/places.json` должен стоять (пишет server-root): без него фабрика закрыта, код 9. Проверка: `"$RELEASE/venv/bin/python" -m content_factory.shabbat` вне шабата даёт 0 и `kyiv`. Старый каталог не менять.
 
    ```bash
    COMMIT=$(git rev-parse platform); RELEASE=/secure/automation/content-factory/releases/${COMMIT:0:12}
