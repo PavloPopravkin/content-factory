@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -224,9 +225,10 @@ def baseline() -> tuple[Location, ...]:
     raises `ShabbatError` with `ERR_NO_BASELINE`. There is no default place and no way to say "off"."""
     path = Path(os.environ.get(PLACES_ENV) or PLACES_FILE)
     try:
-        if not path.is_file():  # opening a pipe would wait for its writer
-            raise ValueError("not a regular file")
-        with path.open("rb") as file:
+        # Without O_NONBLOCK a pipe in place of the file would hold the check until somebody writes to it.
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise ValueError("not a regular file")
             data = file.read(PLACES_BYTES + 1)
         if len(data) > PLACES_BYTES:
             raise ValueError(f"over {PLACES_BYTES} bytes")
