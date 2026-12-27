@@ -214,7 +214,7 @@ def audit(facts: FactsPolicy | None, proposals: list[dict[str, Any]], captions: 
     for index, proposal in enumerate(proposals):
         composed = compose(proposal["caption"], proposal["claims"], fresh)
         outside = [r for r in composed.reasons
-                   if r.startswith("facts:") or "typed as prose" in r or "only ASCII letters" in r]
+                   if r.startswith("facts:") or "typed as prose" in r or "prose may use only" in r]
         proposed += [{"index": index, "reason": r} for r in outside]
     return {
         "facts_version": None if fresh is None else fresh.version,

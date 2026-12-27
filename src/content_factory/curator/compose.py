@@ -32,6 +32,13 @@ from ..facts import FactsPolicy
 # Anything inside double braces is a placeholder attempt; only `claim:<ref>` is one.
 _BRACES = re.compile(r"\{\{(.*?)\}\}", re.S)
 _WORD = re.compile(r"#?\w+")
+# What may stand between the words of a closed prose: spaces, ASCII punctuation and pictures. A list of what is allowed,
+# because Unicode draws letters in dozens of blocks (circled, squared, flags, combining, braille). Within the emoji
+# blocks the numbered dingbats and the pictures of words (BACK, TOP, 18, ABC, 100) stay out.
+_FREE = re.compile("[\\s!-/:-@\\[-`{-~\u2026"
+                   "\u2600-\u2775\u2794-\u27bf\ufe0f\u200d"
+                   "\U0001f300-\U0001f4ae\U0001f4b0-\U0001f518\U0001f525-\U0001f64f\U0001f680-\U0001f6ff"
+                   "\U0001f900-\U0001faff]")
 _REF = re.compile(r"claim:([a-z][a-z0-9_]*)(?:\.([0-9]{1,2}))?")
 
 
@@ -123,7 +130,8 @@ def compose(caption: str, declared: Sequence[str], facts: FactsPolicy | None) ->
         # slip past it while a reader still sees the word. Prose of a tenant with a claim catalogue is ASCII letters.
         reasons.append(f"claims: prose may use only ASCII letters (look-alike letters hide claims), found {lookalikes}")
     if facts.prose_words is not None:
-        strange = sorted(set(_WORD.findall(prose_text)) - facts.prose_words)
+        rest = _WORD.sub(lambda word: "" if word.group() in facts.prose_words else word.group(), prose_text)
+        strange = sorted({*_WORD.findall(rest), *_FREE.sub("", _WORD.sub("", rest))})
         if strange:
             reasons.append(f"claims: prose may use only the words {sorted(facts.prose_words)}, found {strange}")
     alone = facts.check_text(prose_text)

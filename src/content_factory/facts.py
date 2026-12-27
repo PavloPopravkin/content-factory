@@ -592,6 +592,7 @@ def load_facts_policy(claims_path: str | Path, facts_path: str | Path, *, tenant
     if any(not run for _, run in blocked):
         raise FactsError("a blocked phrase has no words")
     compiled = [_compile(claims_file.tenant, fact_id, spec, facts, blocked) for fact_id, spec in claims_file.claims.items()]
-    digest = _canonical_digest(claims_file.model_dump(mode="json"))
+    # The digest is compared with stored QA verdicts (media/qa.py): a key nobody set must not change it.
+    digest = _canonical_digest(claims_file.model_dump(mode="json", exclude={"prose_words"} if claims_file.prose_words is None else None))
     words = None if claims_file.prose_words is None else frozenset(claims_file.prose_words)
     return FactsPolicy(claims_file.tenant, facts, compiled, blocked_phrases, digest, claims_path, words)
