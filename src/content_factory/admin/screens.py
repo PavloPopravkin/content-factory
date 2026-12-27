@@ -142,7 +142,7 @@ def screen_router() -> APIRouter:
                 elif name == "plan":
                     model = views.plan_view(store, slug, data, query, now, request.app.state.img_hosts)
                 elif name == "approvals":
-                    model = views.approvals_view(store, slug, data, now)
+                    model = views.approvals_view(store, slug, data, now, request.app.state.img_hosts)
                 elif name == "policy":
                     model = views.policy_view(store, slug, data, now)
                 elif name == "channels":
@@ -188,8 +188,8 @@ def screen_router() -> APIRouter:
                 asset = store.get_asset(session.tenant_slug, asset_id) if asset_id in slot.all_media_ids else None
             except ValueError:
                 asset = None
-        mime = views.preview_type(asset) if asset else None
-        if mime is None or not views.is_local_file(asset.source):
+        mime = views.served_type(asset) if asset else None
+        if mime is None:
             raise HTTPException(404, "Page not found")
         return FileResponse(asset.source, media_type=mime, headers={"Content-Disposition": "inline"})
 

@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 from .. import shabbat
@@ -101,11 +101,18 @@ def image_origins(value: str | Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(origins))
 
 
-def thumbnails(media: list[dict[str, Any]], img_hosts: tuple[str, ...]) -> dict[str, Any]:
-    """Small tiles for a slot card. Only a photo at an allowlisted https origin becomes an <img> (the browser loads it,
-    the server never does); a video, a local file or any other URL is a plain tile of its kind, never a broken image."""
-    items = [{"kind": row["kind"], "image_url": row["source_url"] if row["kind"] == "photo"
-              and https_origin(row["source_url"]) in img_hosts else None} for row in media]
+def thumbnails(slot_id: str, media: list[dict[str, Any]], img_hosts: tuple[str, ...]) -> dict[str, Any]:
+    """Small tiles for a slot card. A photo becomes an <img> when the media route serves its file or when it is at an
+    allowlisted https origin (the browser loads it, the server never does); a video, a missing file or any other URL
+    is a plain tile of its kind, never a broken image."""
+    def image_url(row: dict[str, Any]) -> str | None:
+        if row["kind"] != "photo":
+            return None
+        if row["on_disk"]:
+            return f"/cf/media/{quote(slot_id, safe='')}/{quote(row['id'], safe='')}"
+        return row["source_url"] if https_origin(row["source_url"]) in img_hosts else None
+
+    items = [{"kind": row["kind"], "image_url": image_url(row)} for row in media]
     counts = Counter(row["kind"] for row in media)
     label = ", ".join(f"{n} {kind}{'' if n == 1 else 's'}" for kind, n in sorted(counts.items()))
     return {"tiles": items[:THUMBS_SHOWN], "more": max(0, len(items) - THUMBS_SHOWN), "label": label}
@@ -260,7 +267,9 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
         "SELECT postiz_post_id FROM postiz_post WHERE tenant_slug=? AND slot_id=? ORDER BY postiz_post_id", (slug, slot.id))]
     # Media that could not be read counts as video: the longer lead is the safe side of an unknown (7.1 fail closed).
     media_kind = "video" if hash_error or any(a.kind == "video" for a in media) else "photo" if media else None
-    shown = [asset_row(a) for a in media]
+    # `on_disk` is display only (approval still reads `previewable`): a legacy file that is not on this server would be
+    # a broken <img>, so the pages show a plain tile or say so instead.
+    shown = [{**asset_row(a), "on_disk": served_type(a) is not None} for a in media]
     # What the approver must not miss: a channel that publishes other words or other files than the shared ones.
     number = {asset_id: n for n, asset_id in enumerate(slot.all_media_ids, 1)}
     own = [{"channel_id": channel_id, "caption": content.caption, "media": None if content.media_ids is None
@@ -357,17 +366,19 @@ def is_local_file(path: str) -> bool:
         return False
 
 
+def served_type(asset: Asset) -> str | None:
+    """Content type when the media route serves this asset now, else None. The route and the pages share this rule."""
+    mime = preview_type(asset)
+    return mime if mime and is_local_file(asset.source) else None
+
+
 def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime,
                 img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     slug = session.tenant_slug
     row = slot_row(store, slug, slot, data, verify=True)
     row.update(card_state(row, now))
-    sources = {asset.id: asset.source for asset in store.media(slot)} if row["media"] else {}
     for asset in row["media"]:
-        asset["image_url"] = thumbnails([asset], img_hosts)["tiles"][0]["image_url"]
-        # Display only (approval still reads `previewable`): a legacy file that is not on this server would be a
-        # broken <img>, so the sheet says so instead.
-        asset["on_disk"] = asset["previewable"] and is_local_file(sources.get(asset["id"], ""))
+        asset["image_url"] = thumbnails(slot.id, [asset], img_hosts)["tiles"][0]["image_url"]
     channels = channels_view(store, slug, data, now)["channels"]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? AND slot_id=? ORDER BY ts DESC,rowid DESC""", (slug, slot.id))]
@@ -448,7 +459,7 @@ def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str,
     rows = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, begin, begin + timedelta(days=9))
             if start <= slot.at.astimezone(tz).date() < start + timedelta(days=7)]
     for row in rows:
-        row.update(card_state(row, now), thumbs=thumbnails(row["media"], img_hosts))
+        row.update(card_state(row, now), thumbs=thumbnails(row["id"], row["media"], img_hosts))
     approval = data["config"]["approval"]
     return {"week": start, "prev_week": start-timedelta(weeks=1), "next_week": start+timedelta(weeks=1),
             "days": [{"date": start+timedelta(days=n), "slots": [r for r in rows
@@ -463,12 +474,14 @@ def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str,
             "source": plan_source(store, slug)}
 
 
-def approvals_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
-    waiting = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, now, open_only=True)]
+def approvals_view(store: Store, slug: str, data: dict[str, Any], now: datetime,
+                   img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
+    rows = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, now, open_only=True)]
+    waiting = [{**r, "thumbs": thumbnails(r["id"], r["media"], img_hosts)} for r in rows
+               if r["required"] and not r["approved"]]
     records = [dict(r) for r in store.db.execute("""SELECT rowid AS sequence,* FROM approval
         WHERE tenant_slug=? ORDER BY ts DESC,rowid DESC LIMIT 50""", (slug,))]
-    return {"waiting": [r for r in waiting if r["required"] and not r["approved"]],
-            "decisions": approval_rows(store, slug, records, data)}
+    return {"waiting": waiting, "decisions": approval_rows(store, slug, records, data)}
 
 
 def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) -> dict[str, Any]:
