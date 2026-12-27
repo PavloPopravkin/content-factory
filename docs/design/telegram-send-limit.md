@@ -45,7 +45,7 @@ health.slots: failed и unknown всегда; missed, кроме "доставк
 ```
 
 - **`preflight(slot, channel, media)`** - новый метод шва `Publisher`, в `HttpPublisher` пустой. Telegram проверяет: 2-10 медиа, файл есть, текст не пуст, частей текста не больше 4, размер файла по `UPLOAD_LIMIT`, сумма по `POST_BYTES`. `publish` первым шагом зовёт его же: копия одна.
-- **`rejected(what, why)`** в `HttpPublisher` маскирует точные секреты отправки (токен, адреса медиа) и общий шаблон, потом режет до 200 знаков. Telegram возвращает `UrlRefused(PublishRejected)`. Запасная загрузка ловит тип, поля `raw` нет.
+- **`rejected(what, why)`** в `HttpPublisher` обрывает текст на первом адресе, токене или хосте медиа этой отправки и ставит `***`, потом режет до 200 знаков. Конец адреса не ищем: в цитате бывают пробелы и другой запрос. Telegram возвращает `UrlRefused(PublishRejected)`. Запасная загрузка ловит тип, поля `raw` нет.
 - **`_late(slot, at)`** в планировщике заменяет две копии выражения (`:520`, `:557`). `at` берётся один раз в начале тика. Слот, успевший к началу тика, этот тик отправит, сколько бы ни шёл сосед.
 - **`telegram.WORST_SEND_S`** считается из констант издателя. Его читает тест юнита.
 
@@ -58,7 +58,7 @@ health.slots: failed и unknown всегда; missed, кроме "доставк
 
 - `yourhelp_handoff.TELEGRAM_UPLOAD_LIMIT` - вторая копия 50 МБ. Импорт из `telegram`; `media_problems` считает и сумму поста, тревога приходит за сутки.
 - `cli.py:583` (`cf status`) показывает ошибку через `redact`. В `health.py` `BOT_TOKEN` заменяет `redact`.
-- Исход "ворота закрылись, следов нет" даёт планировщик, поэтому `deferred` получают все издатели, не только Telegram. Срок повтора судит `_late` по началу тика (часть Б).
+- Исход "ворота закрылись, следов нет" даёт планировщик, поэтому `deferred` получает каждый издатель, который отдал ему `PolicyBlocked`. Postiz ловит отказ сам и даёт `failed`, как раньше; health о нём сообщает (DEBT). Срок повтора судит `_late` по началу тика (часть Б).
 - Meta, Postiz, dry, bridge: `preflight` пустой, `request(timeout=None)` как в базе. Их проверки состава после ограды идут строкой в DEBT.
 - `tests/test_yourhelp_units.py`, `deploy/yourhelp/README.md`, `docs/health.md`, `docs/runbook-guard.md`, `docs/admin-pages.md`.
 - DEBT: закрыть три строки 25.12 и строку "Граница шабата"; строку "по капле" переписать под новый долг.
@@ -73,7 +73,7 @@ health.slots: failed и unknown всегда; missed, кроме "доставк
 | `health.py` | `redact`, снятие прощения `failed`, `begun` для `missed` | `begun` в последней строке, `stuck_tick=12` |
 | `publishers/base.py` | `rejected()`, `_is_public`, сети NAT64 | `deadline`, `time_left`, `MIN_REQUEST_TIME`, сужение `timeout`, `raw` |
 | `publishers/telegram.py` | `error_code` только целое | `SEND_LIMIT`, `self.deadline`, сброс в `delete`, `match(refused.raw)` |
-| `redact.py` | файл | хвост `):`, шаблон станет `https?://\S+` и токен |
+| `redact.py` | файл | хвост `):` и поиск конца адреса |
 | тесты | шабат, health, маска, IPv6, `error_code` | четыре теста срока и тест пропуска |
 | `DECISIONS.md` | часть записи 26.12 про `deferred` | абзац про 420 и 660 с |
 

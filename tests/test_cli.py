@@ -236,7 +236,7 @@ def test_status_masks_a_url_and_a_token_in_a_stored_error(tmp_path):
         store.checkpoint(delivery, Result(state=State.FAILED, error=(
             "provider HTTP 400: https://media.test/a.jpg?key=SYNTH-KEY 1234567890:SYNTH-AbCdEfGhIjKlMnOpQrStUvWx")))
     status = invoke(tmp_path, "status", "--tenant", "demo")
-    assert status.exit_code == 0 and "  demo-feed: provider HTTP 400: *** ***" in status.output, status.output
+    assert status.exit_code == 0 and "  demo-feed: provider HTTP 400: ***\n" in status.output, status.output
     assert "SYNTH" not in status.output and "media.test" not in status.output
 
 

@@ -2,11 +2,11 @@
 from collections.abc import Iterable
 import re
 
-PRIVATE = r"https?://\S+|\d+:[A-Za-z0-9_-]{20,}"
+PRIVATE = r"https?://|\d+:[A-Za-z0-9_-]{20,}"
 
 
 def redact(text: str, secrets: Iterable[str] = ()) -> str:
-    """`text` with every URL, every bot token and every one of `secrets` masked. A secret goes with the word it is in:
-    what follows a known URL may be its query."""
-    exact = [re.escape(secret) + r"\S*" for secret in sorted(secrets, key=len, reverse=True) if secret]
-    return re.sub("|".join([*exact, PRIVATE]), "***", text, flags=re.IGNORECASE)
+    """`text` up to its first URL, bot token or one of `secrets`; the rest is "***". A URL that a provider quotes can hold
+    spaces and can be changed, so nothing in the text says where it ends."""
+    found = re.search("|".join([*map(re.escape, filter(None, secrets)), PRIVATE]), text, flags=re.IGNORECASE)
+    return text[:found.start()] + "***" if found else text

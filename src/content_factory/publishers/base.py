@@ -58,7 +58,7 @@ class Publisher(Protocol):
 
 
 class HttpPublisher:
-    secrets: tuple[str, ...] = ()  # of the current send (token, media URLs): the provider may quote them back
+    secrets: tuple[str, ...] = ()  # of the current send (token, media hosts): the provider may quote them back
 
     def __init__(self, client: httpx.Client, *, gate: Callable[[], None] = lambda: None,
                  checkpoint: Callable[[Result], None] = lambda result: None):

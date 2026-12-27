@@ -5,6 +5,7 @@ import re
 from tempfile import TemporaryDirectory
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -115,9 +116,8 @@ class TelegramPublisher(HttpPublisher):
 
     def publish(self, delivery: Delivery, slot: Slot, channel: Channel, media: list[Asset]) -> Result:
         validate_context(delivery, slot, channel, media)
-        # The address alone too: Telegram can quote a URL with a parameter dropped.
-        self.secrets = (self.token, *(part for asset in media if _is_url(asset)
-                                      for part in (asset.source, asset.source.partition("?")[0])))
+        # The host stands for the whole URL: Telegram can quote it without the scheme or with another path and query.
+        self.secrets = (self.token, *(urlsplit(asset.source).netloc for asset in media if _is_url(asset)))
         if len(media) > 10:
             raise PublishRejected("Telegram album requires 2-10 items")
         # Validate files before sending a separate long caption.
