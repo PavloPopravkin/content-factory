@@ -1,6 +1,7 @@
 schema_version: 1
 tenant: kolos
 facts_schema_version: 1
+prose_words: []  # content is Ukrainian: outside placeholders only emoji, punctuation and line breaks
 claims:
   hours:
     texts: ["Години роботи: {hours}."]

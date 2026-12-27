@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 import re
 from string import Formatter
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 import unicodedata
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
@@ -206,6 +206,9 @@ class ClaimsFile(Model):
     claims: dict[str, ClaimSpec] = Field(min_length=1)
     # Extra tenant prohibitions. The facts file's own prohibitedPublicClaims always apply on top.
     blocked_phrases: list[str] = Field(default_factory=list)
+    # The only words the curator may type outside placeholders, exact, e.g. ["#YouthInAction"]. The claim vocabulary is
+    # English, so a tenant that writes in another language must close its prose. None: any words the vocabulary passes.
+    prose_words: list[Annotated[str, Field(pattern=r"^#?[A-Za-z]+$")]] | None = None
 
     @field_validator("claims")
     @classmethod
@@ -443,7 +446,8 @@ class FactsReport(Model):
 
 class FactsPolicy:
     def __init__(self, tenant_slug: str, facts: FactsFile, claims: list[FactClaim], blocked: list[str], claims_digest: str,
-                 claims_path: Path):
+                 claims_path: Path, prose_words: frozenset[str] | None = None):
+        self.prose_words = prose_words
         self.tenant_slug = tenant_slug
         self.facts = facts
         self.claims_path = claims_path
@@ -588,5 +592,7 @@ def load_facts_policy(claims_path: str | Path, facts_path: str | Path, *, tenant
     if any(not run for _, run in blocked):
         raise FactsError("a blocked phrase has no words")
     compiled = [_compile(claims_file.tenant, fact_id, spec, facts, blocked) for fact_id, spec in claims_file.claims.items()]
-    digest = _canonical_digest(claims_file.model_dump(mode="json"))
-    return FactsPolicy(claims_file.tenant, facts, compiled, blocked_phrases, digest, claims_path)
+    # The digest is compared with stored QA verdicts (media/qa.py): a key nobody set must not change it.
+    digest = _canonical_digest(claims_file.model_dump(mode="json", exclude={"prose_words"} if claims_file.prose_words is None else None))
+    words = None if claims_file.prose_words is None else frozenset(claims_file.prose_words)
+    return FactsPolicy(claims_file.tenant, facts, compiled, blocked_phrases, digest, claims_path, words)

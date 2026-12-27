@@ -314,6 +314,10 @@ class CuratorRunner:
             raise CuratorConfigError(f"tenant {tenant.slug} has facts_ref but no FactsPolicy was given")
         if facts is not None and facts.tenant_slug != tenant.slug:
             raise CuratorConfigError(f"facts policy belongs to tenant {facts.tenant_slug}, not {tenant.slug}")
+        foreign = [code for code in tenant.languages.content if code.lower().split("-")[0] != "en"]
+        if facts is not None and facts.prose_words is None and foreign:
+            raise CuratorConfigError(f"tenant {tenant.slug} writes in {foreign}, the claim vocabulary is English: "
+                                     "claims.yaml needs prose_words")
         if self.tenant_dir is not None:
             self._inside_tenant_dir(tenant.policy_file)  # fail now, not on the first run
         if config.prompt_file is not None:

@@ -5,6 +5,7 @@ import shutil
 import time
 
 import pytest
+import yaml
 
 from content_factory import facts as facts_module
 from content_factory.facts import FactsError, FactsViolation, load_facts, load_facts_policy
@@ -291,6 +292,16 @@ def test_claims_digest_follows_claims_not_comments(tmp_path, facts_path):
     assert load_facts_policy(commented, facts_path, tenant_slug="wwg").claims_digest == base.claims_digest
     other = write_claims(tmp_path, "claims:\n  fully_insured:\n    texts: [fully insured, totally insured]\n" + SOURCED)
     assert load_facts_policy(other, facts_path, tenant_slug="wwg").claims_digest != base.claims_digest
+
+
+def test_claims_digest_ignores_an_unset_word_list_and_follows_a_set_one(tmp_path, facts_path):
+    # Stored QA verdicts carry the digest: a new optional key must not make the verdicts of other tenants stale.
+    path = write_claims(tmp_path, "claims:\n  fully_insured:\n    texts: [fully insured]\n" + SOURCED)
+    base = load_facts_policy(path, facts_path, tenant_slug="wwg").claims_digest
+    parsed = facts_module.ClaimsFile.model_validate(yaml.safe_load(path.read_text())).model_dump(mode="json")
+    assert parsed.pop("prose_words") is None and facts_module._canonical_digest(parsed) == base
+    path.write_text(path.read_text() + "prose_words: []\n")
+    assert load_facts_policy(path, facts_path, tenant_slug="wwg").claims_digest != base
 
 
 def test_a_policy_loaded_from_an_older_file_denies_until_reloaded(facts_path, policy):
