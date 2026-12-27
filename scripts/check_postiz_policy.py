@@ -14,6 +14,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -26,6 +27,7 @@ import time
 FACTORY = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(FACTORY / "src"), str(FACTORY / "tests")]
+os.environ.setdefault("CF_PLATFORM_PLACES", str(FACTORY / "examples/platform/places.json"))  # a stand needs no installation
 
 import uvicorn
 

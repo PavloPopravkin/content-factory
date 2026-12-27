@@ -44,6 +44,7 @@ TZ_LON_TOLERANCE_DEG = 60  # a tz whose UTC offset is further from the longitude
 MAX_MARGIN_MIN = 2 * 24 * 60
 PLACES_ENV = "CF_PLATFORM_PLACES"  # another path of the places file; it can move the file, never switch it off
 PLACES_FILE = "/etc/content-factory/platform/places.json"
+PLACES_BYTES = 64 * 1024  # hundreds of places; the file is read on every check
 
 
 class Code(StrEnum):
@@ -223,9 +224,22 @@ def baseline() -> tuple[Location, ...]:
     raises `ShabbatError` with `ERR_NO_BASELINE`. There is no default place and no way to say "off"."""
     path = Path(os.environ.get(PLACES_ENV) or PLACES_FILE)
     try:
-        return _read_places(json.loads(path.read_text(encoding="utf-8")))
+        if not path.is_file():  # opening a pipe would wait for its writer
+            raise ValueError("not a regular file")
+        with path.open("rb") as file:
+            data = file.read(PLACES_BYTES + 1)
+        if len(data) > PLACES_BYTES:
+            raise ValueError(f"over {PLACES_BYTES} bytes")
+        return _read_places(json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys))
     except Exception as exc:  # fail closed: whatever is wrong with the file, the installation has no baseline
         raise ShabbatError(Code.ERR_NO_BASELINE, f"no platform baseline in {path}: {type(exc).__name__}: {exc}") from exc
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):  # json keeps the last one: a second "places" would silently replace the first
+        raise ValueError("a key is given twice")
+    return doc
 
 
 def _read_places(doc: Any) -> tuple[Location, ...]:
@@ -242,6 +256,7 @@ def _read_places(doc: Any) -> tuple[Location, ...]:
     places = tuple(Location(**place) for place in doc["places"])
     if len({place.name for place in places}) != len(places):
         raise ValueError("place names must be unique")
+    "".join(place.name for place in places).encode()  # a lone surrogate cannot be shown or hashed
     return places
 
 

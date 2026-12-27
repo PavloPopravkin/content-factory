@@ -54,6 +54,9 @@ BAD_FILES = {
     "a list that says it is off": json.dumps(document(place(), active=False)),
     "another schema": json.dumps(document(place(), schema=2)),
     "schema is a boolean": json.dumps(document(place(), schema=True)),
+    "places given twice": json.dumps(document(place(name="madrid")))[:-1] + ', "places": ' + json.dumps([place()]) + "}",
+    "a name that is not text": json.dumps(document(place(name="\ud800"))),
+    "a huge file": json.dumps(document(place())) + " " * shabbat.PLACES_BYTES,
 }
 
 
@@ -71,10 +74,13 @@ def test_a_file_that_cannot_be_trusted_denies(places_file, text):
     assert_no_baseline()
 
 
-def test_no_file_and_a_directory_in_its_place_deny(places_file):
+def test_no_file_and_a_directory_or_a_pipe_in_its_place_deny(places_file):
     places_file.path.unlink()
     assert_no_baseline()
     places_file.path.mkdir()
+    assert_no_baseline()
+    places_file.path.rmdir()
+    os.mkfifo(places_file.path)
     assert_no_baseline()
 
 

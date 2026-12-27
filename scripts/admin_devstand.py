@@ -10,6 +10,7 @@ Everything here is fixture data: no network, no Postiz, no Telegram. Never point
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
@@ -27,6 +28,7 @@ from content_factory.storage import Store, Via, utc_text  # noqa: E402
 
 SECRET = "dev-secret-0123456789-0123456789-0123456789"
 DEMO = ROOT / "examples/tenants/demo"
+os.environ.setdefault("CF_PLATFORM_PLACES", str(ROOT / "examples/platform/places.json"))  # a stand needs no installation
 TZ = ZoneInfo("Europe/Kyiv")
 
 
