@@ -456,8 +456,8 @@ def _classify(method: str, segments: tuple[str, ...]) -> Route | None:
 
 
 def _joins_org(uri: str) -> bool:
-    """Whether the query has the key `org`, read the way URLSearchParams in the fork's proxy.ts reads it."""
-    return any(key == "org" for key, _ in parse_qsl(uri.partition("?")[2], keep_blank_values=True))
+    """Whether proxy.ts of the fork would see the key `org`. Next strips one `nxtP` or `nxtI` prefix before it runs."""
+    return any(key in ("org", "nxtPorg", "nxtIorg") for key, _ in parse_qsl(uri.partition("?")[2], keep_blank_values=True))
 
 
 def _hosts() -> frozenset[str]:
@@ -487,9 +487,11 @@ def _decide(method: str, host: str, uri: str, now: datetime, locations: Iterable
         return Decision(False, "unknown_host", "not a host of Postiz")
     route = _classify(method, segments)
     if route is None:
-        # Two segments and never the query: a deeper one may be a key (`/api/mcp/<key>/messages`). Inside the window
-        # this is a page that broke, outside it a row to add.
-        log.warning("postiz gate: unlisted route %s /%s", method, "/".join(segments[:2]))
+        # The head of the path and never the query: a deeper segment may be a key (`/api/mcp/<key>/messages`, or
+        # `/mcp/<key>` from a client that lost `/api`). Inside the window this is a page that broke, outside it a row
+        # to add.
+        head = segments[:2] if segments[:1] == ("api",) else segments[:1]
+        log.warning("postiz gate: unlisted route %s /%s", method, "/".join(head))
     elif route in OPEN and _joins_org(uri):
         route = Route.WRITE
     verdict = shabbat.check(now, locations)

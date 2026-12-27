@@ -190,11 +190,29 @@ def test_an_exact_open_row_is_not_taken_for_a_post_id(path):
     assert decide("GET", HOST, path, SABBATH, ()).allow
 
 
+def test_an_exact_open_row_is_declared_before_the_closed_one_it_shadows():
+    # Express takes the first declaration that fits. A rebase that moves `/:id` up would send `/posts/tags` to a
+    # handler that writes, while the gate still calls it a read.
+    shadowed = []
+    for (method, path), source in CONTROLLERS.items():
+        if ":" in path or ROUTES[method, path] not in OPEN:
+            continue
+        for (other_method, other), other_source in CONTROLLERS.items():
+            pattern = re.sub(r":\w+", "[^/]+", other)
+            if other_method == method and ":" in other and ROUTES[method, other] not in OPEN and re.fullmatch(pattern, path):
+                file, line = source.rsplit(":", 1)
+                other_file, other_line = other_source.rsplit(":", 1)
+                assert file == other_file and int(line) < int(other_line), (path, source, other, other_source)
+                shadowed.append(path)
+    assert sorted(shadowed) == ["/api/posts/find-slot", "/api/posts/list", "/api/posts/old", "/api/posts/tags"]
+
+
 # --- ?org=: proxy.ts of the fork turns it into POST /user/join-org ---------------------------------------------------
 
 @pytest.mark.parametrize("query", ["org=secret-token", "%6frg=secret-token", "%6F%72%67=secret-token",
                                    "display=week&org=secret-token", "loggedAuth=x&&org=secret-token&a=b", "org=", "org",
-                                   "display=week&org"])
+                                   "display=week&org", "nxtPorg=secret-token", "nxtIorg=secret-token",
+                                   "display=week&%6extPorg=secret-token"])
 def test_an_invitation_is_a_write_on_every_open_route(query, caplog):
     caplog.set_level(logging.DEBUG, logger="content_factory")
     for method, path in [key for key, route in ROUTES.items() if route in OPEN]:
@@ -207,7 +225,7 @@ def test_an_invitation_is_a_write_on_every_open_route(query, caplog):
     assert caplog.text == ""
 
 
-@pytest.mark.parametrize("query", ["organization=1", "xorg=1", "Org=1", "+org=1", "org+=1", "%2Borg=1", "next=org",
+@pytest.mark.parametrize("query", ["organization=1", "nxtPnxtPorg=1", "xorg=1", "Org=1", "+org=1", "org+=1", "%2Borg=1", "next=org",
                                    "next=a%26org%3D1", "a=1;org=2", "?org=1", ""])
 def test_another_key_is_not_an_invitation(query):
     assert decide("GET", HOST, f"/launches?{query}", SABBATH, ()).allow
@@ -242,6 +260,9 @@ def test_the_log_has_no_deep_segment_of_an_unlisted_path(caplog):
     decision = decide("POST", HOST, "/api/mcp/pk_live_secret123/messages?key=secret-token", WED, ())
     assert decision.code == "route_unlisted"
     assert caplog.messages == ["postiz gate: unlisted route POST /api/mcp"]
+    caplog.clear()
+    decide("GET", HOST, "/mcp/pk_live_secret123", WED, ())
+    assert caplog.messages == ["postiz gate: unlisted route GET /mcp"]
 
 
 @pytest.mark.parametrize("uri", [
