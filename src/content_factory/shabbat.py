@@ -4,8 +4,9 @@ Rules, all enforced here and not in tenant config:
 
 * The window of one location opens `PRE_MIN` before sunset of its LOCAL Friday and closes
   `POST_MIN` after sunset of its LOCAL Saturday. A tenant may widen both margins, never narrow them.
-* The platform window is the UNION of the windows of the tenant locations and `PLATFORM_LOCATIONS`
-  (the Spain envelope, where Pavel is now). No tenant can switch the platform baseline off.
+* The platform window is the UNION of the windows of the tenant locations and the platform `baseline()`: the places
+  file of the installation, read again on every check. No tenant can switch the platform baseline off, and an
+  installation whose file is missing or broken is closed (`error_no_baseline`).
 * Window edges are whole UTC minutes, rounded outwards (start down, end up), so every runtime that
   imports this module (and every vector in tests/vectors/shabbat.json) sees the same instant.
 * `send_deadline` = next window start minus a lead (`LEAD_MIN`: 15 min photo, 60 min video). An upload
@@ -20,12 +21,15 @@ Half-open intervals: `start` is the first denied instant, `end` is the first all
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -38,6 +42,8 @@ TZ_LON_TOLERANCE_DEG = 60  # a tz whose UTC offset is further from the longitude
 # A margin or pad above this is a config error. `union_windows` looks only at the last and the next Friday of a
 # location, which is exact while margin + pad stays under ~6 days; a wider request would be silently cut back.
 MAX_MARGIN_MIN = 2 * 24 * 60
+PLACES_ENV = "CF_PLATFORM_PLACES"  # another path of the places file; it can move the file, never switch it off
+PLACES_FILE = "/etc/content-factory/platform/places.json"
 
 
 class Code(StrEnum):
@@ -49,6 +55,7 @@ class Code(StrEnum):
     ERR_BAD_LOCATION = "error_bad_location"
     ERR_BAD_INPUT = "error_bad_input"
     ERR_NO_SUNSET = "error_no_sunset"
+    ERR_NO_BASELINE = "error_no_baseline"
     ERR_INTERNAL = "error_internal"
 
 
@@ -203,23 +210,45 @@ def union_windows(at: datetime, locations: Iterable[Location], *, margin_before_
     return merged
 
 
-# Spain while Pavel is there; his city is unknown (PLAN Q2), so the platform covers the whole country.
-# The four points are the true start/end extremes of Spanish territory (Balearics and Canaries included),
-# found over 52 weeks against ~70 frontier places (tests/test_shabbat_vectors.py proves the cover).
-# The PLAN 7.1 sketch (A Coruna, Girona, Cadiz, Almeria) misses them by 13 min at the start and 69 min at the end.
-# pad_min 2 absorbs the 74 s (end: La Palma NW) and 10 s (start: Cap de Favaritx) by which a frontier place still
-# beats these four points before rounding.
-ES_ENVELOPE = (
-    Location("es-ne-cap-de-creus", 42.3188, 3.3156, "Europe/Madrid", pad_min=2),    # earliest start, winter
-    Location("es-e-isla-del-aire", 39.7983, 4.2886, "Europe/Madrid", pad_min=2),    # earliest start, Feb-Oct
-    Location("es-nw-cabo-tourinan", 43.0489, -9.2986, "Europe/Madrid", pad_min=2),  # latest end, midsummer
-    Location("es-w-punta-orchilla", 27.7, -18.1617, "Atlantic/Canary", pad_min=2),  # latest end, the rest of the year
-)
-PLATFORM_LOCATIONS = ES_ENVELOPE
-
+# Tenant locations by name (the --preset option). They are not the platform baseline: that one is never in the code.
 CHICAGO = Location("chicago", 41.8781, -87.6298, "America/Chicago")
 KYIV = Location("kyiv", 50.4501, 30.5234, "Europe/Kyiv")
 PRESETS = {"chicago": CHICAGO, "kyiv": KYIV}
+
+
+def baseline() -> tuple[Location, ...]:
+    """The places whose Shabbat holds the whole installation, from its places file (docs/shabbat.md).
+
+    Read on every call, without a cache: a replaced file counts from the next check, with no restart. Every fault
+    raises `ShabbatError` with `ERR_NO_BASELINE`. There is no default place and no way to say "off"."""
+    path = Path(os.environ.get(PLACES_ENV) or PLACES_FILE)
+    try:
+        return _read_places(json.loads(path.read_text(encoding="utf-8")))
+    except Exception as exc:  # fail closed: whatever is wrong with the file, the installation has no baseline
+        raise ShabbatError(Code.ERR_NO_BASELINE, f"no platform baseline in {path}: {type(exc).__name__}: {exc}") from exc
+
+
+def _read_places(doc: Any) -> tuple[Location, ...]:
+    # Exact keys: a field this reader does not know ("active": false) may mean something, so it is refused, not skipped.
+    if not isinstance(doc, dict) or set(doc) != {"schema", "places"}:
+        raise ValueError("expected an object with exactly the keys schema and places")
+    if type(doc["schema"]) is not int or doc["schema"] != 1:
+        raise ValueError(f"unknown schema {doc['schema']!r}, expected 1")
+    if not isinstance(doc["places"], list) or not doc["places"]:
+        raise ValueError("places must be a list of at least one place")
+    for place in doc["places"]:
+        if not isinstance(place, dict) or set(place) != {"name", "lat", "lon", "tz"}:
+            raise ValueError(f"a place needs exactly the keys name, lat, lon and tz, got {place!r}")
+    places = tuple(Location(**place) for place in doc["places"])
+    if len({place.name for place in places}) != len(places):
+        raise ValueError("place names must be unique")
+    return places
+
+
+def fingerprint(places: Iterable[Location]) -> str:
+    """sha256 of a list of places: the same places in another order or file layout give the same value."""
+    rows = sorted([place.name, float(place.lat), float(place.lon), place.tz, place.pad_min] for place in places)
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def _coerce(item: Any) -> Location:
@@ -240,7 +269,7 @@ def check(at: datetime, locations: Iterable[Any] | None = (), media: str | None 
           margin_before_min: int = 0, margin_after_min: int = 0, lead_min: int = 0) -> Verdict:
     """May an action that touches the outside world happen at `at`? Never raises, errors deny.
 
-    `locations`: tenant places (Location, or mapping/object with name, lat, lon, tz); `PLATFORM_LOCATIONS`
+    `locations`: tenant places (Location, or mapping/object with name, lat, lon, tz); the places of `baseline()`
     are always added. `media`: "photo", "video" or None (no upload, lead 0). The margin and lead arguments
     can only widen the hard minimums.
     """
@@ -263,7 +292,7 @@ def _check(at: Any, locations: Iterable[Any] | None, media: str | None, margin_b
     lead = timedelta(minutes=max(LEAD_MIN.get(media, 0), _int_min("lead_min", lead_min)))
     if locations is not None and (isinstance(locations, (str, bytes, Mapping)) or not isinstance(locations, Iterable)):
         raise ShabbatError(Code.ERR_BAD_LOCATION, f"locations must be a list of places or None, got {locations!r}")
-    places = tuple(dict.fromkeys([*(_coerce(item) for item in locations or ()), *PLATFORM_LOCATIONS]))
+    places = tuple(dict.fromkeys([*(_coerce(item) for item in locations or ()), *baseline()]))
 
     windows = union_windows(at, places, margin_before_min=margin_before_min, margin_after_min=margin_after_min)
     current = next((w for w in windows if w.contains(at)), None)

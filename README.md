@@ -16,6 +16,8 @@ python -m pip install -e '.[dev]'
 mkdir -p tenants
 cp -R examples/tenants/demo tenants/demo
 export CF_DB=.cf/demo.sqlite3
+# The place whose Shabbat holds this installation. Without the file every command below is refused.
+export CF_PLATFORM_PLACES=examples/platform/places.json
 
 # Disable blackout only in this local dry-only copy so the demo works on any weekday.
 python - <<'PY'
@@ -75,8 +77,8 @@ a fresh shell. **Run each block in a shell started with `bash -euo pipefail`** (
 `bash -euo pipefail block.sh`, or paste it into such a shell): plain `bash` goes on after a failed `test` and a block
 could end green on its last command. Keep other `CFT_*` and `CF_*` variables out of the environment: Compose prefers
 them to the install's env files. Do not start within three hours of Shabbat. `cft-tick` holds the tick and the DRAFT
-mirror while the window is open (the tenants' places plus the platform envelope, `content_factory.shabbat`), so a run
-would wait for it. [`scripts/clean-install-check.sh`](#clean-install-check-script) runs the same blocks and checks the
+mirror while the window is open (the tenants' places plus the platform's [places file](#shabbat-of-the-installation)), so
+a run would wait for it. [`scripts/clean-install-check.sh`](#clean-install-check-script) runs the same blocks and checks the
 result.
 
 **1. Inputs.** `CF_FACTORY_SRC` and `CF_POSTIZ_SRC` are git URLs or local bundle files
@@ -116,8 +118,9 @@ root=$PWD
     CF_POSTIZ_SRC "$CF_POSTIZ_SRC" CF_POSTIZ_REF "${CF_POSTIZ_REF:-}" CF_DIST_CACHE "${CF_DIST_CACHE:-}" \
     CFT_STAND_SUBNET "${CFT_STAND_SUBNET:-}" CFT_GATEWAY_SUBNET "${CFT_GATEWAY_SUBNET:-}"
   cat <<'RC'
-# The factory CLI on this host (the curator runs here, next to bubblewrap), on the install's database and tenants.
-cf() { "$venv/bin/cf" --db "$state/factory-data/factory.sqlite3" --tenants-root "$state/tenants" "$@"; }
+# The factory CLI on this host (the curator runs here, next to bubblewrap), on the install's database, tenants and
+# Shabbat places file.
+cf() { CF_PLATFORM_PLACES="$state/platform/places.json" "$venv/bin/cf" --db "$state/factory-data/factory.sqlite3" --tenants-root "$state/tenants" "$@"; }
 # The install's Compose project: the command of the fork's deploy/README.md, "Clean install overlay".
 # On a host whose Docker address pools are exhausted the two subnets are set and compose.ipam.yml joins every command.
 clean() {
@@ -201,12 +204,15 @@ test -s "$state/objects.json"
 ```
 <!-- /clean-install:5 -->
 
-**6. Tenants and the install's env file.** The tenants come from the factory's committed `HEAD`, the revision of its
-image. `clean.env` holds the synthetic keys of this install and a new SSO secret shared by Postiz and the factory admin.
+**6. The Shabbat places file, tenants and the install's env file.** `state/platform/places.json` names the places whose
+Shabbat holds the whole install; the factory does not start without it, on the host or in a container (the overlay mounts
+the directory). The tenants come from the factory's committed `HEAD`, the revision of its image. `clean.env` holds the synthetic keys of this install and a new SSO secret shared by Postiz and the factory admin.
 
 <!-- clean-install:6 -->
 ```bash
 . ./cf-clean.rc
+install -d -m 0755 "$state/platform"
+install -m 0644 "$factory/examples/platform/places.json" "$state/platform/places.json"
 install -d -m 0700 "$state/tenants" "$state/factory-data"
 git -C "$factory" archive HEAD examples/tenants/kolos examples/tenants/demo | tar -x -C "$state/tenants" --strip-components=2
 cf tenant validate "$state/tenants/kolos/tenant.yaml"
@@ -515,8 +521,8 @@ install directory stay; remove the directory yourself.
 `scripts/clean-install-check.sh --postiz-src <bundle or URL>` repeats the blocks above on a fresh root and checks the
 result. Nothing of the caller's environment reaches the install:
 
-- Preflight, before anything starts: the Shabbat window through `content_factory.shabbat` for the whole run horizon
-  (default 180 minutes, `--horizon`): window open or near prints `HOLD` and exits 10; then the port (not 4007, 4017,
+- Preflight, before anything starts: the Shabbat window through `content_factory.shabbat`, with the places file that
+  block 6 installs (a host without its own file passes), for the whole run horizon (default 180 minutes, `--horizon`): window open or near prints `HOLD` and exits 10; then the port (not 4007, 4017,
   4027 or 4047, and free); then the host, one line naming the first requirement it lacks (Linux amd64; git, curl,
   `ss`, `openssl`; rootful Docker on `/var/run/docker.sock` with Compose v2 and buildx; python3 3.12 or newer with
   `venv`; `/usr/bin/python3` with the system tzdata; bubblewrap that starts a jail); then 25 GB free next to the root
@@ -544,7 +550,25 @@ gives `dist=build`. The logs of every block are in `<root>/check/logs`; a failed
 ## CLI
 
 Global options precede the command. `--db` / `CF_DB` defaults to `.cf/content_factory.sqlite3`;
-`--tenants-root` / `CF_TENANTS_ROOT` defaults to `tenants`.
+`--tenants-root` / `CF_TENANTS_ROOT` defaults to `tenants`. `cf --help`, `cf COMMAND --help` and `cf --version` work on
+any machine; the commands themselves need the places file below.
+
+### Shabbat of the installation
+
+A new installation names the places whose Shabbat holds everything it does, on top of each tenant's own places:
+
+```sh
+sudo install -D -m 0644 examples/platform/places.json /etc/content-factory/platform/places.json
+```
+
+Edit the copy: `{"schema": 1, "places": [{"name", "lat", "lon", "tz"}]}`, at least one place, unique names, no other
+fields. `CF_PLATFORM_PLACES` names another path. The file is read on every check, so a replaced file counts at once and
+needs no restart; put the new file next to the old one and rename it over. A container mounts the directory, not the
+file. While the file is missing or broken, `cf`, the policy API, the bot and the admin do not start, and a process that
+already runs denies every action with `error_no_baseline`. There is no switch that turns this off. `cf health` still
+runs: it shows the names and the sha256 of the list, or the fault and exit code 1. Rules: [docs/shabbat.md](docs/shabbat.md).
+
+### Commands
 
 ```sh
 cf tenant validate tenants/demo/tenant.yaml
@@ -576,7 +600,7 @@ The `dry` publisher accepts the same config shape but does not read its secret r
 
 Platform tenancy fields are required (see `examples/tenants/demo/tenant.yaml`): `kind` (`ministry`, `charity` or
 `commerce`), a non-empty `shabbat_locations` list (`name`, `lat`, `lon`, `tz`; an empty list stops startup, Shabbat is
-not optional), and an explicit `active_publisher` per channel (`factory`, `legacy_yourhelp` or `legacy_autopost`).
+not optional; the platform adds the places of [the installation](#shabbat-of-the-installation) itself), and an explicit `active_publisher` per channel (`factory`, `legacy_yourhelp` or `legacy_autopost`).
 `active_publisher` only seeds a channel at first registration; afterwards the database is authoritative and the factory
 sends nothing on a channel it does not own. A `commerce` tenant also needs `approval.mode: manual` and
 `facts_ref`/`facts_version`. `schedule.per_channel_caps` limits posts per channel and local day.

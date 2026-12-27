@@ -2,8 +2,10 @@
 
 The guard in the Postiz fork is fail-closed: when the factory is down, nothing is published, and nothing says so.
 This module is the "something says so". It runs once a minute from outside the factory process (`cf health run`,
-cron or a systemd timer) and checks six things:
+cron or a systemd timer) and checks seven things:
 
+* `shabbat_baseline` the places file of the installation can be read; its names and sha256 are the detail. Without it
+              every gate denies, the one of the alert outbox too, so the channel of this failure is the exit code;
 * `db`        the factory database opens read-only and holds the tables the factory needs;
 * `ticks`     every tenant's publish tick (`scheduler.tick`, table `service_beat`) started or ended in the last
               `max_tick_lag` (2 minutes, the plan's "silent for more than 2 minutes"), is not stuck, did not crash;
@@ -77,7 +79,7 @@ DENIAL_WINDOW = timedelta(hours=24)
 FUTURE_SKEW = timedelta(seconds=60)  # the policy API refuses calls that are further off than this, too
 # Failed runs in a row before a check opens an incident. Everything that means "nothing publishes" opens at once (the
 # plan wants the alert inside 2 minutes); a plain reachability probe of Postiz waits out a blip.
-FAIL_AFTER = {"db": 1, "ticks": 1, "slots": 1, "media": 1, "guard_api": 1, "postiz": 3}
+FAIL_AFTER = {"shabbat_baseline": 1, "db": 1, "ticks": 1, "slots": 1, "media": 1, "guard_api": 1, "postiz": 3}
 MEDIA_AHEAD = timedelta(hours=24)  # time for a person to replace a file before its slot
 SLOT_ALARM = timedelta(hours=3)    # a failed or missed slot never passes again by itself: reported this long, then it ages out
 SLOTS_SHOWN = 10                   # slots named in one message, newest first
@@ -86,8 +88,9 @@ SLOTS_SHOWN = 10                   # slots named in one message, newest first
 SHABBAT_HOLD = ("shabbat_window", "shabbat_deadline", "blackout: sunset_shabbat")
 BOT_TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")  # no stored reason holds one; a message to a person must not either way
 # What a person reads. Russian on purpose: the reader is Pavel. Details after it are short English facts from the check.
-LABEL = {"db": "база фабрики", "ticks": "tick планировщика", "slots": "отправка постов по плану", "media": "файлы постов канала табора", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
+LABEL = {"shabbat_baseline": "места шабата платформы", "db": "база фабрики", "ticks": "tick планировщика", "slots": "отправка постов по плану", "media": "файлы постов канала табора", "guard_api": "policy API для guard", "postiz": "доступ к Postiz"}
 CONSEQUENCE = {
+    "shabbat_baseline": "Пока файл мест не читается, фабрика ничего не публикует и не отправляет.",
     "db": "Пока база недоступна, guard Postiz отклоняет все посты.",
     "ticks": "Новые посты не уходят.",
     "slots": "Эти посты не вышли, или их выход не подтверждён.",
@@ -414,6 +417,15 @@ def check_postiz(client: httpx.Client, url: str, clock: Callable[[], datetime], 
     return CheckResult("postiz", Status.OK, f"HTTP {response.status_code}")
 
 
+def check_shabbat_baseline() -> CheckResult:
+    try:
+        places = shabbat.baseline()
+    except shabbat.ShabbatError as exc:
+        return CheckResult("shabbat_baseline", Status.FAIL, f"{exc.code}: {exc}")
+    return CheckResult("shabbat_baseline", Status.OK,
+                       f"{', '.join(place.name for place in places)} sha256={shabbat.fingerprint(places)}")
+
+
 def read_facts(db: sqlite3.Connection, now: datetime) -> dict[str, int]:
     """The numbers /factory/health shows (PLAN 6.2). Guard denials of the last 24 h; deliveries waiting for a person."""
     since = utc_text(now - DENIAL_WINDOW)
@@ -455,6 +467,7 @@ def evaluate(config: HealthConfig, *, client: httpx.Client, clock: Callable[[], 
                 client, config.policy_url or "", config.policy_secret or "", now, config.probe_timeout_s)))
             results.append(guarded("postiz", lambda: check_postiz(
                 client, config.postiz_url or "", clock, config.locations, config.probe_timeout_s)))
+        results.append(guarded("shabbat_baseline", check_shabbat_baseline))
         facts = {}
         if db is not None:
             try:

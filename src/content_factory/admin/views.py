@@ -479,12 +479,16 @@ def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) ->
     except Exception:
         today = now.astimezone(zone(data)).date()
     friday = today + timedelta(days=4-today.weekday())
+    try:
+        baseline, baseline_error = shabbat.baseline(), None
+    except shabbat.ShabbatError as exc:  # the page stays up and shows why every action is denied
+        baseline, baseline_error = (), str(exc)
     weeks = []
     for n in range(8):
         day = friday+timedelta(weeks=n)
         groups, windows = [], []
-        deny = bool(data["error"])
-        for label, places in (("Tenant locations", locations), ("Platform baseline", shabbat.PLATFORM_LOCATIONS)):
+        deny = bool(data["error"] or baseline_error)
+        for label, places in (("Tenant locations", locations), ("Platform baseline", baseline)):
             rows = []
             for place in places:
                 name = place["name"] if isinstance(place, dict) else place.name
@@ -500,6 +504,9 @@ def policy_view(store: Store, slug: str, data: dict[str, Any], now: datetime) ->
                     deny = True
                 rows.append(row)
             groups.append({"label": label, "rows": rows})
+        if baseline_error:
+            groups[-1]["rows"].append({"name": "places file", "timezone": shabbat.Code.ERR_NO_BASELINE.value,
+                                       "start": None, "end": None, "error": baseline_error})
         merged: list[shabbat.Window] = []
         for window in sorted(windows, key=lambda w: w.start):
             if merged and window.start <= merged[-1].end:

@@ -14,8 +14,9 @@
 # CF_DIST_CACHE). --factory-src defaults to a bundle of this checkout's HEAD.
 #
 # Preflight, before anything is created or started: the README blocks; the Shabbat window through the factory's
-# content_factory.shabbat (the places of examples/tenants/{kolos,demo} plus the platform envelope) for the whole
-# horizon of the run (exit 10, HOLD); the port (not 4007, 4017, 4027, 4047, and free on 127.0.0.1); the host, each
+# content_factory.shabbat (the places of examples/tenants/{kolos,demo} plus examples/platform/places.json, the file the
+# tenants block installs) for the whole horizon of the run (exit 10, HOLD); the port (not 4007, 4017, 4027, 4047, and
+# free on 127.0.0.1); the host, each
 # requirement named when it is missing (Linux amd64, git, curl, ss, openssl, rootful Docker on /var/run/docker.sock
 # with compose v2 and buildx, python3 3.12+ with venv, /usr/bin/python3 with system tzdata, bubblewrap that starts a
 # jail); 25 GB free next to the root and in the Docker root.
@@ -129,7 +130,9 @@ foreign_projects() {  # BLOCKDIR
 
 # shabbat_verdict NOW HORIZON_MIN: 0 allowed, 10 window open or starting within the horizon, 1 error (fail closed).
 shabbat_verdict() {
-  python3 -I - "$REPO" "$1" "$2" <<'PY'
+  # The platform baseline is the file the README blocks install. The host's own file is not read: a clean install must
+  # pass on a host that has none.
+  CF_PLATFORM_PLACES="$REPO/examples/platform/places.json" python3 -I - "$REPO" "$1" "$2" <<'PY'
 import re
 import sys
 from datetime import datetime, timezone

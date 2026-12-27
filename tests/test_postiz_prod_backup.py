@@ -389,8 +389,12 @@ class PostizBackupTest(unittest.TestCase):
             alpine.mkdir()
             (alpine / "bash").symlink_to(Path(__file__).resolve())
             (alpine / "setsid").symlink_to(busybox)
+        places = self.root / "places.json"
+        places.write_text(json.dumps({"schema": 1, "places": [
+            {"name": "kyiv", "lat": 50.4501, "lon": 30.5234, "tz": "Europe/Kyiv"}]}))
         self.env = {
             "PATH": f"{bin_dir}:{Path(sys.executable).parent}:{os.environ['PATH']}",
+            "CF_PLATFORM_PLACES": str(places),
             "STUB_NOW": START,
             "STUB_BIND": str(self.bind),
             "STUB_ROOT": str(self.root),
@@ -462,7 +466,7 @@ class PostizBackupTest(unittest.TestCase):
         override = self.root / "factory-tenants"
         chicago = override / "chicago" / "tenant.yaml"
         write_tenant(chicago, CHICAGO)
-        # Chicago still holds the gate here after the Spain/Kyiv window.
+        # Chicago still holds the gate here after the Kyiv window.
         result = self.apply(CF_TENANTS_ROOT=str(override), STUB_NOW="2026-12-19T23:00:00+00:00")
         self.assertEqual(result.returncode, 10, result.stderr)
         self.assertIn("Shabbat window", result.stderr)

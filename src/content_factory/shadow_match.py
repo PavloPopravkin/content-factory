@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
+from . import shabbat
 from .config import Tenant
 from .importers.common import has_public_receipt, legacy_channel_id, legacy_channels, legacy_slot, read_json
 from .importers.yourhelp import KYIV, read_yourhelp
@@ -60,6 +61,7 @@ class DayMatch(Model):
     streak: int = 0
     captured_at: AwareDatetime | None = None
     evidence_version: int | None = None
+    baseline_sha256: str | None = None  # the platform places this day was judged by (`shabbat.fingerprint`)
     compared: list[Compared] = Field(default_factory=list)
 
     def summary(self) -> str:
@@ -298,7 +300,7 @@ def _compare_channel(legacy: list[Publication], factory: list[Publication]
     return mismatches, compared
 
 
-def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture: Capture) -> DayMatch:
+def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture: Capture, baseline: str) -> DayMatch:
     start = datetime.combine(day, time.min, tzinfo=KYIV).astimezone(timezone.utc)
     end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=KYIV).astimezone(timezone.utc)
     expected, mismatches = _legacy_posts(tenant, source, start, end, Path(capture.media_root))
@@ -316,7 +318,7 @@ def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture:
             compared.append(Compared(channel_id=channel, legacy_id=legacy.legacy_id, factory_id=actual.slot_id,
                                      text_sha256=text, media_sha256=media))
     return DayMatch(day=day, matched=not mismatches, mismatches=mismatches, captured_at=capture.time(),
-                    evidence_version=MATCH_VERSION, compared=compared)
+                    evidence_version=MATCH_VERSION, baseline_sha256=baseline, compared=compared)
 
 
 def match_days(tenant: Tenant, day: date | None, source: Path, db: Path, path: Path) -> list[DayMatch]:
@@ -363,8 +365,9 @@ def _record_days(tenant: Tenant, day: date | None, days: list[date], source: Pat
             raise ValueError("invalid match state") from exc
         by_day = {row.day: row for row in history}
         selected = [day] if day is not None else days
+        baseline = shabbat.fingerprint(shabbat.baseline())
         for selected_day in selected:
-            result = _compare_day(tenant, selected_day, source, store, capture)
+            result = _compare_day(tenant, selected_day, source, store, capture, baseline)
             existing = by_day.get(selected_day)
             # Daily runs cannot erase a recorded mismatch. Explicit review can replace that day.
             if day is None and existing and existing.mismatches:
@@ -374,6 +377,8 @@ def _record_days(tenant: Tenant, day: date | None, days: list[date], source: Pat
                 result.mismatches = existing.mismatches + new_mismatches
             by_day[selected_day] = result
         capture.verify(source)
+        if shabbat.fingerprint(shabbat.baseline()) != baseline:  # every post reads the places file again
+            raise ValueError("the platform Shabbat baseline changed during the comparison, run it again")
         history = [by_day[day] for day in sorted(by_day)]
         previous = None
         for row in history:

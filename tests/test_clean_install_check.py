@@ -195,6 +195,30 @@ def test_block_one_accepts_urls_without_a_secret(blocks, tmp_path, url):
     assert f"CF_FACTORY_SRC={url}" in (tmp_path / "cf-clean.rc").read_text().replace("\\", "")
 
 
+# --- block 6: the places file is there before the first command ---------------------------------------------------
+
+def test_block_six_installs_the_places_file_that_the_cli_of_the_install_reads(blocks, tmp_path):
+    source = {name: (ROOT / name).read_text(encoding="utf-8") for name in (
+        "examples/platform/places.json", "examples/tenants/kolos/tenant.yaml", "examples/tenants/demo/tenant.yaml")}
+    repo(tmp_path / "work/content-factory", source)
+    subprocess.run(["git", "-C", str(tmp_path / "work/content-factory"), "-c", "user.name=t", "-c", "user.email=t@t.test",
+                    "commit", "-q", "-m", "source"], check=True)
+    fixtures = tmp_path / "work/postiz-cf/deploy/stand/fixtures"
+    fixtures.mkdir(parents=True)
+    (fixtures / "identity.json").write_text('{"org_api_key": "synthetic"}')
+    calls = tmp_path / "calls.log"
+    executable(tmp_path / "work/venv/bin/cf", f'cat "$CF_PLATFORM_PLACES" >> "{calls}"')
+    one = run_block(blocks / "1.sh", tmp_path, {"CF_FACTORY_SRC": GOOD_SOURCE, "CF_POSTIZ_SRC": GOOD_SOURCE})
+    assert one.returncode == 0, one.stderr
+    with (tmp_path / "cf-clean.rc").open("a") as rc:
+        rc.write("factory_rev=test\n")
+    six = run_block(blocks / "6.sh", tmp_path)
+    assert six.returncode == 0, six.stderr
+    assert calls.read_text() == source["examples/platform/places.json"] * 2  # `cf tenant validate` of both tenants
+    installed = tmp_path / "state/platform/places.json"
+    assert installed.stat().st_mode & 0o777 == 0o644 and installed.parent.stat().st_mode & 0o777 == 0o755
+
+
 # --- block 7: the IDs are recorded even when `up` fails -----------------------------------------------------------
 
 def stand(tmp_path):
@@ -482,6 +506,13 @@ def test_shabbat_window_holds_and_starts_nothing(tmp_path):
                 now="2026-12-18T11:00:00+00:00")
     assert short.returncode == 1 and short.stdout.startswith("FAIL preflight port 4017")
     assert list(parent.iterdir()) == []
+
+
+def test_the_preflight_takes_the_places_of_the_checkout_and_not_of_the_host(tmp_path):
+    """Saturday 17:00 UTC: Shabbat is over in Kyiv, the place of examples/platform/places.json."""
+    result = run("--postiz-src", "/none.bundle", "--root-parent", str(tmp_path), "--port", "4017",
+                 now="2026-12-19T17:00:00+00:00", CF_PLATFORM_PLACES=str(tmp_path / "none.json"))
+    assert result.returncode == 1 and result.stdout.startswith("FAIL preflight port 4017"), result.stdout
 
 
 def test_a_broken_clock_fails_closed(tmp_path):

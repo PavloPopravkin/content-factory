@@ -38,6 +38,7 @@ from ..admission import (PLATFORM_KEY_ID, AutomationRequest, ContextRequest, Pro
                          is_platform_email_call, parse_admit)
 from ..config import Tenant, load_tenant
 from ..guard_journal import LEASE, ReportRequest, decision_clock as real_decision_clock, record_report
+from ..shabbat import baseline
 from ..storage import Store, utc_text
 
 log = logging.getLogger("content_factory.policy")
@@ -94,6 +95,7 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
     decision_clock = clock or real_decision_clock
     wire_clock = transport_clock or _real_clock
     lease = timedelta(seconds=lease_seconds)
+    baseline()  # an installation without its places file does not start; one that loses it later admits nothing
     if len(secret.encode()) < MIN_SECRET_BYTES:
         raise ValueError(f"{SECRET_ENV} must be at least {MIN_SECRET_BYTES} bytes")
     source: Mapping[str, str] = os.environ if keys is None else keys

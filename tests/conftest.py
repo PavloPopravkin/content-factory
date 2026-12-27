@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 
 import httpx
@@ -12,6 +13,37 @@ from content_factory.storage import Store
 def pytest_addoption(parser):
     parser.addoption("--yourhelp-legacy-input", metavar="DIR",
                      help="run the offline handoff profile on five SHA-256-pinned YourHelp source copies")
+
+
+class PlacesFile:
+    """The places file of an installation (docs/shabbat.md), as an operator keeps it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.write(("kyiv", 50.4501, 30.5234, "Europe/Kyiv"))
+
+    def write(self, *places) -> None:
+        self.write_doc({"schema": 1, "places": [dict(zip(("name", "lat", "lon", "tz"), place)) for place in places]})
+
+    def write_doc(self, doc) -> None:
+        self.path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def platform_baseline(tmp_path_factory):
+    """The platform baseline of every test is Kyiv, from a file of this run: the file of the host is never read."""
+    places = PlacesFile(tmp_path_factory.mktemp("platform") / "places.json")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CF_PLATFORM_PLACES", str(places.path))
+        yield
+
+
+@pytest.fixture
+def places_file(tmp_path, monkeypatch):
+    """The same baseline in a file of this one test, which may rewrite, break or delete it."""
+    places = PlacesFile(tmp_path / "places.json")
+    monkeypatch.setenv("CF_PLATFORM_PLACES", str(places.path))
+    return places
 
 
 @pytest.fixture(autouse=True)
