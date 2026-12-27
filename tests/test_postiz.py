@@ -920,6 +920,19 @@ def test_lost_reply_to_our_own_update_does_not_stop_the_mirror(fake, store, tena
     assert fake.posts[post_id]["content"] == "External edit"
 
 
+def test_own_lost_update_is_recognised_for_a_suffixed_integration(respx_mock, store, tenant, slot, now, client,
+                                                                  monkeypatch):
+    fake = FakePostiz(respx_mock, {"int-1": "instagram-standalone"}, now)
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(hours=5)
+    store.add_slot(slot)
+    assert mirror_drafts(store, tenant, clock=lambda: now, client=client).synced == 1
+    store.revise(tenant.slug, slot.id, caption="New factory text", at=slot.at)
+    fake.fail("POST", "/posts", exc=httpx.ReadTimeout("lost"), after_effect=True)
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=5), client=client).failed == 1
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=30), client=client).synced == 1
+
+
 def test_due_slot_publishes_the_plan_after_a_lost_update_and_an_edit(fake, store, tenant, slot, now, client,
                                                                      monkeypatch):
     enable_postiz(tenant, monkeypatch)

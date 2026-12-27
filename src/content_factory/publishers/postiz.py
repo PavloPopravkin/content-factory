@@ -333,8 +333,10 @@ class PostizPublisher(HttpPublisher):
         if fingerprint({**current, "publishDate": existing.publish_date}) == existing.fingerprint:
             return True
         wire = _wire_settings(current)
+        # Postiz replaces __type with the integration's own identifier ("instagram-standalone"); _validate_draft
+        # has already checked the integration.
         return (_plain_text(current.get("content")) == _plain_text(slot.caption)
-                and isinstance(wire, dict) and all(wire.get(k) == v for k, v in settings.items()))
+                and isinstance(wire, dict) and all(wire.get(k) == v for k, v in settings.items() if k != "__type"))
 
     def upsert_draft(self, slot: Slot, channel: Channel, media: list[Asset], *, note: Callable[[dict], None],
                      existing: DraftRef | None = None,

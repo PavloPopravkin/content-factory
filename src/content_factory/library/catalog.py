@@ -70,6 +70,9 @@ def ensure_digest(store: Store, tenant: str, asset_id: str) -> Asset:
         if (asset.sha256 is not None and asset.sha256 != digest
                 and any(pinned == asset_id for _, pinned in store.pending_slot_assets(tenant))):
             raise ValueError("media changed since it was pinned for a slot")
+        after = path.stat()
+        if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+            raise ValueError("file changed while hashing")
         asset.sha256 = digest
         asset.size = st.st_size
         asset.meta["digest_stat"] = key

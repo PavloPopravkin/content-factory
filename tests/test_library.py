@@ -253,6 +253,22 @@ def test_digest_keeps_approved_bytes_and_continues_with_other_files(store, slot,
     assert store.get_asset("demo", other.id).sha256 == hashlib.sha256(b"other").hexdigest()
 
 
+def test_digest_refuses_a_file_replaced_while_hashing(store, tmp_path, monkeypatch):
+    photo = local_file(tmp_path, "one.jpg", b"original")
+    asset, = register_files(store, "demo", [photo])
+    digest = hashlib.file_digest
+
+    def replace_during_hash(file, name):
+        result = digest(file, name)
+        photo.write_bytes(b"replacement")
+        return result
+
+    monkeypatch.setattr(hashlib, "file_digest", replace_during_hash)
+    with pytest.raises(ValueError, match="while hashing"):
+        ensure_digest(store, "demo", asset.id)
+    assert store.get_asset("demo", asset.id).sha256 is None
+
+
 @pytest.mark.parametrize("end", ["cancelled", "missed", "published"])
 def test_finished_slot_does_not_block_a_replaced_file(store, tenant, now, tmp_path, end):
     photo = local_file(tmp_path, "one.jpg", b"first")
