@@ -59,11 +59,10 @@ check("foreign host at gate",raw("GET","/launches",host="evil.test"),503)
 NOW[0]=SAB; hits.clear()
 check("window page",raw("GET","/launches"),200,"fanout8912")
 check("window static",raw("GET","/_next/static/a/b.js"),200,"api4007")
-check("window preview",raw("GET","/p/abc?share=true"),503)
 check("window HEAD",raw("HEAD","/launches"),200)
 opened=len(hits); 
 for label,args in {
- "publish":("POST","/api/posts"), "public api":("POST","/api/public/v1/posts"), "agent":("POST","/api/copilot/chat"),
+ "preview":("GET","/p/abc?share=true"), "publish":("POST","/api/posts"), "public api":("POST","/api/public/v1/posts"), "agent":("POST","/api/copilot/chat"),
  "invite":("GET","/launches?org=T"), "prefixed invite":("GET","/launches?nxtPorg=T"),
  "forged uri":("POST","/api/posts","X-Forwarded-Uri: /launches"), "forged method":("POST","/api/posts","X-Forwarded-Method: GET"),
  "forged both, twice":("POST","/api/posts","X-Forwarded-Uri: /launches","X-Forwarded-Uri: /p/a","X-Forwarded-Method: GET"),

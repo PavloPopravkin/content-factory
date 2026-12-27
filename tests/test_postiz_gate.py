@@ -226,6 +226,19 @@ def test_an_exact_open_row_is_declared_before_the_closed_one_it_shadows(name):
     assert sorted(shadowed) == ["/api/posts/find-slot", "/api/posts/list", "/api/posts/old", "/api/posts/tags"]
 
 
+@pytest.mark.parametrize("name", FIXTURES)
+def test_an_open_row_missing_from_one_version_does_not_hit_a_closed_route_there(name):
+    # `/api/posts/search` is a read in 2.31.0, but the fork takes it for `/api/posts/:id`.
+    known, hit = CONTROLLERS[name], []
+    for (method, path), route in ROUTES.items():
+        if route not in OPEN or (method, path) in known or not path.startswith("/api/"):
+            continue
+        for other_method, other in known:
+            if other_method == method and ROUTES[method, other] not in OPEN and re.fullmatch(re.sub(r":\w+", "[^/]+", other), path):
+                hit.append((path, other))
+    assert not hit
+
+
 # --- ?org=: proxy.ts of Postiz turns it into POST /user/join-org ---------------------------------------------------
 
 @pytest.mark.parametrize("query", ["org=secret-token", "%6frg=secret-token", "%6F%72%67=secret-token",
