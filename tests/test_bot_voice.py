@@ -7,17 +7,19 @@ from pathlib import Path
 import httpx
 import pytest
 
-from botkit import BOT, MULTI, SECRET, SINGLE, build_gateway, message, nonce_of, tap, world
+import botkit
+from botkit import BOT, MULTI, SECRET, SINGLE, build_gateway, message, nonce_of, tap
 from content_factory.bot.gateway import Gateway
 from content_factory.bot.ingress import asset_id
 from content_factory.bot.sessions import BatchState
 from content_factory.bot.telegram_io import HttpTelegramIO, Rejected
 from content_factory.bot.voice import InvalidAudio, LocalWhisper
 from content_factory.library.catalog import available_assets
-from content_factory.media.qa import DeadlineExceeded, ProviderError
+from content_factory.media.qa import DeadlineExceeded, ProviderError, Transcript
 from content_factory.models import Asset
 from content_factory.storage import Store
 
+world = botkit.world
 FINISHED = "Збір матеріалів завершено. Готую пост."
 UNREADABLE = "Не вдалося розшифрувати голосове. Продовжую без нього."
 NOT_DOWNLOADED = "Не вдалося завантажити голосове. Надішліть його ще раз."
@@ -33,6 +35,10 @@ def test_telegram_refusal_of_voice_is_reported_once(world, retry_after):
     assert not world.io.sent
     assert world.rows("SELECT media_error FROM ingress_update") == [(None,)]
 
+    world.gw = build_gateway(world.store, world.tenants, world.io, world.clock, world.media_dir)
+    world.gw.transcriber = object()
+    world.gw.pump()
+    assert len(world.io.calls) == 1
     world.clock.advance(seconds=retry_after + 1)
     world.gw.pump()  # Telegram now refuses the file permanently
     assert world.post(update).detail == "duplicate"
@@ -237,7 +243,7 @@ def test_transcription_stops_after_three_attempts_across_restarts(world, error):
     assert [m["text"] for m in world.io.sent] == [FINISHED, UNREADABLE]
 
 
-@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("saved", [None, "same_id", "other_id"])
 def test_restart_after_last_attempt_only_removes_unclaimed_download(world, saved):
     world.gw.transcriber = object()
     world.post(message(1, SINGLE, voice="v1"))
@@ -246,17 +252,37 @@ def test_restart_after_last_attempt_only_removes_unclaimed_download(world, saved
     audio.write_bytes(b"voice bytes")
     with world.store.db:
         world.store.db.execute("UPDATE ingress_update SET voice_attempts=3 WHERE update_id=1")
-    if saved:  # crashed between add_asset and _link
-        world.store.add_asset(Asset(id=asset_id(BOT, 1), tenant_slug="demo", source=str(audio), kind="voice"))
-    world.gw.pump()
     if saved:
+        made = "other" if saved == "other_id" else asset_id(BOT, 1)
+        world.store.add_asset(Asset(id=made, tenant_slug="demo", source=str(audio), kind="voice"))
+    world.gw.pump()
+    if saved == "same_id":  # crashed between add_asset and _link
         assert world.rows("SELECT asset_id,media_error FROM ingress_update") == [(asset_id(BOT, 1), None)]
         assert audio.read_bytes() == b"voice bytes"
         assert not world.io.sent
         return
-    assert not audio.exists()
+    assert audio.exists() == (saved == "other_id")
     assert world.rows("SELECT media_error FROM ingress_update") == [("transcription_failed",)]
     assert [m["text"] for m in world.io.sent] == [UNREADABLE]
+
+
+def test_voice_cannot_link_another_tenants_asset_on_duplicate_id(world):
+    class Success:
+        def transcribe(self, audio, lease):
+            return Transcript("Done", "test")
+
+    other = Asset(id=asset_id(BOT, 1), tenant_slug="other", source="https://media.test/other.ogg", kind="voice")
+    world.store.add_asset(other)
+    world.gw.transcriber = Success()
+    world.io.files[(BOT, "v1")] = b"voice bytes"
+    world.post(message(1, SINGLE, voice="v1"))
+    world.gw.pump()
+    world.clock.advance(seconds=11)
+    world.gw.pump()
+    assert world.rows("SELECT asset_id,media_error FROM ingress_update") == [(None, "asset_id_conflict")]
+    assert world.store.assets("other") == [other]
+    assert not (world.media_dir / "demo" / f"{BOT}-1.ogg").exists()
+    assert [m["text"] for m in world.io.sent] == ["Не вдалося зберегти файл. Надішліть його ще раз."]
 
 
 @pytest.mark.parametrize("linked", [False, True])

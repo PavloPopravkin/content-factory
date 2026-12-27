@@ -120,7 +120,8 @@ def asset_use(store: Store, tenant: str, *, own: set[str], assets: list[Asset] |
     if assets is None:
         assets = store.assets(tenant)
     digests = {a.id: a.sha256 for a in assets if a.sha256}
-    planned, by_digest = {}, {}
+    planned: dict[str, str] = {}
+    by_digest: dict[str, str] = {}
     for slot, asset in store.pending_slot_assets(tenant):
         if slot not in own:
             planned.setdefault(asset, slot)

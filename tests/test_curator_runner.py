@@ -1243,6 +1243,7 @@ def test_curator_respects_channel_reservations_and_copies_until_refusal(make, st
     runner.enqueue("copy", [duplicate.id])
     assert "media already planned" in reasons_by_index(runner.run_next())[0]
     store.checkpoint(store.begin_delivery(planned, "demo-feed"), Result(state="failed"))
+    assert runner._planned(WED)[0]["media"] == []
     runner = make(emit(tmp_path, out(proposal(photos, 14, day=16, media=[photos[1].id]))))
     runner.enqueue("released", [photos[1].id])
     assert len(runner.run_next().slots) == 1

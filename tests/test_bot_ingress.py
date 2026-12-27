@@ -4,11 +4,14 @@ import json
 
 import pytest
 
-from botkit import (BOT, MULTI, SINGLE, VIEWER, World, build_gateway, message, nonce_of, tap, world)  # noqa: F401
+import botkit
+from botkit import BOT, MULTI, SINGLE, VIEWER, World, build_gateway, message, nonce_of, tap
 from content_factory.bot.ingress import asset_id, parse_update
 from content_factory.bot.telegram_io import DownloadRejected, FakeTelegramIO
 from content_factory.models import Asset
 from content_factory.storage import Store
+
+world = botkit.world
 
 
 def batch_ids(world: World) -> dict[int, str | None]:

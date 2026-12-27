@@ -39,6 +39,21 @@ class DownloadRejected(Rejected):
     """The file URL was refused after a successful getFile."""
 
 
+def _retry_after(response: httpx.Response) -> float | None:
+    if response.status_code != 429:
+        return None
+    header = response.headers.get("Retry-After", "")
+    delay = int(header) if header.isascii() and header.isdigit() and len(header) <= 8 else None
+    if response.request.method == "POST":  # getFile may include a longer delay in its Bot API error object.
+        try:
+            seconds = response.json()["parameters"]["retry_after"]
+        except (ValueError, TypeError, KeyError):
+            return delay
+        if isinstance(seconds, (int, float)) and seconds > 0:
+            return max(seconds, delay or 0)
+    return delay
+
+
 class FileTooLarge(Rejected):
     """The file is over the hosted Bot API limit. Permanent for this file."""
 
@@ -79,6 +94,9 @@ class HttpTelegramIO:
     def _call(self, bot_id: str, method: str, payload: dict[str, Any]) -> Any:
         try:
             response = self.client.post(f"{self.base_url}/bot{self.tokens(bot_id)}/{method}", json=payload)
+            # A rate-limiting proxy may not return a Bot API error object.
+            if method == "getFile" and response.status_code == 429:
+                raise Rejected("getFile: HTTP 429", code=429, retry_after=_retry_after(response))
             data = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             # The request URL holds the token: the exception text must not be carried along.
@@ -137,9 +155,7 @@ class HttpTelegramIO:
                 status = response.status_code
                 if 400 <= status < 500 and status not in (408, 425):
                     # The error body or URL may contain the bot token. Keep only the status and retry delay.
-                    delay = response.headers.get("Retry-After", "") if status == 429 else ""
-                    retry = int(delay) if delay.isascii() and delay.isdigit() and len(delay) <= 8 else None
-                    raise DownloadRejected(f"download: HTTP {status}", code=status, retry_after=retry)
+                    raise DownloadRejected(f"download: HTTP {status}", code=status, retry_after=_retry_after(response))
                 if status != 200:
                     raise Uncertain(f"download: HTTP {status}")
                 with part.open("wb") as out:

@@ -272,11 +272,16 @@ class PostizPublisher(HttpPublisher):
         post_id = post["id"]
         remember(post_id)
         self._validate_draft(post, post_id, channel, (date,))
+        self.record_draft_fingerprint(post_id, fingerprint(post))
         return post_id
 
     def draft_exists(self, ref: DraftRef, slot: Slot, channel: Channel) -> bool:
-        return self._read_draft(ref.post_id, ref.publish_date, channel, pending_date=ref.pending_date,
-                                slot=slot, missing_ok=True) is not None
+        post = self._read_draft(ref.post_id, ref.publish_date, channel, pending_date=ref.pending_date,
+                                slot=slot, missing_ok=True)
+        if post is not None and ref.fingerprint is None:
+            # The budget can postpone the write well beyond this first successful read.
+            self.record_draft_fingerprint(ref.post_id, fingerprint(post))
+        return post is not None
 
     def _read_draft(self, post_id: str, date: str, channel: Channel, *, pending_date: str | None = None,
                     slot: Slot | None = None, missing_ok: bool = False) -> dict[str, Any] | None:
@@ -347,11 +352,14 @@ class PostizPublisher(HttpPublisher):
                 existing = None
             else:
                 current_date = _postiz_minute(current.get("publishDate"))
-                if existing.pending_date is None:
-                    if existing.fingerprint is not None and fingerprint(current) != existing.fingerprint:
-                        raise PublishRejected("Postiz draft changed after it was recorded")
-                    if showcase and existing.fingerprint is None:
-                        self.record_draft_fingerprint(existing.post_id, fingerprint(current))
+                # After a lost reply only a move to the requested date can be verified against the old draft.
+                digest = fingerprint(current)
+                if existing.fingerprint is None:
+                    self.record_draft_fingerprint(existing.post_id, digest)
+                elif digest != existing.fingerprint and (
+                        current_date != existing.pending_date
+                        or fingerprint({**current, "publishDate": existing.publish_date}) != existing.fingerprint):
+                    raise PublishRejected("Postiz draft changed after it was recorded")
         images = self._upload(media, note, uploaded_images)
         if existing is None:
             before_create()

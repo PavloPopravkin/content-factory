@@ -376,7 +376,8 @@ class Gateway:
     def _tell_rejected(self, row: IngressRow, reason: str) -> None:
         log.warning("media %s/%s not accepted: %s", row.bot_id, row.update_id, reason)
         key = {"too_large": "file_too_large", "invalid_audio": "voice_unreadable",
-               "transcription_failed": "voice_unreadable", "voice_download_failed": "voice_download_failed"}.get(reason)
+               "transcription_failed": "voice_unreadable", "voice_download_failed": "voice_download_failed",
+               "asset_id_conflict": "file_not_saved"}.get(reason)
         if key is None or row.tenant_slug is None:
             return
         member = self.store.member_by_tg(row.tenant_slug, row.tg_user_id)

@@ -864,8 +864,10 @@ class CuratorRunner:
     def _planned(self, now: datetime) -> list[dict[str, Any]]:
         """Slots already in the plan for the next weeks: their times count against gaps and caps, their media are
         taken. Text is left out: the curator plans around them, it does not rewrite them."""
+        pending = set(self.store.pending_slot_assets(self.tenant.slug))
+        delivered = self.store.delivered_asset_ids(self.tenant.slug)
         return [{"at": _ts(s.at), "kind": s.kind.value, "channels": s.channel_ids,
-                 "media": s.all_media_ids}
+                 "media": [m for m in s.all_media_ids if (s.id, m) in pending or m in delivered]}
                 for s in self.store.slots(self.tenant.slug)
                 if not s.cancelled and not s.missed and now <= s.at <= now + PLAN_HORIZON]
 

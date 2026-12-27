@@ -279,14 +279,15 @@ def check_ticks(db: sqlite3.Connection | None, tenants: Sequence[Tenant], now: d
 
 
 # One row per due slot and channel the factory answers for: no legacy owner, no dry channel, no slot outside the tgcamp
-# handoff window (the same rule as `Store.slot_in_publisher_window`). The tick writes the reason of a refusal every minute;
-# Later evidence can add another `unknown` event. Use the first record for its age and reason.
+# handoff window (the same rule as `Store.slot_in_publisher_window`). A late guard effect also changes the delivery
+# to unknown. Use the first record of that state for its age and reason, even if later polls add evidence.
 DUE_SLOTS = """
 WITH reason AS (SELECT tenant_slug,slot_id,json_extract(details,'$.channel_id') AS channel_id,
                        json_extract(details,'$.error') AS error,at,max(rowid)
                 FROM event_log WHERE event IN ('preflight_failed','publish_blocked') GROUP BY 1,2,3),
-     ended AS (SELECT delivery_id,event,json_extract(details,'$.error') AS error,min(at) AS at
-               FROM event_log WHERE event IN ('failed','unknown') GROUP BY 1,2),
+     ended AS (SELECT delivery_id,CASE WHEN event='delivery_guard_late_effect' THEN 'unknown' ELSE event END AS event,
+                      json_extract(details,'$.error') AS error,min(at) AS at
+               FROM event_log WHERE event IN ('failed','unknown','delivery_guard_late_effect') GROUP BY 1,2),
      missed AS (SELECT tenant_slug,slot_id,max(at) AS at FROM event_log WHERE event='slot_missed' GROUP BY 1,2)
 SELECT s.id,s.at,s.missed,sc.channel_id,d.state,d.error,r.error AS reason,e.at AS ended_at,
        e.error AS ended_error,m.at AS missed_at,p.slot_id IS NOT NULL AS fenced

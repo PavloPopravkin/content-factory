@@ -110,7 +110,6 @@ def _sync_draft(store: Store, adapter: PostizPublisher, slot: Slot, channel: Cha
                 work: sqlite3.Row | None) -> None:
     key = (slot.tenant_slug, slot.id, channel.id)
     db = store.db
-    _wire_draft_update(store, adapter, key)
     uploads = tuple(json.loads(work["uploads"])) if (
         work is not None and work["slot_hash"] == slot_hash and work["upload_scope"] == adapter.rate_scope
         and work["uploads"] is not None) else ()
@@ -336,6 +335,7 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             if not isinstance(adapter, PostizPublisher):
                 raise ValueError("draft mirror needs a Postiz publisher")
             scopes[(tenant.slug, channel_id)] = adapter.rate_scope
+            _wire_draft_update(store, adapter, key)
 
             if row is not None and row["post_id"] is None:
                 def remember(post_id: str) -> None:
@@ -372,6 +372,8 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             missing = False
             if row is not None:
                 missing = not adapter.draft_exists(_draft_ref(row), slot, channel)
+                if not missing and row["fingerprint"] is None:
+                    row = store.db.execute(f"SELECT * FROM postiz_draft WHERE {_DRAFT_KEY}", key).fetchone()
                 if not missing and row["slot_hash"] == slot_hash:
                     schedule(slot, channel_id, _MIRROR_INTERVAL, clear_uploads=True)
                     continue

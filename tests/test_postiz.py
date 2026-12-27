@@ -834,6 +834,66 @@ def test_refused_mirror_update_keeps_the_fingerprint_check(fake, store, tenant, 
     assert fake.posts[post_id]["content"] == "External edit"
 
 
+def test_refusal_after_an_uncertain_update_still_protects_manual_edits(fake, store, tenant, slot, now, client,
+                                                                      monkeypatch):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(hours=2)
+    store.add_slot(slot)
+
+    def sync(minutes):
+        return mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=minutes), client=client)
+
+    assert sync(0).synced == 1
+    post_id, = fake.posts
+    store.revise(tenant.slug, slot.id, caption="Revised", at=slot.at)
+    for when, status in [(2, 500), (4, 400)]:
+        fake.fail("POST", "/posts", response=httpx.Response(status))
+        assert sync(when).failed == 1
+    fake.edit(post_id, content="External edit")
+    assert sync(40).failed == 1
+    assert fake.posts[post_id]["content"] == "External edit"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_lost_mirror_move_allows_only_the_date_change(fake, store, tenant, slot, now, client, monkeypatch, edited):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(hours=2)
+    store.add_slot(slot)
+    assert mirror_drafts(store, tenant, clock=lambda: now, client=client).synced == 1
+    post_id, = fake.posts
+    moved = store.revise(tenant.slug, slot.id, caption=None, at=slot.at + timedelta(days=3))
+    fake.fail("POST", "/posts", exc=httpx.ReadTimeout("lost"), after_effect=True)
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=2), client=client).failed == 1
+    assert fake.posts[post_id]["publishDate"] == minute(moved.at)
+    if edited:
+        fake.edit(post_id, content="External edit")
+    report = mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=4), client=client)
+    if edited:
+        assert report.failed == 1 and fake.posts[post_id]["content"] == "External edit"
+    else:
+        assert report.synced == 1 and draft_row(store, slot)["pending_date"] is None
+
+
+@pytest.mark.parametrize("lost_create", [False, True])
+def test_first_mirror_read_protects_the_draft_while_waiting_for_budget(
+    fake, store, tenant, slot, now, client, monkeypatch, lost_create,
+):
+    enable_postiz(tenant, monkeypatch)
+    monkeypatch.setenv("CF_POSTIZ_API_LIMIT", "10")  # one write per six minutes
+    slot.at = now + timedelta(hours=2)
+    store.add_slot(slot)
+    if lost_create:
+        fake.fail("POST", "/posts", exc=httpx.ReadTimeout("lost"), after_effect=True)
+    else:
+        fake.fail("GET", "/posts", response=httpx.Response(503))
+    assert mirror_drafts(store, tenant, clock=lambda: now, client=client).failed == 1
+    post_id, = fake.posts
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=2), client=client).deferred == 1
+    fake.edit(post_id, content="External edit")
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=7), client=client).failed == 1
+    assert fake.post_types() == ["draft"] and fake.posts[post_id]["content"] == "External edit"
+
+
 def test_refused_first_mirror_update_protects_the_new_draft(fake, store, tenant, slot, now, client, monkeypatch):
     enable_postiz(tenant, monkeypatch)
     slot.at = now + timedelta(hours=2)

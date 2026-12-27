@@ -349,7 +349,11 @@ class Ingress:
         except Rejected as exc:
             # Keep refreshing refused photo/video URLs as before. A rate limit is temporary for any file.
             if exc.retry_after is not None or exc.code == 429 or (isinstance(exc, DownloadRejected) and not voice):
-                self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=(exc.retry_after or RETRY_AFTER_S) + 1)
+                retry_at = clock() + timedelta(seconds=(exc.retry_after or RETRY_AFTER_S) + 1)
+                if voice:
+                    self._save_voice_attempt(row, voice_attempts, retry_at)
+                else:
+                    self._retry_at[(row.bot_id, row.update_id)] = retry_at
                 return
             self._reject(row, "voice_download_failed" if voice else f"rejected: {exc}"[:200], report)
             return
@@ -369,7 +373,13 @@ class Ingress:
             self.store.add_asset(asset)
             report.created.append(asset.id)
         except sqlite3.IntegrityError:
-            pass  # another process made this very Asset a moment ago
+            # Asset IDs are global. A duplicate key alone does not establish ownership.
+            if self._restore_link(row):
+                return
+            if not self.db.execute("SELECT 1 FROM asset WHERE id=?", (asset.id,)).fetchone():
+                raise
+            self._reject(row, "asset_id_conflict", report, discard=dest)
+            return
         self._link(row, asset.id)
         self._retry_at.pop((row.bot_id, row.update_id), None)
 
@@ -436,7 +446,9 @@ class Ingress:
                 return
             if self.on_reject is not None:
                 self.on_reject(row, reason)
-            if discard is not None:  # no retry or Asset will use this voice download
+            # A separately registered asset can reference the same file under another ID.
+            if discard is not None and not self.db.execute(
+                    "SELECT 1 FROM asset WHERE json_extract(data,'$.source')=? LIMIT 1", (str(discard),)).fetchone():
                 try:
                     discard.unlink(missing_ok=True)
                 except OSError as exc:
