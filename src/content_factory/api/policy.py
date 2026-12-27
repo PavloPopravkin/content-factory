@@ -15,6 +15,10 @@ The wire is docs/guard-contract.md, the single source of truth for both sides. R
   `deny shabbat_window`, not 401.
 * No lock of ours. The tick holds the database file lock while it talks to Postiz, and Postiz calls these endpoints in
   the middle of that: only SQLite transactions here (`Store.lock` would deadlock).
+
+`GET /policy/gate` is the odd one out: Caddy asks it before every request to Postiz (OPS-3, docs/policy-api.md). It is
+unsigned and must not be proxied outside; it reads three headers, never a cookie, a body or the database. 204 lets the
+request through, everything else is 503. The rules are in ../postiz_gate.py.
 """
 from __future__ import annotations
 
@@ -33,6 +37,7 @@ from typing import Any
 from fastapi import FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
 
+from .. import postiz_gate
 from ..admission import (PLATFORM_KEY_ID, AutomationRequest, ContextRequest, ProbeRequest, ReserveRequest, StepRequest,
                          decide, decide_automation, decide_context, decide_step, is_connect_call,
                          is_platform_email_call, parse_admit)
@@ -53,7 +58,8 @@ KEY_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 TIMESTAMP = re.compile(r"[0-9]{1,12}")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 SCHEME = "cf-policy-v1"
-ADMIT_PATH, REPORT_PATH = "/policy/admit", "/policy/report"
+ADMIT_PATH, REPORT_PATH, GATE_PATH = "/policy/admit", "/policy/report", "/policy/gate"
+GATE_HEADERS = ("X-Forwarded-Method", "X-Forwarded-Host", "X-Forwarded-Uri")  # Caddy writes them, one of each
 # Reserved organisation id from the one-phase protocol's probe; the watchdog's filters still name it. No tenant may
 # own it, nor `platform`.
 PROBE_ORG = "cf-health-probe"
@@ -91,7 +97,7 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
     (`scheduler.tick(decision_clock=...)`): a stand that moves it passes the same callable to both.
     `keys` maps a secret NAME (`postiz_api_key_ref`) to its value; default: the process environment.
     `tenants` is every tenant of the platform: those without a Postiz organisation still contribute their Shabbat
-    places to the platform window for `context: connect` and `automation` email."""
+    places to the platform window for `context: connect`, `automation` email and the Postiz gate."""
     decision_clock = clock or real_decision_clock
     wire_clock = transport_clock or _real_clock
     lease = timedelta(seconds=lease_seconds)
@@ -274,6 +280,26 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
         if body is None:
             return failure(413, "too_large", "body too large")
         return await run_in_threadpool(handle_report, request.headers, body)
+
+    @app.get(GATE_PATH)
+    def gate(request: Request) -> Response:
+        try:
+            values = [request.headers.getlist(name) for name in GATE_HEADERS]
+            if any(len(value) != 1 for value in values):
+                decision = postiz_gate.Decision(False, "bad_headers", "each X-Forwarded header is needed exactly once")
+            else:
+                # The platform window, as in admission.decide_context. A generator, so that `shabbat.check` does the
+                # reading: a tenant whose places cannot be read is its `shabbat_unknown`.
+                locations = (place for tenant in everyone for place in tenant.shabbat_locations)
+                decision = postiz_gate.decide(*(value for [value] in values), decision_clock(), locations)
+        except Exception:
+            log.exception("policy gate failed; answering deny")
+            decision = postiz_gate.Decision(False, "internal_error", "internal_error")
+        response = Response(status_code=204) if decision.allow else failure(503, decision.code, decision.reason)
+        response.headers["X-CF-Gate-Code"] = decision.code
+        if decision.retry_after is not None:
+            response.headers["Retry-After"] = str(decision.retry_after)
+        return response
 
     return app
 

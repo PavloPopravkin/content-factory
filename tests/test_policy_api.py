@@ -21,7 +21,7 @@ from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.models import Asset, Result, Slot, State
 from content_factory.publishers.postiz import PROVIDERS
 from content_factory.scheduler import tick
-from content_factory.shabbat import check as shabbat_check
+from content_factory.shabbat import CHICAGO, check as shabbat_check
 from content_factory.storage import Store, Via
 from guardkit import (KEYS, ORG, ORG_KEY, OTHER_KEY, OTHER_ORG, PHOTO_SHA, POST, SECRET, WED, build_world, rows,
                       second_tenant)
@@ -555,6 +555,186 @@ def test_a_channel_owned_by_a_legacy_engine_is_denied(world):
         world.store.db.execute("UPDATE channel SET active_publisher='legacy_autopost' WHERE tenant_slug=? AND id=?",
                                (world.tenant.slug, world.slot.channel_ids[0]))
     assert "channel_owner:legacy_autopost" in world.reasons()
+
+
+# --- GET /policy/gate: Caddy forward_auth in front of Postiz (OPS-3); the table itself is tests/test_postiz_gate.py ---
+
+POSTIZ_HOST = "postiz.test"
+SABBATH = datetime(2026, 11, 7, 12, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def ask(world, monkeypatch):
+    """One forward_auth question, as Caddy puts it."""
+    monkeypatch.setenv("CF_POSTIZ_HOSTS", POSTIZ_HOST)
+
+    def ask(method, uri, *, at=SABBATH, host=POSTIZ_HOST, drop=(), extra=()):
+        world.clock.at = at
+        headers = [("X-Forwarded-Method", method), ("X-Forwarded-Host", host), ("X-Forwarded-Uri", uri)]
+        return world.client.get("/policy/gate", headers=[h for h in headers if h[0] not in drop] + list(extra))
+    return ask
+
+
+def held(response, code="shabbat_window"):
+    assert response.status_code == 503
+    assert response.json() == {"verdict": "deny", "allow": False, "code": code, "reasons": ["shabbat_window"]}
+    assert response.headers["X-CF-Gate-Code"] == code
+    left = shabbat_check(SABBATH).resume_at - SABBATH
+    assert int(response.headers["Retry-After"]) == left.total_seconds()
+
+
+def broken(response, code):
+    assert response.status_code == 503
+    assert response.json()["allow"] is False and response.json()["code"] == code
+    assert "Retry-After" not in response.headers
+
+
+@pytest.mark.parametrize("method,uri", [
+    ("GET", "/api/some/new/route"), ("GET", "/brand-new-page"), ("POST", "/launches"), ("PATCH", "/api/posts"),
+    ("OPTIONS", "/api/posts"), ("GET", "/api/public/v1/new"), ("GET", "/cf/tg/bot"),
+])
+def test_forward_auth_denies_unlisted_paths_in_window(ask, method, uri):
+    held(ask(method, uri), "route_unlisted")
+
+
+@pytest.mark.parametrize("method,uri", [
+    ("POST", "/api/copilot/chat"), ("POST", "/api/copilot/agent"), ("GET", "/api/copilot/list"),
+    ("GET", "/api/copilot/thread-1/list"), ("GET", "/api/mcp"), ("POST", "/api/mcp"), ("DELETE", "/api/mcp/key-1"),
+    ("POST", "/api/mcp-oauth"), ("POST", "/api/mcp-oauth-chatgpt"), ("GET", "/api/sse/key-1"),
+    ("POST", "/api/message/key-1"), ("GET", "/api/.well-known/oauth-protected-resource"), ("POST", "/api/public/agent"),
+    ("POST", "/api/posts/generator"), ("POST", "/API/Copilot/Chat/"),
+])
+def test_forward_auth_denies_agent_paths_in_window(ask, method, uri):
+    held(ask(method, uri))
+
+
+@pytest.mark.parametrize("method,uri", [
+    # PZ-8, PZ-10 and the GET routes that call a provider
+    ("POST", "/api/public/v1/upload-from-url"), ("POST", "/api/media/generate-image"),
+    ("POST", "/api/media/generate-video"), ("GET", "/api/integrations/telegram/updates"),
+    ("GET", "/api/integrations/social/instagram"), ("GET", "/api/analytics/integ-1?date=7"),
+    ("GET", "/api/public/v1/analytics/integ-1"), ("GET", "/api/auth/oauth/GITHUB"),
+    ("GET", "/api/public/stream?url=https://media.test/a.mp4"), ("POST", "/api/public/posts/post-1/comments"),
+    # GET routes that write, and an invitation on a page
+    ("GET", "/api/notifications/list"), ("GET", "/api/posts/post-1"), ("GET", "/api/posts/group/group-1"),
+    ("GET", "/launches?org=x"), ("GET", "/launches?display=week&%6frg="),
+])
+def test_forward_auth_denies_outbound_calls_and_writes_in_window(ask, method, uri):
+    held(ask(method, uri))
+
+
+@pytest.mark.parametrize("method,uri", [
+    ("GET", "/"), ("GET", "/launches?display=week"), ("HEAD", "/launches"), ("GET", "/api/posts?startDate=2026-11-01"),
+    ("GET", "/_next/static/chunks/app.js"), ("GET", "/uploads/2026/11/07/a%20b.jpg"), ("GET", "/p/post-1"),
+    ("GET", "/api/public/posts/post-1"), ("POST", "/cf/tg/bot-1"),
+])
+def test_forward_auth_allows_reading_and_intake_in_window(ask, method, uri):
+    response = ask(method, uri)
+    assert (response.status_code, response.content, response.headers["X-CF-Gate-Code"]) == (204, b"", "ok")
+
+
+@pytest.mark.parametrize("method,uri,code", [
+    ("POST", "/api/posts", "ok"), ("POST", "/api/copilot/chat", "ok"), ("GET", "/brand-new-page", "route_unlisted"),
+])
+def test_forward_auth_allows_everything_outside_the_window(ask, method, uri, code):
+    response = ask(method, uri, at=WED)
+    assert (response.status_code, response.headers["X-CF-Gate-Code"]) == (204, code)
+
+
+@pytest.mark.parametrize("edge,offset,status", [("start", -1, 204), ("start", 0, 503), ("end", -1, 503), ("end", 0, 204)])
+def test_forward_auth_turns_on_the_edge_minutes_of_the_window(ask, edge, offset, status):
+    at = getattr(shabbat_check(WED).window, edge) + timedelta(minutes=offset)
+    response = ask("POST", "/api/posts", at=at)
+    assert response.status_code == status
+    if status == 503:
+        assert int(response.headers["Retry-After"]) == (shabbat_check(WED).window.end - at).total_seconds()
+
+
+@pytest.mark.parametrize("at", [WED, SABBATH])
+@pytest.mark.parametrize("header", ["X-Forwarded-Method", "X-Forwarded-Host", "X-Forwarded-Uri"])
+def test_forward_auth_needs_each_header_exactly_once(ask, header, at):
+    broken(ask("GET", "/launches", at=at, drop=(header,)), "bad_headers")
+    same = {"X-Forwarded-Method": "GET", "X-Forwarded-Host": POSTIZ_HOST, "X-Forwarded-Uri": "/launches"}[header]
+    broken(ask("GET", "/launches", at=at, extra=[(header, same)]), "bad_headers")
+
+
+@pytest.mark.parametrize("at", [WED, SABBATH])
+@pytest.mark.parametrize("change,code", [
+    ({"uri": "/uploads/../api/posts"}, "bad_path"), ({"host": "evil.test"}, "unknown_host"),
+    ({"method": "get"}, "bad_method"), ({"method": ""}, "bad_method"),
+])
+def test_forward_auth_refuses_malformed_input_at_any_time(ask, at, change, code):
+    broken(ask(**{"method": "GET", "uri": "/launches", "at": at, **change}), code)
+
+
+def test_forward_auth_without_configured_hosts_refuses(ask, monkeypatch):
+    monkeypatch.setenv("CF_POSTIZ_HOSTS", " , ")
+    broken(ask("GET", "/launches", at=WED), "hosts_not_configured")
+    monkeypatch.delenv("CF_POSTIZ_HOSTS")
+    broken(ask("GET", "/launches", at=WED), "hosts_not_configured")
+
+
+def test_forward_auth_refuses_when_the_window_is_unknown(ask, places_file):
+    assert ask("GET", "/launches", at=WED).status_code == 204  # the app starts with a good file, then loses it
+    places_file.path.write_text("{}", encoding="utf-8")
+    response = ask("GET", "/launches", at=WED)
+    broken(response, "shabbat_unknown")
+    assert response.json()["reasons"] == ["shabbat_error:error_no_baseline"]
+
+
+def add_chicago(world):
+    """A tenant without a Postiz organisation: its places count all the same."""
+    other = second_tenant(world.store, world.tenant)
+    other.postiz_org_id = other.postiz_api_key_ref = None
+    other.shabbat_locations = [world.tenant.shabbat_locations[0].model_copy(update={
+        "name": CHICAGO.name, "lat": CHICAGO.lat, "lon": CHICAGO.lon, "tz": CHICAGO.tz})]
+    world.tenants = [world.tenant, other]
+    return other
+
+
+def test_forward_auth_waits_for_the_last_tenant(world, ask):
+    add_chicago(world)
+    at = datetime(2026, 11, 7, 20, tzinfo=timezone.utc)
+    assert shabbat_check(at, world.tenant.shabbat_locations).allowed  # Kyiv and the platform have reopened
+    response = ask("POST", "/api/posts", at=at)
+    assert (response.status_code, response.json()["code"]) == (503, "shabbat_window")
+    assert int(response.headers["Retry-After"]) == timedelta(hours=3, minutes=50).total_seconds()  # 23:50Z
+    assert ask("GET", "/launches", at=at).status_code == 204
+    assert ask("POST", "/api/posts", at=at + timedelta(hours=3, minutes=50)).status_code == 204
+
+
+@pytest.mark.parametrize("break_it,code", [
+    (lambda t: setattr(t.shabbat_locations[0], "tz", "Nowhere/Land"), "error_bad_tz"),
+    (lambda t: setattr(t.shabbat_locations[0], "lat", 89.9), "error_no_sunset"),
+    (lambda t: setattr(t, "shabbat_locations", None), "error_internal"),
+])
+def test_forward_auth_refuses_when_the_places_of_a_tenant_are_broken(world, ask, break_it, code):
+    other = add_chicago(world)
+    assert ask("GET", "/launches", at=WED).status_code == 204
+    break_it(other)
+    response = ask("GET", "/launches", at=WED)
+    broken(response, "shabbat_unknown")
+    assert response.json()["reasons"] == [f"shabbat_error:{code}"]
+
+
+def test_forward_auth_refuses_when_the_clock_or_the_rules_fail(world, ask, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("boom")
+    with monkeypatch.context() as patch:
+        patch.setattr("content_factory.postiz_gate.shabbat.check", fail)
+        broken(ask("GET", "/launches", at=WED), "internal_error")
+    headers = {"X-Forwarded-Method": "GET", "X-Forwarded-Host": POSTIZ_HOST, "X-Forwarded-Uri": "/launches"}
+    broken(world.app_client(clock=fail).get("/policy/gate", headers=headers), "internal_error")
+
+
+def test_forward_auth_never_repeats_the_query(ask, caplog):
+    response = ask("GET", "/brand-new-page?loggedAuth=secret-token")
+    held(response, "route_unlisted")
+    assert "brand-new-page" in caplog.text
+    assert "secret-token" not in caplog.text + response.text
+    response = ask("GET", "/launches?org=secret-token")
+    held(response)
+    assert "secret-token" not in caplog.text + response.text + str(response.headers)
 
 
 # --- the window is asked LAST: a slow read must not carry an allow across its opening -----------------------------
