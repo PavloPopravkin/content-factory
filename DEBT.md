@@ -8,6 +8,10 @@
 - Отдельной полной квитанции не будет. `before-caddy.sh` проверяет квитанцию связанного восстановления, поколение бэкапа и квитанцию Visibility: `check_linked_restore` в `ops/postiz_backup_checks.py`.
 - Связанное восстановление запускает `ops/postiz_linked_restore.sh`, команда в `ops/postiz-gate/README.md`, раздел 3.
 
+## 🟡 Квитанция связанного восстановления: два остатка Sol не чиним (28.12.2026)
+- Подмена квитанции Visibility на время чтения с возвратом назад и FIFO вместо файла (`ops/postiz_linked_restore.sh`). Каталог 0700, пишет только `pavel` и server-root.
+- Закрыть, если каталог бэкапов получит второго писателя: хеши считает сам `temporal_restore_linked.py` по прочитанным байтам.
+
 ## 🟡 Policy API не замечает тенанта без `tenant.yaml` (28.12.2026)
 - `load_tenants` пропускает такой каталог, и общее окно в `api/policy.py` становится короче. В шлюзе закрыто списком `CF_GATE_TENANTS`, в policy API нет. На проде policy API не запущен.
 
