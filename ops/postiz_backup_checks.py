@@ -1,7 +1,7 @@
 """Offline and local checks for postiz_prod_backup.sh. Run through its deadline wrapper."""
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -45,6 +45,7 @@ COMPONENTS = {
         None,
     ),
 }
+FULL_BACKUP_AGE = timedelta(hours=72)  # "fresh" for a change in front of prod Postiz
 
 
 def timestamp(value):
@@ -458,6 +459,46 @@ def check_receipt(directory, generation, *artifacts):
             raise ValueError("invalid absent component")
 
 
+def check_full_receipt(directory):
+    """Refuse unless all that Postiz needs is captured, restored together and fresh, Visibility included.
+
+    postiz_prod_backup.sh writes only `verified_partial`. A full receipt has the same shape with the status `verified`,
+    `complete_restore` true and a captured `temporal_visibility`. The factory SQLite may be absent: the Shabbat gate in
+    front of Postiz does not wait for it (DECISIONS.md, 2026-12-28).
+    """
+    directory = Path(directory)
+    receipt = json.loads((directory / "receipt.json").read_text())
+    if (receipt["version"] != 1 or receipt["generation"] != directory.name
+            or set(receipt["components"]) != set(COMPONENTS)):
+        raise ValueError("invalid receipt")
+    if receipt["status"] != "verified" or receipt["complete_restore"] is not True:
+        raise ValueError(f"not a full restore: status {receipt['status']}, complete_restore {receipt['complete_restore']}")
+    digests = checksum_entries(directory / "SHA256SUMS")
+    if "receipt.json" not in digests:
+        raise ValueError("SHA256SUMS does not cover the receipt")
+    for name, digest in digests.items():
+        with (directory / name).open("rb") as stream:
+            if Path(name).name != name or hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"SHA256SUMS mismatch: {name}")
+    now = datetime.now(timezone.utc)
+    for name, (scope, artifact, check) in COMPONENTS.items():
+        component = receipt["components"][name]
+        capture, verification, files = component["capture"], component["verification"], component["artifacts"]
+        if name == "factory_sqlite" and capture["status"] == verification["status"] == "absent" and not files:
+            continue
+        if capture["status"] != "captured" or verification["status"] != "verified":
+            raise ValueError(f"{name} is not captured and verified")
+        if (scope != component["scope"] or not verification["check"] or check not in (None, verification["check"])
+                or not files or artifact is not None and [file["path"] for file in files] != [artifact]
+                or any(file["path"] not in digests or file["sha256"] != digests[file["path"]] for file in files)):
+            raise ValueError(f"invalid receipt of {name}")
+        order = [timestamp(step[edge]) for step in (capture, verification) for edge in ("started_at", "finished_at")]
+        if order != sorted(order) or order[-1] > now:
+            raise ValueError(f"invalid capture or verification time of {name}")
+        if now - order[0] > FULL_BACKUP_AGE:
+            raise ValueError(f"{name} was captured more than {FULL_BACKUP_AGE} ago")
+
+
 if __name__ == "__main__":
     commands = {
         "guard": guard,
@@ -467,5 +508,6 @@ if __name__ == "__main__":
         "verify-uploads": verify_uploads,
         "write-receipt": write_receipt,
         "check-receipt": check_receipt,
+        "check-full-receipt": check_full_receipt,
     }
     sys.exit(commands[sys.argv[1]](*sys.argv[2:]))

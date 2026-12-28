@@ -8,7 +8,7 @@
 Код: `src/content_factory/api/policy.py`, `admission.py`, `guard_journal.py`, миграции `005_policy_admit.sql` и
 `012_guard_contract.sql`. Тесты `tests/test_policy_api.py`, `tests/test_guard_contract.py` и `tests/test_policy_automation.py`.
 Шлюз OPS-3: `src/content_factory/postiz_gate.py`, тесты `tests/test_postiz_gate.py` и раздел `forward_auth` в `tests/test_policy_api.py`.
-Для прода шлюз запускается отдельно, без базы и секретов: `content_factory.api.gate:app_from_env`, установка и откат в [ops/postiz-gate/README.md](../ops/postiz-gate/README.md), тесты `tests/test_postiz_gate_service.py`.
+Для прода шлюз запускается отдельно, без базы и секретов: `content_factory.api.gate:app_from_env`, установка и откат в [ops/postiz-gate/README.md](../ops/postiz-gate/README.md), тесты `tests/test_postiz_gate_service.py` и `tests/test_postiz_gate_scripts.py`. `CF_GATE_TENANTS` называет всех тенантов выпуска, расхождение с каталогом останавливает старт.
 
 ## Сквозная проверка контракта
 
