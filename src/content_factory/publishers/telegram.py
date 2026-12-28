@@ -22,6 +22,7 @@ URL_REFUSED = re.compile(r"(?:provider HTTP|Telegram error) 400: .*(?:failed to 
                          r"|WEBPAGE_[A-Z_]+|EXTERNAL_URL_INVALID)", re.IGNORECASE | re.DOTALL)
 UPLOAD_LIMIT = {"photo": 10 * 1024 ** 2, "video": 50 * 1024 ** 2}  # bytes, Bot API multipart
 POST_BYTES = 50 * 1024 ** 2  # all uploaded files of one post
+ALBUM_ITEMS = 10  # files in one post, sendMediaGroup
 TEXT_LIMIT, TEXT_PARTS = 4096, 4  # characters in one message, messages in one post
 UPLOAD_SPEED = 2_000_000 / 8  # bytes per second, the slowest link a send is planned for
 # Seconds of the longest allowed send: the refused URL, the download, the bytes, Telegram's answer, the text messages.
@@ -144,8 +145,8 @@ class TelegramPublisher(HttpPublisher):
         return local
 
     def preflight(self, slot: Slot, channel: Channel, media: list[Asset]) -> None:
-        if len(media) > 10:
-            raise PublishRejected("Telegram album requires 2-10 items")
+        if len(media) > ALBUM_ITEMS:
+            raise PublishRejected(f"Telegram album requires 2-{ALBUM_ITEMS} items")
         caption = slot.for_channel(channel.id).caption
         if not media and not caption.strip():
             raise PublishRejected("Telegram message is empty")

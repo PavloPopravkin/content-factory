@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 import fcntl
@@ -27,6 +28,31 @@ YOURHELP_TGCAMP = ("yourhelp", "yourhelp-tgcamp")
 
 def utc_text(at: datetime) -> str:
     return at.astimezone(timezone.utc).isoformat()
+
+
+def in_handoff_window(slot_id: str, at: str, starts_at: str, next_slot_id: str) -> bool:
+    """Whether a handoff moved this slot: the chosen slot at its own time, then everything strictly later."""
+    return at == starts_at if slot_id == next_slot_id else at > starts_at
+
+
+@dataclass(frozen=True)
+class PublisherHistory:
+    """Checked ownership journal of one channel, read once for many slots: events have no index by channel."""
+    current: ActivePublisher
+    events: tuple[dict[str, Any], ...]
+
+    def publisher_for(self, slot_id: str, at: datetime) -> ActivePublisher:
+        """Who had to send this slot, also after later handoffs."""
+        if not self.events:
+            return self.current
+        owner = ActivePublisher(self.events[0]["from"])
+        for event in self.events:
+            # Boundaries only grow. A held slot stays with the side that had it; at a rollback that includes sent ones.
+            if (slot_id in event["held"]
+                    or not in_handoff_window(slot_id, utc_text(at), event["starts_at"], event["next_slot_id"])):
+                break
+            owner = ActivePublisher(event["to"])
+        return owner
 
 
 class Via(StrEnum):
@@ -305,8 +331,40 @@ class Store:
             WHERE tenant_slug=? AND slot_id=? AND channel_id=?""", (slot.tenant_slug, slot.id, channel_id)).fetchone()
         if excluded or h is None:
             return not excluded
-        at = utc_text(slot.at)
-        return at == h["starts_at"] if slot.id == h["next_slot_id"] else at > h["starts_at"]
+        return in_handoff_window(slot.id, utc_text(slot.at), h["starts_at"], h["next_slot_id"])
+
+    def publisher_history(self, tenant: str, channel_id: str) -> PublisherHistory:
+        """Ownership journal of a channel. Refuses when it disagrees with the current owner or boundary."""
+        current = self.active_publisher(tenant, channel_id)
+        # Events are only appended, so rowid is their order even when two share a timestamp.
+        rows = self.db.execute("""SELECT details FROM event_log WHERE tenant_slug=? AND event='active_publisher_changed'
+            AND json_extract(details,'$.channel_id')=? ORDER BY rowid""", (tenant, channel_id)).fetchall()
+        stored = self.db.execute("""SELECT starts_at, next_slot_id FROM publisher_handoff
+            WHERE tenant_slug=? AND channel_id=?""", (tenant, channel_id)).fetchone()
+        excluded = {row[0] for row in self.db.execute("""SELECT slot_id FROM publisher_handoff_excluded
+            WHERE tenant_slug=? AND channel_id=?""", (tenant, channel_id))}
+        broken = f"ownership journal of channel {channel_id} is inconsistent"
+        try:
+            events = tuple({**{key: details[key] for key in ("from", "to", "starts_at", "next_slot_id")},
+                            "held": frozenset(item["slot_id"] for item in details["held_slots"])}
+                           for details in (json.loads(row[0]) for row in rows))
+            owners = [(ActivePublisher(event["from"]), ActivePublisher(event["to"])) for event in events]
+            starts = [event["starts_at"] for event in events]
+            canonical = all(utc_text(datetime.fromisoformat(at)) == at for at in starts)
+        except (ValueError, TypeError, LookupError) as exc:
+            raise ValueError(broken) from exc
+        if not events:
+            if stored is not None or excluded:
+                raise ValueError(broken)
+            return PublisherHistory(current, events)
+        if (not canonical or stored is None or owners[-1][1] != current
+                or (stored["starts_at"], stored["next_slot_id"]) != (starts[-1], events[-1]["next_slot_id"])
+                or excluded != frozenset().union(*(event["held"] for event in events))
+                or any(before == after for before, after in owners)
+                or any(left[1] != right[0] for left, right in zip(owners, owners[1:]))
+                or any(left >= right for left, right in zip(starts, starts[1:]))):
+            raise ValueError(broken)
+        return PublisherHistory(current, events)
 
     def set_active_publisher(self, tenant: str, channel_id: str, owner: ActivePublisher, *,
                              expected: ActivePublisher, legacy_root: Path | None = None,

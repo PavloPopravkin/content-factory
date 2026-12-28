@@ -221,6 +221,28 @@ def test_media_over_the_limits_of_the_publisher_alerts_a_day_ahead(tmp_path, ten
     world.store.db.close()
 
 
+@pytest.mark.parametrize(("links", "fails"), [(10, False), (11, True)])
+def test_an_album_over_the_limit_alerts_a_day_ahead_even_when_it_is_only_links(tmp_path, tenant, client, respx_mock,
+                                                                                links, fails):
+    channel = tenant.channels[0]
+    tenant.slug, channel.id, channel.publisher = "yourhelp", "yourhelp-tgcamp", "telegram"
+    channel.active_publisher = ActivePublisher.FACTORY
+    world = build(tmp_path, tenant, client, respx_mock)
+    assets = [Asset(tenant_slug="yourhelp", source=f"https://media.example.test/{n}.jpg", kind="photo") for n in range(links)]
+    for asset in assets:
+        world.store.add_asset(asset)
+    slot = Slot(tenant_slug="yourhelp", at=WED + timedelta(hours=1), kind="post", channel_ids=[channel.id],
+                media_ids=[asset.id for asset in assets])
+    world.store.add_slot(slot)
+    world.beat()
+    media = by_name(world.run())["media"]
+    if fails:
+        assert media.status is Status.FAIL and media.detail.endswith(f"{slot.id}: over 10 files"), media
+    else:
+        assert media.status is Status.OK, media
+    world.store.db.close()
+
+
 def test_the_probe_leaves_no_guard_event_and_is_never_an_allow(world):
     world.beat()
     for _ in range(3):

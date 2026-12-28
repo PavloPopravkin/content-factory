@@ -11,6 +11,8 @@
 #   <state-dir>  compose.env and factory-db/shadow.sqlite3 of the project postiz-cf-shadow (/var/tmp/cfs-shadow)
 #   <fork-dir>   postiz-cf checkout with deploy/compose.shadow.yml
 # CFS_YH_SOURCE overrides the refresh source. Only direct reads of the canonical legacy source count as match evidence.
+# CFS_YH_FACTORY_DB, set after a channel handoff, is the working factory database: the match reads a snapshot of it to
+#   prove the factory's posts. It must equal cf_db in .tgcamp-handoff.json of the legacy source, else no match runs.
 #
 # Exit: 0 refreshed, verified and reported, or skipped (Shabbat window, or another run is active: nothing touched);
 #       1 a step failed; 2 usage.
@@ -49,6 +51,7 @@ fork=$(cd -- "$2" 2>/dev/null && pwd -P) || { echo "Usage: $0 <state-dir> <fork-
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 legacy_dir=/root/compute/yourhelp-autopost
 source_dir=${CFS_YH_SOURCE:-$legacy_dir}
+factory_db=${CFS_YH_FACTORY_DB:-}
 db="$state/factory-db/shadow.sqlite3"
 compose_file="$fork/deploy/compose.shadow.yml"
 guard_py="$HOME/www/server-root/scripts/lib/shabbat.py"
@@ -198,6 +201,24 @@ read_source() {
         >"$snap/$1" 2>/dev/null || return 1
     size=$(stat -c %s -- "$snap/$1") || return 1
     (( size > 0 && size <= MAX_BYTES ))
+}
+
+PAIR_PY='
+import json, sys
+path, cf_db, legacy_root = sys.argv[1:4]
+try:
+    pair = json.load(open(path, encoding="utf-8"))
+    ok = cf_db.startswith("/") and pair == {"cf_db": cf_db, "legacy_root": legacy_root}
+except Exception:
+    ok = False
+sys.exit(0 if ok else 1)
+'
+# factory_db_paired: no working database is asked for, or it is the one the legacy side handed the channel to.
+factory_db_paired() {
+    [[ -n "$factory_db" ]] || return 0
+    run 30 bash -c 'set -o pipefail; sudo -n cat -- "$1" | head -c 4096' _ "$legacy_dir/.tgcamp-handoff.json" \
+        >"$work/pair.out" 2>/dev/null || return 1
+    run 30 python3 -I -c "$PAIR_PY" "$work/pair.out" "$factory_db" "$legacy_dir" >/dev/null 2>&1
 }
 
 # resolve_one SERVICE: the full ID of the one container of project postiz-cf-shadow / SERVICE, else failure.
@@ -445,13 +466,21 @@ if (( ! skipped && ! terminated && ${#failed[@]} == 0 )); then
     fi
     if [[ "$source_dir" != "$legacy_dir" ]]; then
         echo "skip: match requires the authoritative YourHelp source"
+    elif ! factory_db_paired; then
+        failed+=("match refused: CFS_YH_FACTORY_DB is not cf_db of the handoff configuration")
     elif ! stateful_ok match 120; then
         failed+=("match blocked: $block")
     else
         run 120 env PYTHONPATH=src .venv/bin/python -m content_factory.cli --tenants-root tenants --db "$db" \
-            shadow match --tenant yourhelp --recent --source "$snap/slots.json" >"$work/match.out" 2>&1
+            shadow match --tenant yourhelp --recent --source "$snap/slots.json" \
+            ${factory_db:+--factory-db "$factory_db"} >"$work/match.out" 2>&1
         rc=$?
         mapfile -t match_lines <"$work/match.out"
+        re='^factory database sidecars before=[a-z,-]+ after=[a-z,-]+$'
+        if [[ -n "$factory_db" && "${match_lines[0]-}" =~ $re ]]; then
+            echo "${match_lines[0]}"
+            match_lines=("${match_lines[@]:1}")
+        fi
         re='^match day=([0-9]{4}-[0-9]{2}-[0-9]{2}) matched=(true|false) streak=([0-9]+) mismatches=([0-9]+)$'
         if (( rc != 0 )); then
             failed+=("match (exit $rc)")

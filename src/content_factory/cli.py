@@ -283,7 +283,9 @@ def shadow_match(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
                  day: Annotated[str | None, typer.Option()] = None,
                  recent: Annotated[bool, typer.Option(help="Compare the three closed Kyiv days covered by the capture")] = False,
                  state: Annotated[Path | None, typer.Option(help="Report history (default: <db stem>.match.json)")] = None,
-                 source: Annotated[Path | None, typer.Option(help="slots.json (default: beside the database)")] = None
+                 source: Annotated[Path | None, typer.Option(help="slots.json (default: beside the database)")] = None,
+                 factory_db: Annotated[Path | None, typer.Option(
+                     help="Working database, read only: proves the posts of a channel handed to the factory")] = None
                  ) -> None:
     """Compare closed Kyiv days in a captured YourHelp snapshot with the shadow plan."""
     if tenant != "yourhelp":
@@ -302,7 +304,7 @@ def shadow_match(ctx: typer.Context, tenant: Annotated[str, typer.Option()],
     db = ctx.obj.db.resolve()
     source = source if source is not None else db.with_name("slots.json")
     state = state if state is not None else db.with_suffix(".match.json")
-    for result in match_days(tenant_config(ctx, tenant), calendar_day, source, db, state):
+    for result in match_days(tenant_config(ctx, tenant), calendar_day, source, db, state, factory_db):
         typer.echo(result.summary())
 
 

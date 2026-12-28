@@ -1,7 +1,7 @@
 """Offline publisher handoff on a SQLite Backup API copy and the supplied legacy sources."""
 import asyncio
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 import email
 import fcntl
@@ -27,13 +27,14 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from content_factory import cli, guard_journal, storage
+from content_factory import cli, guard_journal, storage, yourhelp_handoff
 from content_factory.admission import ReserveRequest, StepRequest, decide, decide_step
 from content_factory.api.policy import create_app, sign_request, sign_response
 from content_factory.importers.common import process_report
 from content_factory.importers.yourhelp import read_yourhelp
-from content_factory.models import (ActivePublisher, Part, Result, Slot, State, TenantKind,
+from content_factory.models import (ActivePublisher, Asset, Part, Result, Slot, State, TenantKind,
                                     imported_delivery_key)
+from content_factory.publishers import PublishRejected, telegram
 from content_factory.scheduler import tick
 from content_factory.shadow_match import legacy_content
 from content_factory.storage import Store, lock_file, utc_text
@@ -2027,6 +2028,24 @@ def legacy_owned(rehearsal):
     return lambda: run_handoff(target, root, final, expected=LEGACY, owner=FACTORY)
 
 
+def test_the_ownership_journal_of_two_real_handoffs_names_the_owner_of_every_slot(rehearsal, legacy_owned):
+    _, _, _, target, first, _, next_slot, final = rehearsal
+    result = legacy_owned()
+    assert result.exit_code == 0, result.output
+    with Store(target) as store:
+        history = store.publisher_history("yourhelp", TARGET)
+        assert [(e["from"], e["to"]) for e in history.events] == [(FACTORY, LEGACY), (LEGACY, FACTORY)]
+        assert [history.publisher_for(ident, at) for ident, at in (
+            (first.id, first.at), (next_slot.id, next_slot.at), ("between", final.at - timedelta(minutes=1)),
+            ("same time", final.at), (final.id, final.at), ("later", final.at + timedelta(minutes=1)))] == [
+                FACTORY, LEGACY, LEGACY, LEGACY, FACTORY, FACTORY]
+        assert store.publisher_history("yourhelp", "yourhelp-fb").publisher_for("any", final.at) == LEGACY
+        with store.db:
+            store.db.execute("UPDATE publisher_handoff SET next_slot_id=?", (next_slot.id,))
+        with pytest.raises(ValueError, match="ownership journal of channel yourhelp-tgcamp is inconsistent"):
+            store.publisher_history("yourhelp", TARGET)
+
+
 def plan_row(root, ident, row):
     """Put this tgcamp row into the legacy plan instead of the one with the same ID."""
     plan = [item for item in json.loads((root / "slots.json").read_text()) if item["id"] != ident]
@@ -2325,6 +2344,41 @@ def test_a_file_this_channel_does_not_send_does_not_block(rehearsal, legacy_owne
     assert import_plan(rehearsal).added == 1
     result = legacy_owned()
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(("links", "limit", "taken"), [(10, 10, True), (11, 10, False), (3, 3, True), (4, 3, False)])
+def test_one_album_limit_binds_the_handoff_check_and_the_publisher(rehearsal, monkeypatch, links, limit, taken):
+    _, tenant, _, target, *_ = rehearsal
+    if limit != telegram.ALBUM_ITEMS:
+        monkeypatch.setattr(telegram, "ALBUM_ITEMS", limit)
+    assets = [Asset(tenant_slug="yourhelp", source=f"https://media.example.test/{n}.jpg", kind="photo")
+              for n in range(links)]
+    # The import cuts a Telegram row to ten links, so only a slot made in the factory can hold more.
+    slot = scheduled("album", AT + timedelta(hours=2))[0].model_copy(update={"media_ids": [a.id for a in assets]})
+    with Store(target) as store:
+        for asset in assets:
+            store.add_asset(asset)
+        store.add_slot(slot)
+        problems = [] if taken else [f"{slot.id}: over {limit} files"]
+        assert yourhelp_handoff.media_problems(store.db, AT) == problems
+        assert yourhelp_handoff.media_problems(store.db, AT, skip={slot.id}) == []
+    publisher = telegram.TelegramPublisher(httpx.Client(), "synthetic", "-1000000000001")
+    with nullcontext() if taken else pytest.raises(PublishRejected, match=f"2-{limit} items"):
+        publisher.preflight(slot, tenant.channel(TARGET), assets)
+
+
+def test_the_handoff_refuses_an_album_over_the_limit(rehearsal, legacy_owned):
+    _, _, _, target, *_ = rehearsal
+    assets = [Asset(tenant_slug="yourhelp", source=f"https://media.example.test/{n}.jpg", kind="photo") for n in range(11)]
+    slot = scheduled("album", AT + timedelta(hours=2))[0].model_copy(update={"media_ids": [a.id for a in assets]})
+    with Store(target) as store:
+        for asset in assets:
+            store.add_asset(asset)
+        store.add_slot(slot)
+    before = db_dump(target)
+    result = legacy_owned()
+    assert result.exit_code == 1 and f"{slot.id}: over 10 files" in result.output, result.output
+    assert db_dump(target) == before
 
 
 @pytest.mark.parametrize("state", [None, "submitting", "accepted", "unknown", "deferred"])

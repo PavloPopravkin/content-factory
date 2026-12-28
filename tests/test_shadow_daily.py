@@ -11,9 +11,12 @@ import sys
 import pytest
 
 from content_factory import shabbat
+from content_factory.config import load_tenant
+from content_factory.storage import Store
 from test_shadow_verify import write_snapshot
 
 ROOT = Path(__file__).parents[1]
+LEGACY_ROOT = "/root/compute/yourhelp-autopost"
 
 
 def setup(tmp_path: Path, *, shabbat_rc: int = 1, counts: str = "1|0|0", fail: str = "") -> dict:
@@ -98,10 +101,11 @@ def setup(tmp_path: Path, *, shabbat_rc: int = 1, counts: str = "1|0|0", fail: s
             "notify": tmp_path / "notify.log", "clock": clock, "guard": guard}
 
 
-def run(env: dict, *, source_override: bool = False) -> subprocess.CompletedProcess:
+def run(env: dict, *, source_override: bool = False, factory_db: Path | str = "") -> subprocess.CompletedProcess:
     return subprocess.run(["bash", str(env["repo"] / "scripts/shadow_yh_daily.sh"), str(env["state"]), str(env["fork"])],
                           env={**os.environ, "HOME": str(env["home"]), "PATH": f"{env['bin']}:{os.environ['PATH']}",
-                               "CFS_YH_SOURCE": str(env["source"]) if source_override else ""},
+                               "CFS_YH_SOURCE": str(env["source"]) if source_override else "",
+                               "CFS_YH_FACTORY_DB": str(factory_db)},
                           capture_output=True, text=True, timeout=180)
 
 
@@ -137,6 +141,57 @@ def test_a_clean_run_stops_refreshes_starts_and_verifies_in_order_and_leaves_no_
     assert sorted(path.name for path in env["state"].iterdir()) == [".daily.lock", "compose.env", "factory-db"]
     assert "SECRET" not in done.stdout + done.stderr and "secret-host" not in done.stdout + done.stderr
     assert not env["notify"].exists()
+
+
+def working_db(env: dict) -> Path:
+    """An untouched working database, registered from the tenant file the run itself uses."""
+    db = env["state"].parent / "factory/factory.sqlite3"
+    with Store(db) as store:
+        store.migrate()
+        store.register(load_tenant(ROOT / "tenants/yourhelp/tenant.yaml"))
+    return db
+
+
+def test_a_paired_working_database_is_passed_to_the_match_and_only_its_sidecars_are_logged(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    report = env["match"].read_bytes()
+    db = working_db(env)
+    (env["source"] / ".tgcamp-handoff.json").write_text(json.dumps({"cf_db": str(db), "legacy_root": LEGACY_ROOT}))
+    before = db.read_bytes()
+    done = run(env, factory_db=db)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "factory database sidecars before=none after=" in done.stdout
+    assert done.stdout.count("match day=") == 3 and str(db) not in done.stdout + done.stderr
+    assert db.read_bytes() == before and env["match"].read_bytes() == report
+    assert f"sudo -n cat -- {LEGACY_ROOT}/.tgcamp-handoff.json" in calls(env)
+
+
+@pytest.mark.parametrize("fault", ["path", "root", "extra key", "broken", "absent", "relative"])
+def test_a_working_database_outside_the_handoff_pair_refuses_the_match(tmp_path, fault):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    report = env["match"].read_bytes()
+    db = "factory.sqlite3" if fault == "relative" else working_db(env)
+    pair = {"cf_db": str(db), "legacy_root": LEGACY_ROOT} | {
+        "path": {"cf_db": f"{db}.other"}, "root": {"legacy_root": "/elsewhere"}, "extra key": {"more": 1}}.get(fault, {})
+    if fault != "absent":
+        (env["source"] / ".tgcamp-handoff.json").write_text("{" if fault == "broken" else json.dumps(pair))
+    done = run(env, factory_db=db)
+    assert done.returncode == 1 and "match day=" not in done.stdout
+    assert "match refused: CFS_YH_FACTORY_DB is not cf_db of the handoff configuration" in done.stderr
+    assert "match refused" in env["notify"].read_text()
+    assert str(db) not in done.stdout + done.stderr and env["match"].read_bytes() == report
+
+
+def test_a_working_database_that_cannot_be_read_fails_the_match(tmp_path):
+    env = setup(tmp_path)
+    assert run(env).returncode == 0
+    report, db = env["match"].read_bytes(), tmp_path / "absent.sqlite3"
+    (env["source"] / ".tgcamp-handoff.json").write_text(json.dumps({"cf_db": str(db), "legacy_root": LEGACY_ROOT}))
+    done = run(env, factory_db=db)
+    assert done.returncode == 1 and "match (exit 1)" in done.stderr and "match day=" not in done.stdout
+    assert env["match"].read_bytes() == report and not db.exists()
 
 
 def test_the_shabbat_window_or_an_unknown_one_touches_nothing(tmp_path):

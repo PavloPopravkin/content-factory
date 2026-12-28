@@ -138,6 +138,8 @@ if [[ "$1" == -m && "$2" == content_factory.cli ]]; then
         exit 0
     fi
     [[ " $* " == *" --recent "* ]] || exit 1
+    echo "$*" >>"$CTL/cli.log"
+    [[ " $* " != *" --factory-db "* ]] || echo "factory database sidecars before=none after=-wal,-shm" >&2
     printf 'match day=2026-12-10 matched=true streak=1 mismatches=0\nmatch day=2026-12-11 matched=true streak=2 mismatches=0\nmatch day=2026-12-12 matched=true streak=3 mismatches=0\n'
     exit 0
 fi
@@ -379,6 +381,32 @@ setup
 ok "locked: exit 0, nothing touched" bash -c "[[ $rc == 0 && ! -s '$CTL/docker.log' ]] && grep -q 'another run' '$T/log'"
 envrun bash "$T/repo/scripts/shadow_yh_daily.sh" "$T/state" >/dev/null 2>&1; rc=$?
 ok "one argument: exit 2" test "$rc" = 2
+teardown
+
+echo "== 12 the working factory database after a channel handoff"
+FACTORY=/var/lib/content-factory/factory.sqlite3
+setup; printf '{"cf_db":"%s","legacy_root":"/root/compute/yourhelp-autopost"}\n' "$FACTORY" >"$T/src/.tgcamp-handoff.json"
+CFS_YH_FACTORY_DB=$FACTORY daily; rc=$?
+ok "paired: exit 0" test "$rc" = 0
+ok "paired: the match gets the database" has "$CTL/cli.log" "--factory-db $FACTORY"
+ok "paired: the sidecar line is logged" has "$T/log" "factory database sidecars before=none after=-wal,-shm"
+ok "paired: the match lines are printed" has "$T/log" "match day=2026-12-12"
+ok "paired: one more read" test "$(wc -l <"$CTL/sudo.log")" = 7
+teardown
+setup; printf '{"cf_db":"/elsewhere.sqlite3","legacy_root":"/root/compute/yourhelp-autopost"}\n' >"$T/src/.tgcamp-handoff.json"
+CFS_YH_FACTORY_DB=$FACTORY daily; rc=$?
+ok "another path: exit 1" test "$rc" = 1
+ok "another path: the fixed reason" has "$T/log" "match refused: CFS_YH_FACTORY_DB is not cf_db of the handoff configuration"
+ok "another path: no match ran" test ! -e "$CTL/cli.log"
+ok "another path: no path in the log" bash -c "! grep -qE 'elsewhere|$FACTORY' '$T/log'"
+teardown
+setup
+CFS_YH_FACTORY_DB=$FACTORY daily; rc=$?
+ok "no handoff configuration: exit 1, no match" bash -c "[[ $rc == 1 && ! -e '$CTL/cli.log' ]]"
+teardown
+setup
+daily
+ok "unset: the match command is the old one" lacks "$CTL/cli.log" "--factory-db"
 teardown
 
 echo "== $((checks - fails))/$checks passed"

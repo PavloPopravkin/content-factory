@@ -12,8 +12,8 @@ from zoneinfo import ZoneInfo
 
 from .config import Schedule
 from .models import Slot
-from .publishers.telegram import POST_BYTES, UPLOAD_LIMIT
-from .storage import Store, YOURHELP_TGCAMP, utc_text
+from .publishers import telegram
+from .storage import Store, YOURHELP_TGCAMP, in_handoff_window, utc_text
 
 KYIV = ZoneInfo("Europe/Kyiv")
 LEGACY_LATENESS = timedelta(hours=3)
@@ -265,9 +265,7 @@ def check_pending_slots(store: Store, slot: Slot, channel: str,
             if not reason and ident in excluded:
                 reason = "previously_held"
             if not reason and window:
-                in_window = (timestamp == window["starts_at"] if ident == window["next_slot_id"]
-                             else timestamp > window["starts_at"])
-                if not in_window:
+                if not in_handoff_window(ident, timestamp, window["starts_at"], window["next_slot_id"]):
                     reason = "outside_previous_handoff"
             if not reason and now - at > limit:
                 reason = "expired_for_reconciliation"
@@ -341,9 +339,10 @@ def _file_problem(source: str, limit: int) -> tuple[str | None, int]:
 
 def media_problems(db: sqlite3.Connection, start: datetime, end: datetime | None = None, *,
                    skip: Collection[str] = ()) -> list[str]:
-    """Local files Telegram would not get for the pending tgcamp slots of this time: "slot ID: reasons"."""
+    """Files Telegram would not take for the pending tgcamp slots of this time: "slot ID: reasons"."""
     problems: dict[str, list[str]] = {}
     totals: dict[str, int] = {}
+    counts: dict[str, int] = {}
     for ident, source, kind in db.execute("""SELECT s.id, json_extract(a.data,'$.source'), json_extract(a.data,'$.kind')
             FROM slot_channel sc JOIN slot s ON s.tenant_slug=sc.tenant_slug AND s.id=sc.slot_id
             LEFT JOIN slot_channel_content c ON c.tenant_slug=sc.tenant_slug AND c.slot_id=sc.slot_id
@@ -361,12 +360,17 @@ def media_problems(db: sqlite3.Connection, start: datetime, end: datetime | None
                     AND e.slot_id=sc.slot_id AND e.channel_id=sc.channel_id)
             ORDER BY s.at, s.id, m.position""",
                                     (*YOURHELP_TGCAMP, utc_text(start), *[end and utc_text(end)] * 2)):
-        if ident in skip or source.startswith(("http://", "https://")):
+        if ident in skip:
             continue
-        reason, size = _file_problem(source, UPLOAD_LIMIT.get(kind, UPLOAD_LIMIT["photo"]))
+        counts[ident] = counts.get(ident, 0) + 1  # links count too: the album limit is on items, not on uploads
+        if counts[ident] == telegram.ALBUM_ITEMS + 1:
+            problems.setdefault(ident, []).append(f"over {telegram.ALBUM_ITEMS} files")
+        if source.startswith(("http://", "https://")):
+            continue
+        reason, size = _file_problem(source, telegram.UPLOAD_LIMIT.get(kind, telegram.UPLOAD_LIMIT["photo"]))
         totals[ident] = totals.get(ident, 0) + size
-        if not reason and totals[ident] > POST_BYTES:
-            reason = f"together over {POST_BYTES // 1024 ** 2} MB"
+        if not reason and totals[ident] > telegram.POST_BYTES:
+            reason = f"together over {telegram.POST_BYTES // 1024 ** 2} MB"
         if reason and reason not in problems.setdefault(ident, []):
             problems[ident].append(reason)
     return [f"{ident}: {', '.join(reasons)}" for ident, reasons in problems.items() if reasons]
