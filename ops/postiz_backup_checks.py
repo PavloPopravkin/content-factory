@@ -485,7 +485,10 @@ def check_linked_restore(linked_receipt):
     if not directory.is_absolute() or not visibility_receipt.is_absolute():
         raise ValueError("the linked restore names a relative path")
 
-    visibility = json.loads(visibility_receipt.read_text())
+    witness = visibility_receipt.read_bytes()
+    if hashlib.sha256(witness).hexdigest() != linked["visibility_receipt_sha256"]:
+        raise ValueError("the Visibility receipt is not the one that was restored")
+    visibility = json.loads(witness)
     snapshot, shards, compare = visibility["snapshot"], visibility["snapshot"]["shards"], visibility["restore"]["compare"]
     if visibility["component"] != "temporal_visibility" or visibility["status"] != "restored":
         raise ValueError("Visibility is not restored")
@@ -506,6 +509,8 @@ def check_linked_restore(linked_receipt):
         with (directory / name).open("rb") as stream:
             if Path(name).name != name or hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError(f"SHA256SUMS mismatch: {name}")
+    if digests.get(COMPONENTS["temporal_history"][1]) != linked["history_sha256"]:
+        raise ValueError("SQL History is not the one that was restored")
     for name in ("postiz_sql", "temporal_history", "postiz_uploads"):
         scope, artifact, check = COMPONENTS[name]
         component = receipt["components"][name]

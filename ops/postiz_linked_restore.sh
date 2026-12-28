@@ -24,21 +24,26 @@ neighbours() {
 launch=$(date -u +%Y%m%dT%H%M%SZ)
 stem=$output/content-factory-linked-$launch
 before=$(neighbours)
+# What is restored, by content: the paths in the receipt could name other files later.
+inputs() { sha256sum -- "$capture/temporal-temporal.dump" "$witness"; }
+sums=$(inputs)
 set -o noclobber
 rc=0
 HEAVY_WAIT=150 heavy python3 -B temporal_restore_linked.py --sql-generation "$capture" --visibility-receipt "$witness" \
   > "$stem.stdout" 2> "$stem.stderr" || rc=$?
 after=$(neighbours)
 [[ $after == "$before" ]] || { echo 'STOP: a container of prod Postiz changed during the restore' >&2; exit 1; }
+[[ $(inputs) == "$sums" ]] || { echo 'STOP: the backup changed during the restore' >&2; exit 1; }
 [[ $rc == 0 ]] || { echo "STOP: the linked restore failed, see $stem.stderr" >&2; exit "$rc"; }
 
-python3 -B - "$stem" "$launch" "$capture" "$witness" <<'PY'
+python3 -B - "$stem" "$launch" "$capture" "$witness" "$sums" <<'PY'
 import datetime
 import hashlib
 import json
 from pathlib import Path
 import sys
-stem, start, capture, witness = sys.argv[1:]
+stem, start, capture, witness, sums = sys.argv[1:]
+history_sha256, visibility_receipt_sha256 = (line.split()[0] for line in sums.splitlines())
 result = json.loads(Path(stem + ".stdout").read_text())
 counts = {key: result[key] for key in ("visibility_docs", "listed", "described")}
 if any(type(count) is not int or count <= 0 for count in counts.values()):
@@ -46,6 +51,8 @@ if any(type(count) is not int or count <= 0 for count in counts.values()):
 result.update(
     status="verified_linked_temporal",
     history_generation=capture,
+    history_sha256=history_sha256,
+    visibility_receipt_sha256=visibility_receipt_sha256,
     visibility_receipt=witness,
     started_at=start,
     confirmed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),

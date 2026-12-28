@@ -286,6 +286,10 @@ def backup(tmp_path, capsys):
         sums["receipt.json"] = hashlib.sha256(text.encode()).hexdigest()
         (directory / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name, digest in sums.items()))
         (plan / "receipt-20261228T061900Z.json").write_text(json.dumps(documents["visibility"]))
+        documents["linked"] = {
+            "history_sha256": sums["temporal-temporal.dump"],
+            "visibility_receipt_sha256": hashlib.sha256(json.dumps(documents["visibility"]).encode()).hexdigest(),
+        } | documents["linked"]
         (plan / "linked.json").write_text(json.dumps(documents["linked"]))
         return plan / "linked.json"
     return write
@@ -367,6 +371,34 @@ def test_an_answer_that_curl_did_not_finish_forbids_the_change(machine, backup):
 
 
 # --- the linked restore -----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("replaced,reason", [
+    ("history", "SQL History is not the one that was restored"),
+    ("visibility", "the Visibility receipt is not the one that was restored"),
+])
+def test_another_backup_under_the_same_path_forbids_the_change(machine, backup, replaced, reason):
+    linked = backup()
+    restored = passed_receipt(restore_linked(machine, linked))
+    given = json.loads(linked.read_text())
+    if replaced == "history":
+        generation = Path(given["history_generation"])
+        old, new = hashlib.sha256(b"temporal-temporal.dump").hexdigest(), hashlib.sha256(b"other").hexdigest()
+        (generation / "temporal-temporal.dump").write_bytes(b"other")
+        text = (generation / "receipt.json").read_text().replace(old, new)
+        sums = (generation / "SHA256SUMS").read_text().replace(old, new).replace(
+            hashlib.sha256((generation / "receipt.json").read_bytes()).hexdigest(), hashlib.sha256(text.encode()).hexdigest())
+        (generation / "receipt.json").write_text(text)
+        (generation / "SHA256SUMS").write_text(sums)
+    else:
+        witness = Path(given["visibility_receipt"])
+        witness.write_text(witness.read_text().replace("vis-20261228t061900z", "vis-20261228t061901z"))
+    refused(machine.run("before-caddy.sh", machine.write_env(), restored, machine.before), reason)
+
+
+def passed_receipt(result):
+    assert result.returncode == 0, result.stdout + result.stderr
+    return Path(result.stdout.splitlines()[-1])
+
 
 def restore_linked(machine, linked, **counts):
     given = json.loads(linked.read_text())
