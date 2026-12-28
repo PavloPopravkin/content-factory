@@ -90,7 +90,9 @@ def installed(hosts, tmp_path, monkeypatch, places_file):
 def test_it_serves_the_gate_and_nothing_else(installed, tmp_path):
     client = TestClient(gate.app_from_env(), follow_redirects=False)
     assert client.get("/policy/gate", headers=question()).status_code == 204  # an open route, whatever the day
-    assert client.head("/policy/gate", headers=question()).status_code == 405
+    # An older FastAPI has no HEAD here (405), a newer one gives it the answer of GET. It never lets more through.
+    assert client.head("/policy/gate", headers=question()).status_code in (204, 405)
+    assert client.head("/policy/gate", headers=question(uri="/a/../launches")).status_code in (503, 405)
     assert client.post("/policy/gate", headers=question()).status_code == 405
     for path in ("/", "/policy/gate/", "/policy/admit", "/policy/report", "/docs", "/redoc", "/openapi.json"):
         assert client.get(path, headers=question()).status_code == 404, path
