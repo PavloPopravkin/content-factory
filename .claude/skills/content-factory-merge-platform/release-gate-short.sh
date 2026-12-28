@@ -38,6 +38,7 @@ fi
 
 short 'set -euo pipefail
   rm -rf .cf/p11-release/screens; mkdir -p .cf/p11-release
+  test -x .venv/bin/python || { python3 -m venv .venv; .venv/bin/pip install -q -e ".[dev]"; }
   port=$(python3 -c "import socket;s=socket.socket();s.bind((\"127.0.0.1\",0));print(s.getsockname()[1])")
   PYTHONPATH=src .venv/bin/python scripts/admin_devstand.py --fresh --db .cf/p11-release/stand.sqlite3 --port "$port" >.cf/p11-release/stand.out 2>&1 &
   pid=$!
