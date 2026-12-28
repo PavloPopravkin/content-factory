@@ -108,6 +108,7 @@ postiz.croscor.com {
 | У человека | `ask GET /launches` на S2 | Причина |
 |---|---|---|
 | 502 на любой странице | `000` | шлюз не работает |
+| 502 после перезагрузки S2 | `000`, `mountpoint /secure` не 0 | том `/secure` ещё закрыт, шлюз стартует сам после открытия. Тревога в это время молчит |
 | 504 через 3 секунды | `000` через 5 секунд | шлюз завис |
 | 503 на любой странице | `503` и код | `shabbat_unknown`: нет файла мест или места тенанта не считаются. Другой код: таблица в policy-api.md |
 | 503 на части действий в шабат | `204 ok` | так и задумано, заголовок `X-CF-Gate-Code: shabbat_window` |
@@ -149,8 +150,15 @@ systemctl --user disable --now cf-postiz-gate-health.timer cf-postiz-gate.servic
 
 Тенанты читаются при старте. Файл мест платформы читается на каждый запрос.
 
-1. Собрать новый выпуск. Сохранить настройку: `cp -p "$GATE/gate.env" "$GATE/gate.env.prev"`. Записать новую, как в разделе 1.
-2. Юниты в выпуске изменились: скопировать их и сделать `daemon-reload`, как в разделе 1. Затем `systemctl --user restart cf-postiz-gate`. Пока он стартует, люди получают 502 несколько секунд. Повторить раздел 2 без проверки тревоги.
-3. Откат выпуска: `mv "$GATE/gate.env.prev" "$GATE/gate.env" && systemctl --user restart cf-postiz-gate`.
+1. Собрать новый выпуск. Записать настройку в `$GATE/gate.env.new`: команда из раздела 1, другое имя файла.
+2. Проверить старт, не трогая службу. Код не 0: стоп, рестарта нет.
+
+   ```bash
+   (set -ae; . "$GATE/gate.env.new"; cd /; "$CF_RELEASE/venv/bin/python" -c 'from content_factory.api.gate import app_from_env; app_from_env()') && echo старт проверен
+   ```
+
+3. Заменить настройку: `cp -p "$GATE/gate.env" "$GATE/gate.env.prev" && mv "$GATE/gate.env.new" "$GATE/gate.env"`.
+4. Юниты в выпуске изменились: скопировать их и сделать `daemon-reload`, как в разделе 1. Затем `systemctl --user restart cf-postiz-gate`. Пока он стартует, люди получают 502 несколько секунд. Повторить раздел 2 без проверки тревоги.
+5. Откат выпуска: `mv "$GATE/gate.env.prev" "$GATE/gate.env"`, скопировать юниты прежнего выпуска, `systemctl --user daemon-reload && systemctl --user restart cf-postiz-gate`.
 
 Старый каталог выпуска не удалять, пока на него смотрит `gate.env` или `gate.env.prev`.

@@ -17,7 +17,7 @@ metadata:
 
 ## 2. Полный прогон на S3
 
-Только после 20:30 UTC (Надсмотрщик 27.12), один раз на дерево.
+На S3 только после 20:30 UTC. Днём pytest идёт на S2 через `heavy` при load5 ниже 16 (Надсмотрщик 28.12). Один раз на дерево.
 
 ```bash
 cd <worktree> && bash ~/www/content-factory/.claude/skills/content-factory-merge-platform/release-gate.sh > ../gate.log 2>&1; echo rc=$?
