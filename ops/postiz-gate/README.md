@@ -154,11 +154,11 @@ systemctl --user disable --now cf-postiz-gate-health.timer cf-postiz-gate.servic
 2. Проверить старт, не трогая службу. Код не 0: стоп, рестарта нет.
 
    ```bash
-   (set -ae; . "$GATE/gate.env.new"; cd /; "$CF_RELEASE/venv/bin/python" -c 'from content_factory.api.gate import app_from_env; app_from_env()') && echo старт проверен
+   ( unset CF_RELEASE; set -a; . "$GATE/gate.env.new" && cd / && "${CF_RELEASE:?}/venv/bin/python" -c 'from content_factory.api.gate import app_from_env; app_from_env()' ) && echo старт проверен
    ```
 
 3. Заменить настройку: `cp -p "$GATE/gate.env" "$GATE/gate.env.prev" && mv "$GATE/gate.env.new" "$GATE/gate.env"`.
 4. Юниты в выпуске изменились: скопировать их и сделать `daemon-reload`, как в разделе 1. Затем `systemctl --user restart cf-postiz-gate`. Пока он стартует, люди получают 502 несколько секунд. Повторить раздел 2 без проверки тревоги.
-5. Откат выпуска: `mv "$GATE/gate.env.prev" "$GATE/gate.env"`, скопировать юниты прежнего выпуска, `systemctl --user daemon-reload && systemctl --user restart cf-postiz-gate`.
+5. Откат выпуска: `mv "$GATE/gate.env.prev" "$GATE/gate.env"`, скопировать юниты прежнего выпуска, `systemctl --user daemon-reload && systemctl --user restart cf-postiz-gate`. Повторить раздел 2 без проверки тревоги.
 
 Старый каталог выпуска не удалять, пока на него смотрит `gate.env` или `gate.env.prev`.
