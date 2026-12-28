@@ -36,7 +36,7 @@ cd <worktree> && bash ~/www/content-factory/.claude/skills/content-factory-merge
 cd <worktree> && bash ~/www/content-factory/.claude/skills/content-factory-merge-platform/release-gate-short.sh > ../gate.log 2>&1; echo rc=$?
 ```
 
-- Зелёный: `PYTEST rc=0`, `STAND rc=0`, `dirty=0` и `GATE rc=0 pytest=run`. `pytest=cache`: тесты сейчас не шли, `hq-once` уже видел это дерево зелёным. `pytest=skipped`: режим `stand`. `S3_DRY` и неизвестный режим дают код 2. Полный набор внутри уже идёт через `hq-once`, код 75 повторяется сам до 12 раз.
+- Зелёный: `PYTEST rc=0`, `STAND rc=0`, `dirty=0` и `GATE rc=0 pytest=run`. `pytest=cache`: тесты сейчас не шли, `hq-once` назвал это дерево зелёным, его строка рядом с `PYTEST`. Режимы `pytest` и `stand` кончаются на `PYTEST-ONLY rc=0` и `STAND-ONLY rc=0`, полным прогоном они не считаются. `S3_DRY` и неизвестный режим дают код 2. Полный набор внутри уже идёт через `hq-once`, код 75 повторяется сам до 12 раз.
 - Упал только стенд: `release-gate-short.sh stand` повторяет его без тестов.
 - Вывод: `.cf/p11-release/pytest.out` и `s3.out`.
 - Pytest занимает около 14,5 минут. Не влезает в 15: вернись к длинному слоту.

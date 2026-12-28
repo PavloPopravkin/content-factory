@@ -12,11 +12,16 @@ Caddy перед каждым запросом к `postiz.croscor.com` спра�
 Проверки делают скрипты этого каталога. Код 0 значит "всё совпало". Другой код и строка `STOP: ...`: дальше не идти. Переменные для всех блоков ниже, `RELEASE` уже задан шагом сборки:
 
 ```bash
-test -d "${RELEASE:?сначала шаг сборки}" || echo "нет каталога $RELEASE, дальше не идти"
-OPS=$RELEASE/ops/postiz-gate
-GATE=/secure/automation/content-factory/postiz-gate
-SAVED=$GATE/saved-${RELEASE##*/}      # что стояло до этой установки
-BEFORE=$GATE/caddy-before             # ответы Postiz до правки Caddy; для новой попытки новое имя
+unset OPS GATE SAVED BEFORE             # без них ни один блок ниже не сработает
+if test -d "${RELEASE:?сначала шаг сборки}"; then
+  OPS=$RELEASE/ops/postiz-gate
+  GATE=/secure/automation/content-factory/postiz-gate
+  SAVED=$GATE/saved-${RELEASE##*/}      # что стояло до этой установки
+  BEFORE=$GATE/caddy-before             # ответы Postiz до правки Caddy; для новой попытки новое имя
+else
+  echo "STOP: нет каталога $RELEASE, дальше не идти" >&2
+  false
+fi
 ```
 
 ## 1. Установка (смотритель)
@@ -82,19 +87,24 @@ postiz.croscor.com {
 }
 ```
 
-1. На S2 от `pavel`, `BACKUP` это каталог поколения бэкапа. Нет строки `CADDY MAY BE CHANGED`: Caddy не трогать.
+1. Бэкап и разрешение, на S2 от `pavel`. Порядок: server-root снимает Visibility и отдаёт путь квитанции, затем в том же окне `ops/postiz_prod_backup.sh --apply` снимает новое поколение. Поколение старше снимка не подходит. Затем связанное восстановление обоих:
 
    ```bash
-   "$OPS/before-caddy.sh" "$GATE/gate.env" "${BACKUP:?каталог поколения бэкапа}" "$BEFORE"
+   "$RELEASE/ops/postiz_linked_restore.sh" "${BACKUP:?каталог поколения бэкапа}" "${VISIBILITY:?квитанция Visibility, receipt-*.json}"
    ```
 
-   Скрипт проверяет квитанцию бэкапа, затем шлюз, затем записывает в `$BEFORE` ответы Postiz "до". Квитанция та же, что пишет `ops/postiz_prod_backup.sh`, с такими условиями:
-   - `status` равен `verified`, `complete_restore` равен `true`. `verified_partial` не проходит;
-   - Postiz, SQL History, uploads и Visibility сняты и восстановлены, файлы каждого сходятся с `SHA256SUMS`. Visibility лежит в том же каталоге;
-   - съёму не больше 72 часов. SQLite фабрики может не быть (DECISIONS 2026-12-28).
+   Последняя строка вывода это путь новой квитанции, он нужен как `LINKED`. Восстановление идёт в контейнерах со своими метками, без сети, репозиторий снимков открыт только для чтения. Шесть контейнеров прод Postiz сверяются до и после. Есть `STOP`: квитанции нет.
 
-   **Полную квитанцию пока не пишет ни один скрипт:** `postiz_prod_backup.sh` ставит только `verified_partial`. До неё этот шаг закрыт. Руками статус не менять.
-2. Правка блока, коммит в `/home/claude/caddy-sites`.
+   ```bash
+   "$OPS/before-caddy.sh" "$GATE/gate.env" "${LINKED:?квитанция связанного восстановления}" "$BEFORE"
+   ```
+
+   Нет строки `CADDY MAY BE CHANGED`: Caddy не трогать. Скрипт проверяет три квитанции, затем шлюз, затем записывает в `$BEFORE` ответы Postiz "до":
+   - связанное восстановление: `verified_linked_temporal`, счётчики больше нуля. Пути двух других квитанций берутся из неё;
+   - поколение бэкапа, `verified_partial` или `verified`: Postiz, SQL History и uploads сняты и проверены, файлы сходятся с `SHA256SUMS`. SQLite фабрики может не быть (DECISIONS 2026-12-28);
+   - Visibility: `restored`, восстановлено столько же записей, сколько было до и после снимка, сбойных shards нет;
+   - порядок "снимок Visibility, SQL History, восстановление", самому раннему съёму не больше 72 часов.
+2. Правка блока, коммит в `/home/claude/caddy-sites`. Записать хеш для отката: `git -C /home/claude/caddy-sites rev-parse HEAD`.
 3. `bash /home/claude/projects/alivemode/scripts/call-guard.sh` даёт код 0.
 4. `sudo -u claude /home/claude/aif-bin/aif-caddy-reload.sh` даёт код 0. Он сам валидирует. Голый `caddy reload` не запускать: сотрёт маршруты `aif-deploy-*`.
 5. Сразу проверить на S2 от `pavel`. Нет `ROUTE OK: gated`: раздел 5.
@@ -132,7 +142,14 @@ ask GET /launches
 
 Сначала Caddy, потом служба. Пока Caddy спрашивает шлюз, его остановка даёт 502 на весь Postiz.
 
-**1. Caddy (server-root).** Вернуть прежний блок: `git -C /home/claude/caddy-sites revert --no-edit <коммит шага 2>`, `call-guard` с кодом 0, `aif-caddy-reload.sh` с кодом 0. Прежний блок:
+**1. Caddy (server-root).** `CADDY_COMMIT` это хеш из раздела 3, шаг 2. Вернуть прежний блок:
+
+```bash
+git -C /home/claude/caddy-sites cat-file -e "${CADDY_COMMIT:?хеш из раздела 3, шаг 2}^{commit}" &&
+  git -C /home/claude/caddy-sites revert --no-edit "$CADDY_COMMIT"
+```
+
+Затем `call-guard` с кодом 0, `aif-caddy-reload.sh` с кодом 0. Прежний блок:
 
 ```caddy
 postiz.croscor.com {
@@ -164,7 +181,7 @@ postiz.croscor.com {
 "$OPS/restore.sh" "$SAVED"
 ```
 
-Шлюза до установки не было: скрипт ещё раз сверяет маршрут, останавливает службу и убирает её файлы. Шлюз был: возвращается прежний выпуск, служба работает. Выключить и её:
+Шлюза до установки не было: скрипт ещё раз сверяет маршрут, останавливает службу и убирает её файлы. Шлюз был: возвращается прежний выпуск, автозапуск и работа службы и таймера такие, как были. Выключить и её:
 
 ```bash
 "$OPS/check-caddy.sh" plain "$BEFORE" && systemctl --user disable --now cf-postiz-gate-health.timer cf-postiz-gate.service

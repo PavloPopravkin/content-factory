@@ -21,8 +21,13 @@ if [[ ${state[0]} == *' active' ]]; then
   [[ -f $saved/gate.env && -f $saved/${RUNNING[0]} ]] || die "$saved lacks the files of the gate that ran"
 else
   "$here/check-caddy.sh" plain || die 'the former route is not live: the gate stays'
-  systemctl --user disable --now "${RUNNING[1]}" "${RUNNING[0]}"  # the timer first, or the probe raises an alarm
 fi
+# What was off goes off while its unit file is still there. The timer first, or the probe raises an alarm.
+for line in "${state[1]}" "${state[0]}"; do
+  read -r unit enabled active <<< "$line"
+  if [[ $enabled != enabled ]]; then systemctl --user disable "$unit"; fi
+  if [[ $active != active ]]; then systemctl --user stop "$unit"; fi
+done
 for unit in "${UNITS[@]}"; do
   if [[ -e $saved/$unit ]]; then cp -p -- "$saved/$unit" "$user_units/$unit"; else rm -f -- "$user_units/$unit"; fi
 done

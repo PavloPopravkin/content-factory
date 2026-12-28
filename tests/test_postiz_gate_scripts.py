@@ -1,7 +1,8 @@
-"""The scripts that install, check and roll back the Postiz gate (ops/postiz-gate), and the short release gate.
+"""The scripts that install, check and roll back the Postiz gate (ops/postiz-gate), the linked restore they ask for, and
+the short release gate.
 
-Everything runs on stubs of curl, ss, systemctl, loginctl, s3 and hq-once in a temporary directory; no service, no
-network. A stub notes its call in `calls`, so a test can also say what did not happen and in which order."""
+Everything runs on stubs of curl, ss, systemctl, loginctl, docker, heavy, s3 and hq-once in a temporary directory; no
+service, no network. A stub notes its call in `calls`, so a test can also say what did not happen and in which order."""
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
@@ -41,6 +42,15 @@ STUBS = {
         echo "curl $key" >> "$STUB/calls"
         answer=$(grep -F -- "$key=" "$STUB/answers") || { printf '000 '; exit 7; }
         printf '%s' "${answer#"$key="}"
+        case $key in via*) exit "$(cat "$STUB/curl-exit" 2>/dev/null || echo 0)" ;; esac
+    """,
+    "docker": """echo "docker $*" >> "$STUB/calls"; cat "$STUB/neighbours" """,
+    # The linked restore itself: its counts, its exit code, and maybe a neighbour that restarts meanwhile.
+    "heavy": """
+        echo "heavy $*" >> "$STUB/calls"
+        [ ! -e "$STUB/neighbour-restarts" ] || echo restarted > "$STUB/neighbours"
+        cat "$STUB/counts"
+        exit "$(cat "$STUB/heavy-exit" 2>/dev/null || echo 0)"
     """,
     "ss": """[ ! -e "$STUB/listen" ] || sed 's/.*/LISTEN 0 2048 & 0.0.0.0:*/' "$STUB/listen" """,
     "sleep": "",
@@ -57,11 +67,12 @@ STUBS = {
             fact=$(cat "$STUB/$verb-${!#}" 2>/dev/null)
             [ "$3" = --quiet ] || echo "${fact:-inactive}"
             [ "$fact" = active ] || [ "$fact" = enabled ] ;;
-          enable|restart|disable)
+          enable|restart|disable|stop)
             for unit in "${@:3}"; do case $verb in
               enable) echo enabled > "$STUB/is-enabled-$unit" ;;
               restart) echo active > "$STUB/is-active-$unit" ;;
-              disable) rm -f "$STUB/is-enabled-$unit" "$STUB/is-active-$unit" ;;
+              disable) rm -f "$STUB/is-enabled-$unit" ;;
+              stop) rm -f "$STUB/is-active-$unit" ;;
             esac; done ;;
         esac
     """,
@@ -230,87 +241,195 @@ def test_a_gate_that_does_not_answer_fails_the_check(machine):
     refused(machine.run("check-gate.sh", machine.write_env(), "open"), r"no answer \(exit 7\)")
 
 
-# --- the backup and the Caddy route -----------------------------------------------------------------------------
+# --- the backup -------------------------------------------------------------------------------------------------
 
 @pytest.fixture
 def backup(tmp_path, capsys):
-    """Write a generation with the writer of postiz_prod_backup.sh, then let the test make it full and break it."""
-    helper = runpy.run_path(str(ROOT / "ops/postiz_backup_checks.py"))
-    directory = tmp_path / "backups/20261228T062104Z"
-    directory.mkdir(parents=True)
+    """Write the three receipts, `change` may break them first; returns the path of the linked one.
 
-    def write(change=None, *, partial=False, age=timedelta(hours=1)):
+    The generation is from the writer of postiz_prod_backup.sh, the other two have the shape of the accepted receipts of
+    21.12.2026 in /secure/backups/postiz-es-plan."""
+    helper = runpy.run_path(str(ROOT / "ops/postiz_backup_checks.py"))
+    directory, plan = tmp_path / "backups/20261228T062104Z", tmp_path / "plan"
+    directory.mkdir(parents=True)
+    plan.mkdir()
+
+    def write(change=None, *, age=timedelta(hours=1)):
         files = {"postiz.dump": "postiz_sql", "temporal-temporal.dump": "temporal_history", "uploads.tar": "postiz_uploads"}
         start = datetime.now(timezone.utc) - age
-        stamps = [(start + timedelta(seconds=second)).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for second in range(4)]
+        stamps = [(start + timedelta(seconds=second)).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for second in range(7)]
         sums = {}
-        for name in (*files, "visibility.tar"):
+        for name in files:
             (directory / name).write_text(name)
             sums[name] = hashlib.sha256(name.encode()).hexdigest()
         events, checksums = tmp_path / "events", tmp_path / "checksums"
-        events.write_text("".join(f"{component} capture {stamps[0]} {stamps[1]}\n"
-                                  f"{component} verification {stamps[2]} {stamps[3]}\n" for component in files.values()))
+        events.write_text("".join(f"{component} capture {stamps[2]} {stamps[3]}\n"
+                                  f"{component} verification {stamps[4]} {stamps[5]}\n" for component in files.values()))
         checksums.write_text("".join(f"{sums[name]}  {name}\n" for name in files))
         capsys.readouterr()
-        helper["write_receipt"](events, checksums, directory.name, stamps[3])
-        receipt = json.loads(capsys.readouterr().out)
-        if not partial:
-            receipt |= {"status": "verified", "complete_restore": True}
-            receipt["components"]["temporal_visibility"] |= {
-                "capture": {"status": "captured", "started_at": stamps[0], "finished_at": stamps[1]},
-                "verification": {"status": "verified", "check": "linked_restore", "started_at": stamps[2],
-                                 "finished_at": stamps[3]},
-                "artifacts": [{"path": "visibility.tar", "sha256": sums["visibility.tar"]}]}
+        helper["write_receipt"](events, checksums, directory.name, stamps[5])
+        documents = {
+            "generation": json.loads(capsys.readouterr().out),
+            "visibility": {
+                "component": "temporal_visibility", "status": "restored", "full_t02": False,
+                "snapshot": {"name": "vis-20261228t061900z", "start": stamps[0], "end": stamps[1],
+                             "indices": ["temporal_visibility_v1_dev"], "shards": {"total": 1, "failed": 0, "successful": 1}},
+                "restore": {"compare": {"pre": 33, "post": 33, "restored": 33, "changed_during": 0}}},
+            "linked": {
+                "status": "verified_linked_temporal", "full_t02": False, "confirmed_at": stamps[6],
+                "history_generation": str(directory), "visibility_receipt": str(plan / "receipt-20261228T061900Z.json"),
+                "visibility_docs": 33, "listed": 3, "described": 2}}
         if change:
-            change(receipt)
-        text = json.dumps(receipt)
+            change(documents)
+        text = json.dumps(documents["generation"])
         (directory / "receipt.json").write_text(text)
         sums["receipt.json"] = hashlib.sha256(text.encode()).hexdigest()
         (directory / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name, digest in sums.items()))
-        return directory
+        (plan / "receipt-20261228T061900Z.json").write_text(json.dumps(documents["visibility"]))
+        (plan / "linked.json").write_text(json.dumps(documents["linked"]))
+        return plan / "linked.json"
     return write
 
 
-def visibility(**changes):
-    return lambda receipt: receipt["components"]["temporal_visibility"].update(changes)
+def put(value, document, *keys):
+    def change(documents):
+        place = documents[document]
+        for key in keys[:-1]:
+            place = place[key]
+        place[keys[-1]] = value
+    return change
 
 
-def test_a_full_backup_and_a_working_gate_allow_the_change(machine, backup):
-    passed(machine.run("before-caddy.sh", machine.write_env(), backup(), machine.before), "CADDY MAY BE CHANGED")
+@pytest.mark.parametrize("status", ["verified_partial", "verified"])
+def test_a_linked_restore_and_a_working_gate_allow_the_change(machine, backup, status):
+    linked = backup(put(status, "generation", "status"))
+    passed(machine.run("before-caddy.sh", machine.write_env(), linked, machine.before), "CADDY MAY BE CHANGED")
     assert machine.before.read_text() == "307\n404\n"
-    refused(machine.run("before-caddy.sh", machine.write_env(), backup(), machine.before), "already exists")
+    refused(machine.run("before-caddy.sh", machine.write_env(), linked, machine.before), "already exists")
 
 
-@pytest.mark.parametrize(("options", "reason"), [
-    ({"partial": True}, "not a full restore: status verified_partial"),
-    ({"change": lambda receipt: receipt.update(status="verified_partial")}, "not a full restore"),
-    ({"change": lambda receipt: receipt.update(complete_restore=False)}, "not a full restore"),
-    ({"change": lambda receipt: receipt.update(generation="20261227T062104Z")}, "invalid receipt"),
-    ({"change": lambda receipt: receipt["components"].pop("temporal_visibility")}, "invalid receipt"),
-    ({"change": visibility(capture={"status": "absent"})}, "temporal_visibility is not captured"),
-    ({"change": visibility(verification={"status": "absent"})}, "temporal_visibility is not captured and verified"),
-    ({"change": visibility(artifacts=[])}, "invalid receipt of temporal_visibility"),
-    ({"change": visibility(artifacts=[{"path": "elsewhere", "sha256": "0"}])}, "invalid receipt of temporal_visibility"),
-    ({"age": timedelta(hours=73)}, "was captured more than"),
-    ({"age": timedelta(hours=-1)}, "invalid capture or verification time"),
+@pytest.mark.parametrize(("change", "reason"), [
+    (put("restored", "linked", "status"), "not a linked restore"),
+    (put(0, "linked", "visibility_docs"), "proves nothing"),
+    (put(0, "linked", "listed"), "proves nothing"),
+    (put(True, "linked", "described"), "proves nothing"),
+    (put("20261228T062104Z", "linked", "history_generation"), "relative path"),
+    (put("2999-01-01T00:00:00+00:00", "linked", "confirmed_at"), "invalid times of the linked restore"),
+    (put("2026-01-01T00:00:00+00:00", "linked", "confirmed_at"), "invalid times of the linked restore"),
+    (put("postiz_sql", "visibility", "component"), "Visibility is not restored"),
+    (put("snapshot_ok", "visibility", "status"), "Visibility is not restored"),
+    (put(32, "visibility", "restore", "compare", "restored"), "Visibility counts differ"),
+    (put(34, "visibility", "restore", "compare", "pre"), "Visibility counts differ"),
+    (put(34, "visibility", "restore", "compare", "post"), "Visibility counts differ"),
+    (put({"total": 2, "failed": 1, "successful": 1}, "visibility", "snapshot", "shards"), "incomplete Visibility snapshot"),
+    (put({"total": 0, "failed": 0, "successful": 0}, "visibility", "snapshot", "shards"), "incomplete Visibility snapshot"),
+    (put("2026-01-01T00:00:00Z", "visibility", "snapshot", "start"), "the linked restore is older than"),
+    (put("2999-01-01T00:00:00Z", "visibility", "snapshot", "end"), "invalid times of the linked restore"),
+    (put("failed", "generation", "status"), "invalid receipt"),
+    (put("20261227T062104Z", "generation", "generation"), "invalid receipt"),
+    (put("absent", "generation", "components", "postiz_sql", "capture", "status"), "postiz_sql is not captured"),
+    (put("absent", "generation", "components", "temporal_history", "verification", "status"),
+     "temporal_history is not captured and verified"),
+    (put("catalog_only", "generation", "components", "temporal_history", "verification", "check"),
+     "invalid receipt of temporal_history"),
+    (put([], "generation", "components", "postiz_uploads", "artifacts"), "invalid receipt of postiz_uploads"),
 ])
-def test_a_backup_that_is_not_full_forbids_the_change(machine, backup, options, reason):
-    refused(machine.run("before-caddy.sh", machine.write_env(), backup(**options), machine.before), reason)
+def test_one_broken_receipt_forbids_the_change(machine, backup, change, reason):
+    refused(machine.run("before-caddy.sh", machine.write_env(), backup(change), machine.before), reason)
     assert not machine.before.exists() and not machine.calls
 
 
-def test_a_damaged_or_absent_backup_forbids_the_change(machine, backup):
-    directory = backup()
-    (directory / "postiz.dump").write_text("damaged")
-    refused(machine.run("before-caddy.sh", machine.write_env(), directory, machine.before), "mismatch: postiz.dump")
-    refused(machine.run("before-caddy.sh", machine.write_env(), directory.parent / "none", machine.before), "STOP")
+@pytest.mark.parametrize(("hours", "reason"), [(73, "postiz_sql is older than"), (-1, "invalid times of postiz_sql")])
+def test_an_old_or_future_backup_forbids_the_change(machine, backup, hours, reason):
+    linked = backup(age=timedelta(hours=hours))
+    refused(machine.run("before-caddy.sh", machine.write_env(), linked, machine.before), reason)
+    assert not machine.before.exists() and not machine.calls
+
+
+def test_a_damaged_foreign_or_absent_file_forbids_the_change(machine, backup):
+    linked = backup()
+    generation = Path(json.loads(linked.read_text())["history_generation"])
+    (generation / "postiz.dump").write_text("damaged")
+    refused(machine.run("before-caddy.sh", machine.write_env(), linked, machine.before), "mismatch: postiz.dump")
+    refused(machine.run("before-caddy.sh", machine.write_env(), linked.with_name("none"), machine.before), "STOP")
+    refused(machine.run("before-caddy.sh", machine.write_env(), generation / "receipt.json", machine.before), "STOP")
+    for foreign in ("receipt.json", "postiz.dump"):  # a file of the generation is not the receipt of Visibility
+        linked = backup(put(str(generation / foreign), "linked", "visibility_receipt"))
+        refused(machine.run("before-caddy.sh", machine.write_env(), linked, machine.before), "STOP")
+    assert not machine.before.exists() and not machine.calls
+
+
+def test_an_answer_that_curl_did_not_finish_forbids_the_change(machine, backup):
+    machine.flag("curl-exit", "18")
+    refused(machine.run("before-caddy.sh", machine.write_env(), backup(), machine.before),
+            r"/launches: no complete answer \(curl exit 18, got '307'\)")
     assert not machine.before.exists()
 
+
+# --- the linked restore -----------------------------------------------------------------------------------------
+
+def restore_linked(machine, linked, **counts):
+    given = json.loads(linked.read_text())
+    machine.flag("neighbours", "/postiz 05f5986de23e true 2026-12-21T02:42:35Z\n")
+    machine.flag("counts", json.dumps({"visibility_docs": 33, "listed": 3, "described": 2, "full_t02": False} | counts))
+    return machine.run("../postiz_linked_restore.sh", given["history_generation"], given["visibility_receipt"])
+
+
+def test_the_linked_restore_writes_the_receipt_that_allows_the_change(machine, backup):
+    linked = backup()
+    given = json.loads(linked.read_text())
+    result = restore_linked(machine, linked)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (f"heavy python3 -B temporal_restore_linked.py --sql-generation {given['history_generation']} "
+            f"--visibility-receipt {given['visibility_receipt']}") in machine.calls
+    passed(machine.run("before-caddy.sh", machine.write_env(), result.stdout.splitlines()[-1], machine.before),
+           "CADDY MAY BE CHANGED")
+
+
+@pytest.mark.parametrize(("flag", "text", "counts", "reason"), [
+    ("neighbour-restarts", "", {}, "a container of prod Postiz changed"),
+    ("heavy-exit", "1", {}, "the linked restore failed"),
+    ("unused", "", {"described": 0}, "proves nothing"),
+])
+def test_a_failed_linked_restore_leaves_no_receipt(machine, backup, flag, text, counts, reason):
+    linked = backup()
+    machine.flag(flag, text)
+    refused(restore_linked(machine, linked, **counts), reason)
+    assert not list(linked.parent.glob("content-factory-linked-*.json"))
+
+
+@pytest.mark.parametrize("kind", ["run", "snaprun"])
+def test_the_linked_restore_reads_the_journals_of_the_rollout_and_of_a_repeat_snapshot(monkeypatch, kind):
+    monkeypatch.syspath_prepend(str(ROOT / "ops"))
+    linked = importlib.import_module("temporal_restore_linked")
+    stamp = "20261229T031600Z"
+    path, final = linked.PLAN_ROOT / f"receipt-{stamp}.json", linked.PLAN_ROOT / f"final-{stamp}.json"
+    snapshot = {"name": f"vis-{stamp.lower()}", "uuid": "A" * 22, "indices": [linked.INDEX],
+                "start": "2026-12-29T03:16:28.816Z", "end": "2026-12-29T03:16:29.416Z",
+                "shards": {"total": 1, "failed": 0, "successful": 1}}
+    window = ["2026-12-29T03:15:00+00:00", "2026-12-29T04:15:00+00:00"]
+    receipt = {"component": "temporal_visibility", "status": "restored", "full_t02": False, "window": window,
+               "journal": str(linked.PLAN_ROOT / f"{kind}-{stamp}.json"), "snapshot": snapshot,
+               "repository": {"name": linked.REPOSITORY, "host": str(linked.REPO_ROOT)},
+               "measures": {"final_measure": str(final)}}
+    journal = {"kind": kind, "ts": stamp, "window": window, "states": ["snapshot_ok", "receipt"], "receipt": str(path),
+               "snapshot": snapshot["name"], "snapshot_uuid": snapshot["uuid"], "final_measure": str(final)}
+    wrong = [{"kind": "rollback"}, {"snapshot_uuid": "B" * 22}]
+    if kind == "run":  # only the rollout repeats the times of the snapshot in its journal
+        journal |= {"snapshot_start": snapshot["start"], "snapshot_end": snapshot["end"]}
+        wrong.append({"snapshot_end": snapshot["start"]})
+    assert linked.parse_visibility(receipt, journal, path, stamp)[3] == final
+    for change in wrong:
+        with pytest.raises(linked.rehearsal.RehearsalError):
+            linked.parse_visibility(receipt, journal | change, path, stamp)
+
+
+# --- the Caddy route --------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize(("question", "answer", "reason"), [
     ("ask GET /launches evil.test", "204 ok", "foreign host"),
     ("via /launches", "502 ", "/launches answers '502'"),
-    ("via /launches", None, "/launches answers '000'"),
+    ("via /launches", None, r"/launches: no complete answer \(curl exit 7, got '000'\)"),
     ("via /a/../launches", "503 bad_path", "the gate is in the route"),
 ])
 def test_a_wrong_gate_or_route_forbids_the_change(machine, backup, question, answer, reason):
@@ -363,8 +482,9 @@ def test_the_first_install_and_its_full_rollback(machine):
 
     machine.route("plain")
     passed(machine.run("restore.sh", machine.root / "saved"), f"RESTORED from {machine.root / 'saved'}")
-    stop = machine.calls.index(f"systemctl --user disable --now {TIMER} {SERVICE}")
-    assert "curl via /launches" in machine.calls[:stop]
+    first = next(number for number, call in enumerate(machine.calls) if "systemctl" in call)
+    assert "curl via /launches" in machine.calls[:first]
+    assert machine.calls.index(f"systemctl --user stop {TIMER}") < machine.calls.index(f"systemctl --user stop {SERVICE}")
     assert not list(machine.units.iterdir()) and not machine.env.exists()
     assert not list(machine.stub.glob("is-*"))
 
@@ -385,6 +505,29 @@ def test_the_next_release_and_the_way_back(machine):
     assert f"systemctl --user restart {SERVICE}" in machine.calls
 
 
+@pytest.mark.parametrize(("service", "timer"), [
+    ("disabled active", "enabled inactive"), ("enabled active", "disabled inactive"), ("disabled inactive", "enabled active")])
+def test_a_rollback_brings_back_both_states_of_every_unit(machine, service, timer):
+    (machine.stub / "listen").unlink()
+    passed(install(machine, "first"), "INSTALLED, now run check-gate.sh")
+    was = {SERVICE: service.split(), TIMER: timer.split()}
+    for unit, (enabled, active) in was.items():
+        machine.flag(f"is-enabled-{unit}", enabled + "\n")
+        machine.flag(f"is-active-{unit}", active + "\n")
+    passed(install(machine, "second"), "INSTALLED, now run check-gate.sh")
+
+    def on(fact, unit, word):
+        path = machine.stub / f"{fact}-{unit}"
+        return path.exists() and path.read_text().strip() == word
+    assert all(on("is-enabled", unit, "enabled") and on("is-active", unit, "active") for unit in was)
+
+    passed(machine.run("restore.sh", machine.root / "second"), f"RESTORED from {machine.root / 'second'}")
+    for unit, (enabled, active) in was.items():
+        assert on("is-enabled", unit, "enabled") == (enabled == "enabled"), unit
+        assert on("is-active", unit, "active") == (active == "active"), unit
+    assert (f"systemctl --user stop {SERVICE}" in machine.calls) == ("inactive" in service)  # else Postiz would be 502
+
+
 def test_an_install_that_cannot_work_changes_nothing(machine):
     refused(install(machine, "saved"), "port 8913 is taken")
     (machine.stub / "listen").unlink()
@@ -401,12 +544,42 @@ def test_an_install_that_cannot_work_changes_nothing(machine):
 
 # --- the instruction --------------------------------------------------------------------------------------------
 
+BLOCKS = [textwrap.dedent(block) for block in re.findall(r"(?ms)^ *```bash\n(.*?)^ *```$", README)]
+
+
+def run_block(text, path="/usr/bin:/bin", after="", **env):
+    """Run the block of the instruction that contains `text`."""
+    block, = (block for block in BLOCKS if text in block)
+    return subprocess.run(["bash", "-c", block + after], capture_output=True, text=True, env={"PATH": path} | env)
+
+
 def test_every_block_of_the_instruction_is_bash():
-    blocks = [textwrap.dedent(block) for block in re.findall(r"(?ms)^ *```bash\n(.*?)^ *```$", README)]
-    assert len(blocks) >= 5
-    for block in blocks:
+    assert len(BLOCKS) >= 5
+    for block in BLOCKS:
         result = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True)
         assert result.returncode == 0, block + result.stderr
+
+
+def test_the_first_block_of_the_instruction_stops_without_a_release(tmp_path):
+    assert run_block("GATE=/secure").returncode != 0
+    missing = {"RELEASE": str(tmp_path / "none"), "OPS": "/earlier/release"}
+    assert run_block("GATE=/secure", **missing).returncode != 0
+    assert run_block("GATE=/secure", after='echo "${OPS-unset}"', **missing).stdout == "unset\n"
+    result = run_block("GATE=/secure", after='echo "$? $OPS"', RELEASE=str(tmp_path))
+    assert result.stdout == f"0 {tmp_path}/ops/postiz-gate\n"
+
+
+def test_the_instruction_reverts_only_a_commit_that_exists(tmp_path):
+    calls = tmp_path / "calls"
+    executable(tmp_path / "bin/git", f"""
+        echo "$3 ${{!#}}" >> {calls}
+        [[ $3 != cat-file || $5 == '0123abcd^{{commit}}' ]]
+    """)
+    path = f"{tmp_path / 'bin'}:/usr/bin:/bin"
+    assert run_block("revert", path).returncode != 0 and not calls.exists()
+    assert run_block("revert", path, CADDY_COMMIT="ffff").returncode != 0 and "revert" not in calls.read_text()
+    assert run_block("revert", path, CADDY_COMMIT="0123abcd").returncode == 0
+    assert calls.read_text().splitlines()[-1] == "revert 0123abcd"
 
 
 def test_the_instruction_names_every_tenant_and_only_scripts_that_exist():
@@ -438,21 +611,26 @@ def hang():
             if ask is None:
                 return (status, "", "", "")
             with socket.create_connection(("127.0.0.1", port), 5) as connection:
-                connection.sendall(ask)
+                for number, piece in enumerate([ask] if isinstance(ask, bytes) else ask):
+                    if number:
+                        time.sleep(0.1)
+                    connection.sendall(piece)
                 time.sleep(wait)
             return (status, "", "", "")
         return module.hanging_factory(port, caddy, list(reached), timeout=0.5)
     return check
 
 
-def test_a_hang_is_a_question_and_a_wait_until_the_timeout(hang):
-    answer, waited, problems = hang(504)
+@pytest.mark.parametrize("ask", [b"GET /policy/gate HTTP/1.1\r\n\r\n", (b"GET ", b"/policy/gate HTTP/1.1\r\n\r\n")])
+def test_a_hang_is_a_question_and_a_wait_until_the_timeout(hang, ask):
+    answer, waited, problems = hang(504, ask=ask)
     assert (answer[0], problems) == (504, []) and 0.45 <= waited < 2.5
 
 
 @pytest.mark.parametrize(("status", "options", "problem"), [
     (502, {"ask": None}, "the factory got no question"),  # used to pass as "factory hangs"
     (502, {"ask": b""}, "the factory got no question"),
+    (502, {"ask": b"GET /policy"}, "the factory got no question"),
     (502, {"ask": b"GET /launches HTTP/1.1\r\n\r\n"}, "the factory got no question"),
     (502, {"wait": 0.1}, "answered after 0."),
     (200, {}, "status 200"),
@@ -472,7 +650,9 @@ def short_gate(tmp_path):
     mirror.mkdir(parents=True)
     executable(stub / "bin/git", '[ "$1" != rev-parse ] || echo 0123abcd')
     executable(stub / "bin/hq-once", """
-        [ ! -e "$STUB/green" ] || { echo "hq-once: full is already green on tree 0123abcd"; exit 0; }
+        [ ! -e "$STUB/silent" ] || exit 0
+        [ ! -e "$STUB/green" ] || {
+          echo "hq-once: content-factory/full is already green on tree 0123abcd0123, 1.0 h ago, 870 s saved"; exit 0; }
         while [ "$1" != -- ]; do shift; done
         shift; exec "$@"
     """)
@@ -483,11 +663,13 @@ def short_gate(tmp_path):
         script=${!#}
         cd "$STUB/mirror" || exit 1
         case $script in
-          run=*)
+          *'-m pytest'*)
+            [ ! -e "$STUB/suite-does-nothing" ] || exit 0
+            bash -c "$script" ;;
+          *)
             [ ! -e "$STUB/stand-does-nothing" ] || exit 0
             run=${script%%;*} screens=.cf/p11-release/screens
             rm -rf "$screens"; mkdir -p "$screens"; touch "$screens"/{1..31}.png; echo "${run#run=}" > "$screens/run" ;;
-          *) bash -c "$script" ;;
         esac
     """)
     executable(mirror / ".venv/bin/pip", "")
@@ -514,14 +696,36 @@ def test_a_cached_suite_is_called_cached(short_gate):
     (short_gate.stub / "green").touch()
     result = short_gate()
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "PYTEST rc=0 FROM CACHE, not run now: hq-once: full is already green on tree" in result.stdout
+    assert "PYTEST rc=0 FROM CACHE, not run now: hq-once: content-factory/full is already green on tree" in result.stdout
     assert result.stdout.splitlines()[-1].startswith("GATE rc=0 pytest=cache ")
 
 
-def test_the_stand_alone_says_that_the_suite_was_skipped(short_gate):
-    result = short_gate("stand")
-    assert "PYTEST" not in result.stdout
-    assert result.stdout.splitlines()[-1].startswith("GATE rc=0 pytest=skipped ")
+def test_a_silent_success_of_hq_once_is_not_a_green_suite(short_gate):
+    assert short_gate().returncode == 0  # leaves the mark of a real run behind
+    (short_gate.stub / "silent").touch()
+    result = short_gate()
+    assert result.returncode == 1 and "hq-once named no green tree" in result.stdout
+    assert result.stdout.splitlines()[-1] == "GATE rc=1"
+
+
+@pytest.mark.parametrize("ran_before", [False, True])
+def test_a_suite_without_the_mark_of_this_run_from_s3_is_not_green(short_gate, ran_before):
+    if ran_before:
+        assert short_gate("pytest").returncode == 0  # an older mark stays in the mirror
+    (short_gate.stub / "suite-does-nothing").touch()
+    result = short_gate("pytest")
+    assert result.returncode == 1 and "no mark of this run from S3" in result.stdout
+    assert result.stdout.splitlines()[-1].startswith("PYTEST-ONLY rc=1 ")
+    result = short_gate()
+    assert result.returncode == 1 and result.stdout.splitlines()[-1] == "GATE rc=1"
+
+
+@pytest.mark.parametrize(("mode", "total"), [
+    ("pytest", "PYTEST-ONLY rc=0 "), ("stand", "STAND-ONLY rc=0, the suite was not run ")])
+def test_one_leg_alone_does_not_pass_for_the_gate(short_gate, mode, total):
+    result = short_gate(mode)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1].startswith(total) and "GATE rc=" not in result.stdout
 
 
 @pytest.mark.parametrize(("args", "env", "reason"), [

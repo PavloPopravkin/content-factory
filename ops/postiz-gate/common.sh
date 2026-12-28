@@ -40,8 +40,12 @@ via() {
 # that works answers "503 bad_path" to the second question, and without one /launches is 502.
 readonly OPEN='^[23][0-9][0-9]$' UNGATED='^[1-5][0-9][0-9]$'
 former_route() {
-  before=("$(via /launches || :)" "$(via /a/../launches || :)")  # no answer is "000", refused below
-  before=("${before[@]% }")
+  local path answer
+  before=()
+  for path in /launches /a/../launches; do  # curl can fail after it has the status: such an answer is not complete
+    answer=$(via "$path") || die "$path: no complete answer (curl exit $?, got '${answer% }')"
+    before+=("${answer% }")
+  done
   [[ ${before[0]} =~ $OPEN ]] || die "/launches answers '${before[0]}'"
   [[ ${before[1]} =~ $UNGATED ]] || die "/a/../launches answers '${before[1]}': the gate is in the route"
 }

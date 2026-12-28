@@ -13,9 +13,14 @@ def hanging_factory(port,request,reached,timeout=3.0):
         while True:
             try: connection,_=server.accept()
             except OSError: return
-            connection.settimeout(timeout)
-            try: start=connection.recv(len(QUESTION))
-            except OSError: start=b""
+            start,limit=b"",time.monotonic()+timeout
+            try:
+                while len(start)<len(QUESTION):  # the question may come in pieces
+                    connection.settimeout(max(limit-time.monotonic(),.001))
+                    piece=connection.recv(len(QUESTION)-len(start))
+                    if not piece: break
+                    start+=piece
+            except OSError: pass
             asked.append((time.monotonic(),start,connection))
     thread=threading.Thread(target=serve,daemon=True); thread.start()
     try: answer=request(); end=time.monotonic()

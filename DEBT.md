@@ -4,10 +4,9 @@
 - Открытие и закрытие постов проверено только на ширинах 390 и 1700.
 - Источник: сессия 4aa417b0 (журнал тем)
 
-## 🔴 Полную квитанцию бэкапа Postiz не пишет ни один скрипт (28.12.2026)
-- `ops/postiz-gate/before-caddy.sh` пускает к правке Caddy только со статусом `verified`, `complete_restore: true` и Visibility. `ops/postiz_prod_backup.sh` ставит только `verified_partial`.
-- Нужен шаг, который после связанного восстановления кладёт снимок Visibility в каталог поколения, пишет такую квитанцию и `SHA256SUMS`. Правила проверки: `check_full_receipt` в `ops/postiz_backup_checks.py`.
-- Без него включение Caddy 30-31.12 закрыто.
+## ✅ Полную квитанцию бэкапа Postiz не пишет ни один скрипт (28.12.2026) (закрыто 28.12)
+- Отдельной полной квитанции не будет. `before-caddy.sh` проверяет квитанцию связанного восстановления, поколение бэкапа и квитанцию Visibility: `check_linked_restore` в `ops/postiz_backup_checks.py`.
+- Связанное восстановление запускает `ops/postiz_linked_restore.sh`, команда в `ops/postiz-gate/README.md`, раздел 3.
 
 ## 🟡 Policy API не замечает тенанта без `tenant.yaml` (28.12.2026)
 - `load_tenants` пропускает такой каталог, и общее окно в `api/policy.py` становится короче. В шлюзе закрыто списком `CF_GATE_TENANTS`, в policy API нет. На проде policy API не запущен.
