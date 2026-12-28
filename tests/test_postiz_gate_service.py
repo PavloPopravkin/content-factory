@@ -80,6 +80,7 @@ def installed(hosts, tmp_path, monkeypatch, places_file):
     root = tmp_path / "tenants"
     shutil.copytree(ROOT / "examples/tenants/demo", root / "demo")
     monkeypatch.setenv("CF_TENANTS_ROOT", str(root))
+    monkeypatch.setenv("CF_GATE_TENANTS", "demo")
     for name in ("CF_DB", "CF_POLICY_HMAC_SECRET"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path)
@@ -103,6 +104,9 @@ def test_it_serves_the_gate_and_nothing_else(installed, tmp_path):
     ("CF_POSTIZ_HOSTS", "https://postiz.test", "without a scheme"),
     ("CF_TENANTS_ROOT", None, "CF_TENANTS_ROOT is not set"),
     ("CF_TENANTS_ROOT", "/nonexistent/tenants", "no tenant under"),
+    ("CF_GATE_TENANTS", None, "CF_GATE_TENANTS is empty"),
+    ("CF_GATE_TENANTS", " , ", "CF_GATE_TENANTS is empty"),
+    ("CF_GATE_TENANTS", "demo,wwg", r"no tenant under .* for \['wwg'\]"),
 ])
 def test_a_wrong_variable_stops_the_start(installed, monkeypatch, name, value, error):
     monkeypatch.delenv(name) if value is None else monkeypatch.setenv(name, value)
@@ -124,6 +128,21 @@ def test_a_broken_tenant_or_no_platform_places_stops_the_start(installed, places
     (installed / "renamed").rename(installed / "demo")
     places_file.path.unlink()
     with pytest.raises(Exception, match="no platform baseline"):
+        gate.app_from_env()
+
+
+def test_a_tenant_directory_without_its_file_stops_the_start(installed, monkeypatch):
+    """Without the file the gate used to start with the other tenants and a shorter window."""
+    shutil.copytree(installed / "demo", installed / "wwg")
+    config = installed / "wwg/tenant.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace("slug: demo", "slug: wwg"), encoding="utf-8")
+    monkeypatch.setenv("CF_GATE_TENANTS", "demo, wwg")
+    assert gate.app_from_env()
+    config.rename(config.with_name("tenant.yaml.bak"))
+    with pytest.raises(ValueError, match=r"no tenant under .* for \['wwg'\]"):
+        gate.app_from_env()
+    monkeypatch.setenv("CF_GATE_TENANTS", "demo")  # a directory nobody named is an error too, with its file or without
+    with pytest.raises(ValueError, match=r"\['wwg'\] under .* are not in CF_GATE_TENANTS"):
         gate.app_from_env()
 
 

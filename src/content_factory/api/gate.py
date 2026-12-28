@@ -25,6 +25,7 @@ log = logging.getLogger("content_factory.policy")
 GATE_PATH = "/policy/gate"
 GATE_HEADERS = ("X-Forwarded-Method", "X-Forwarded-Host", "X-Forwarded-Uri")  # Caddy writes them, one of each
 TENANTS_ENV = "CF_TENANTS_ROOT"
+EXPECTED_ENV = "CF_GATE_TENANTS"  # the tenants of the release, comma separated
 HOST = re.compile(r"[a-z0-9.-]+(:[0-9]{1,5})?")
 
 
@@ -85,7 +86,8 @@ def create_app(*, tenants: Iterable[Tenant], clock: Callable[[], datetime] = _no
 
 def app_from_env() -> FastAPI:
     """`uvicorn content_factory.api.gate:app_from_env --factory`. Bad configuration stops the start: a gate that starts
-    without hosts refuses everything, one that starts without the tenants forgets their Shabbat places."""
+    without hosts refuses everything, one that starts without a tenant forgets its Shabbat places and opens too early.
+    So the tenants are named in the environment, and the directories under the root must be exactly those."""
     hosts = postiz_gate._hosts()
     if not hosts:
         raise ValueError(f"{postiz_gate.HOSTS_ENV} is empty: every request to Postiz would be refused")
@@ -94,7 +96,12 @@ def app_from_env() -> FastAPI:
     root = os.environ.get(TENANTS_ENV, "")
     if not root:
         raise ValueError(f"{TENANTS_ENV} is not set")
+    expected = {slug.strip() for slug in os.environ.get(EXPECTED_ENV, "").split(",")} - {""}
+    if not expected:
+        raise ValueError(f"{EXPECTED_ENV} is empty: a tenant lost from {root} would go unnoticed")
     tenants = load_tenants(Path(root))
-    if not tenants:
-        raise ValueError(f"no tenant under {root}: the Shabbat places of the tenants are unknown")
+    if missing := sorted(expected - {tenant.slug for tenant in tenants}):
+        raise ValueError(f"no tenant under {root} for {missing}: their Shabbat places are unknown")
+    if extra := sorted({path.name for path in Path(root).glob("*") if path.is_dir()} - expected):
+        raise ValueError(f"{extra} under {root} are not in {EXPECTED_ENV}")
     return create_app(tenants=tenants)

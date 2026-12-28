@@ -1,7 +1,7 @@
 """Offline and local checks for postiz_prod_backup.sh. Run through its deadline wrapper."""
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -45,6 +45,7 @@ COMPONENTS = {
         None,
     ),
 }
+MAX_AGE = timedelta(hours=72)  # "fresh" for a change in front of prod Postiz
 
 
 def timestamp(value):
@@ -458,6 +459,74 @@ def check_receipt(directory, generation, *artifacts):
             raise ValueError("invalid absent component")
 
 
+def check_order(what, now, *moments):
+    moments = [timestamp(moment) for moment in moments]
+    if moments != sorted(moments) or moments[-1] > now:
+        raise ValueError(f"invalid times of {what}")
+    if now - moments[0] > MAX_AGE:
+        raise ValueError(f"{what} is older than {MAX_AGE}")
+
+
+def check_linked_restore(linked_receipt):
+    """Refuse unless all that Postiz needs is captured, restored and fresh, Visibility together with SQL History.
+
+    The receipt of postiz_linked_restore.sh names the other two: the generation of postiz_prod_backup.sh and the
+    Visibility receipt of server-root. The factory SQLite may be absent: the Shabbat gate in front of Postiz does not
+    wait for it (DECISIONS.md, 2026-12-28).
+    """
+    now = datetime.now(timezone.utc)
+    linked = json.loads(Path(linked_receipt).read_text())
+    if linked["status"] != "verified_linked_temporal":
+        raise ValueError(f"not a linked restore: status {linked['status']}")
+    counts = [linked[key] for key in ("visibility_docs", "listed", "described")]
+    if any(type(count) is not int or count <= 0 for count in counts):
+        raise ValueError(f"the linked restore proves nothing: counts {counts}")
+    directory, visibility_receipt = Path(linked["history_generation"]), Path(linked["visibility_receipt"])
+    if not directory.is_absolute() or not visibility_receipt.is_absolute():
+        raise ValueError("the linked restore names a relative path")
+
+    witness = visibility_receipt.read_bytes()
+    if hashlib.sha256(witness).hexdigest() != linked["visibility_receipt_sha256"]:
+        raise ValueError("the Visibility receipt is not the one that was restored")
+    visibility = json.loads(witness)
+    snapshot, shards, compare = visibility["snapshot"], visibility["snapshot"]["shards"], visibility["restore"]["compare"]
+    if visibility["component"] != "temporal_visibility" or visibility["status"] != "restored":
+        raise ValueError("Visibility is not restored")
+    if shards["failed"] != 0 or not 0 < shards["total"] == shards["successful"]:
+        raise ValueError(f"incomplete Visibility snapshot: shards {shards}")
+    if not compare["pre"] == compare["post"] == compare["restored"] == linked["visibility_docs"]:
+        raise ValueError(f"Visibility counts differ: {compare}, linked restore {linked['visibility_docs']}")
+
+    receipt = json.loads((directory / "receipt.json").read_text())
+    if (receipt["version"] != 1 or receipt["generation"] != directory.name
+            or receipt["status"] not in ("verified_partial", "verified")
+            or set(receipt["components"]) != set(COMPONENTS)):
+        raise ValueError("invalid receipt")
+    digests = checksum_entries(directory / "SHA256SUMS")
+    if "receipt.json" not in digests:
+        raise ValueError("SHA256SUMS does not cover the receipt")
+    for name, digest in digests.items():
+        with (directory / name).open("rb") as stream:
+            if Path(name).name != name or hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"SHA256SUMS mismatch: {name}")
+    if digests.get(COMPONENTS["temporal_history"][1]) != linked["history_sha256"]:
+        raise ValueError("SQL History is not the one that was restored")
+    for name in ("postiz_sql", "temporal_history", "postiz_uploads"):
+        scope, artifact, check = COMPONENTS[name]
+        component = receipt["components"][name]
+        capture, verification = component["capture"], component["verification"]
+        if capture["status"] != "captured" or verification["status"] != "verified":
+            raise ValueError(f"{name} is not captured and verified")
+        if (scope != component["scope"] or verification["check"] != check or artifact not in digests
+                or component["artifacts"] != [{"path": artifact, "sha256": digests[artifact]}]):
+            raise ValueError(f"invalid receipt of {name}")
+        check_order(name, now, *(step[edge] for step in (capture, verification) for edge in ("started_at", "finished_at")))
+    # One chain: the snapshot, then SQL History of the same window, then the restore of both.
+    history = receipt["components"]["temporal_history"]["capture"]
+    check_order("the linked restore", now, snapshot["start"], snapshot["end"], history["started_at"],
+                history["finished_at"], linked["confirmed_at"])
+
+
 if __name__ == "__main__":
     commands = {
         "guard": guard,
@@ -467,5 +536,6 @@ if __name__ == "__main__":
         "verify-uploads": verify_uploads,
         "write-receipt": write_receipt,
         "check-receipt": check_receipt,
+        "check-linked-restore": check_linked_restore,
     }
     sys.exit(commands[sys.argv[1]](*sys.argv[2:]))

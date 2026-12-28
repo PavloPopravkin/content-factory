@@ -9,50 +9,53 @@ Caddy перед каждым запросом к `postiz.croscor.com` спра�
 
 Порядок жёсткий: сначала шлюз отвечает, потом меняется Caddy. Наоборот весь Postiz отдаёт 502.
 
+Проверки делают скрипты этого каталога. Код 0 значит "всё совпало". Другой код и строка `STOP: ...`: дальше не идти. Переменные для всех блоков ниже, `RELEASE` уже задан шагом сборки:
+
+```bash
+unset OPS GATE SAVED BEFORE             # без них ни один блок ниже не сработает
+if test -d "${RELEASE:?сначала шаг сборки}"; then
+  OPS=$RELEASE/ops/postiz-gate
+  GATE=/secure/automation/content-factory/postiz-gate
+  SAVED=$GATE/saved-${RELEASE##*/}      # что стояло до этой установки
+  BEFORE=$GATE/caddy-before             # ответы Postiz до правки Caddy; для новой попытки новое имя
+else
+  echo "STOP: нет каталога $RELEASE, дальше не идти" >&2
+  false
+fi
+```
+
 ## 1. Установка (смотритель)
 
-1. Собрать выпуск из принятого коммита: блок шага 1 в `ops/yourhelp-tgcamp-handoff-receipt.md`. Коммит должен содержать `src/content_factory/api/gate.py`. Готовый каталог не менять.
+1. Собрать выпуск из принятого коммита: блок шага 1 в `ops/yourhelp-tgcamp-handoff-receipt.md`. Он задаёт `RELEASE`. Коммит должен содержать этот каталог и `src/content_factory/api/gate.py`. Готовый каталог не менять.
 2. Записать настройку. Секретов в ней нет.
 
    ```bash
-   RELEASE=/secure/automation/content-factory/releases/<12 знаков коммита>
-   GATE=/secure/automation/content-factory/postiz-gate
    mkdir -p -m 700 "$GATE"
-   (umask 077; printf '%s\n' "CF_RELEASE=$RELEASE" "CF_TENANTS_ROOT=$RELEASE/tenants" \
-     CF_POSTIZ_HOSTS=postiz.croscor.com CF_GATE_PORT=8913 > "$GATE/gate.env")
-   ls "$RELEASE/tenants"
+   "$OPS/write-env.sh" "$RELEASE" wwg,yia,yourhelp "$GATE/gate.env.new"
    ```
 
-   В списке должны быть все тенанты платформы. Окно считается по местам каждого. Нет тенанта в каталоге: его город в окно не войдёт.
-3. Поставить юниты. `Linger` должен быть `yes`, иначе процесс умрёт с последней сессией `pavel`.
+   `wwg,yia,yourhelp` это все тенанты платформы, имена пишет человек. Окно считается по местам каждого. Шлюз сверяет список с каталогом выпуска. Тенанта нет, он не читается или в каталоге есть лишний: старта нет. `write-env.sh` сам вызывает `"$OPS/preflight.sh"`: файл читается как данные, старт проверяется с чистым окружением.
+3. Поставить юниты.
 
    ```bash
-   loginctl show-user pavel -p Linger
-   ss -ltnH 'sport = :8913'        # пусто: порт свободен
-   cp "$RELEASE"/deploy/postiz-gate/cf-postiz-gate* ~/.config/systemd/user/
-   systemctl --user daemon-reload
-   systemctl --user enable --now cf-postiz-gate.service cf-postiz-gate-health.timer
+   "$OPS/install.sh" "$GATE/gate.env.new" "$SAVED"
    ```
 
-Плохая настройка останавливает старт: нет хостов, нет каталога тенантов, тенант не читается, нет файла мест. Причина в `journalctl --user -u cf-postiz-gate -n 30`. systemd повторяет старт каждые 5 секунд без предела.
+   Скрипт проверяет `Linger` (без него процесс умрёт с последней сессией `pavel`) и порт. Прежние юниты, `gate.env` и состояние он сохраняет в `$SAVED`, затем ставит новые и запускает.
+
+Плохая настройка останавливает старт: нет хостов, нет каталога тенантов, список тенантов пуст или не совпал, тенант не читается, нет файла мест. Причина в `journalctl --user -u cf-postiz-gate -n 30`. systemd повторяет старт каждые 5 секунд без предела.
 
 ## 2. Проверки до Caddy (смотритель)
 
 ```bash
-ask() { curl -s -m 5 -o /dev/null -w '%{http_code} %header{x-cf-gate-code}\n' -H "X-Forwarded-Method: $1" \
-  -H "X-Forwarded-Uri: $2" -H "X-Forwarded-Host: ${3:-postiz.croscor.com}" http://127.0.0.1:8913/policy/gate; }
-ask GET /launches              # 204 ok в любое время
-ask POST /api/posts            # вне окна 204 ok, в окне 503 shabbat_window
-ask GET /a/../launches         # 503 bad_path
-ask GET /launches evil.test    # 503 unknown_host
-ss -ltnH 'sport = :8913'       # только 127.0.0.1:8913
-systemctl --user start cf-postiz-gate-health.service && echo проба прошла
-systemctl --user kill -s KILL cf-postiz-gate; sleep 10; ask GET /launches    # снова 204 ok
+"$OPS/check-gate.sh" "$GATE/gate.env" open --kill
 ```
+
+`open` значит "сейчас не окно шабата", запись открыта. В окне пишем `window`: на запись ждём `503 shabbat_window`. Скрипт сверяет HTTP-код и код шлюза на четырёх вопросах, адрес порта и пробу. С `--kill` он убивает процесс и ждёт новый.
 
 - Тревога, один раз: `systemctl --user stop cf-postiz-gate`, подождать 3 минуты, `systemctl --user start cf-postiz-gate`. Pavel'ю приходит одно сообщение, следующее не раньше чем через час. Предупредить его заранее.
 - До первого окна проверить два пункта из policy-api.md, "Осталось в T0.3": пустые `apiKey` организаций и `NEXT_PUBLIC_SENTRY_DSN`.
-- Все ответы совпали: передать server-root раздел 3.
+- Последняя строка `GATE OK`: передать server-root раздел 3.
 
 ## 3. Caddy (server-root)
 
@@ -84,26 +87,43 @@ postiz.croscor.com {
 }
 ```
 
-1. На S2 от `pavel`: `curl` из раздела 2 на `GET /launches` даёт `204 ok`. Иначе не начинать.
-2. Записать ответ "до": `curl -s -o /dev/null -w '%{http_code}\n' https://postiz.croscor.com/launches`.
-3. Правка блока, коммит в `/home/claude/caddy-sites`.
-4. `bash /home/claude/projects/alivemode/scripts/call-guard.sh` даёт код 0.
-5. `sudo -u claude /home/claude/aif-bin/aif-caddy-reload.sh`. Он сам валидирует. Голый `caddy reload` не запускать: сотрёт маршруты `aif-deploy-*`.
-6. Сразу проверить на S2:
+1. Бэкап и разрешение, на S2 от `pavel`. Порядок: server-root снимает Visibility и отдаёт путь квитанции, затем в том же окне `ops/postiz_prod_backup.sh --apply` снимает новое поколение. Поколение старше снимка не подходит. Затем связанное восстановление обоих:
 
    ```bash
-   via() { curl -s -m 10 -o /dev/null -w '%{http_code} %header{x-cf-gate-code}\n' --path-as-is \
-     --resolve postiz.croscor.com:443:127.0.0.1 "https://postiz.croscor.com$1"; }
-   via /launches         # тот же код, что "до"
-   via /a/../launches    # 503 bad_path: запрос прошёл через шлюз
-   via /api/docs         # 404
+   "$RELEASE/ops/postiz_linked_restore.sh" "${BACKUP:?каталог поколения бэкапа}" "${VISIBILITY:?квитанция Visibility, receipt-*.json}"
    ```
 
-7. Человек входит в Postiz, открывает календарь и картинку поста. Не вышло: раздел 5.
+   Последняя строка вывода это путь новой квитанции, он нужен как `LINKED`. Восстановление идёт в контейнерах со своими метками, без сети, репозиторий снимков открыт только для чтения. Шесть контейнеров прод Postiz сверяются до и после. Есть `STOP`: квитанции нет.
+
+   ```bash
+   "$OPS/before-caddy.sh" "$GATE/gate.env" "${LINKED:?квитанция связанного восстановления}" "$BEFORE"
+   ```
+
+   Нет строки `CADDY MAY BE CHANGED`: Caddy не трогать. Скрипт проверяет три квитанции, затем шлюз, затем записывает в `$BEFORE` ответы Postiz "до":
+   - связанное восстановление: `verified_linked_temporal`, счётчики больше нуля. Пути двух других квитанций берутся из неё;
+   - поколение бэкапа, `verified_partial` или `verified`: Postiz, SQL History и uploads сняты и проверены, файлы сходятся с `SHA256SUMS`. SQLite фабрики может не быть (DECISIONS 2026-12-28);
+   - Visibility: `restored`, восстановлено столько же записей, сколько было до и после снимка, сбойных shards нет;
+   - порядок "снимок Visibility, SQL History, восстановление", самому раннему съёму не больше 72 часов.
+2. Правка блока, коммит в `/home/claude/caddy-sites`. Записать хеш для отката: `git -C /home/claude/caddy-sites rev-parse HEAD`.
+3. `bash /home/claude/projects/alivemode/scripts/call-guard.sh` даёт код 0.
+4. `sudo -u claude /home/claude/aif-bin/aif-caddy-reload.sh` даёт код 0. Он сам валидирует. Голый `caddy reload` не запускать: сотрёт маршруты `aif-deploy-*`.
+5. Сразу проверить на S2 от `pavel`. Нет `ROUTE OK: gated`: раздел 5.
+
+   ```bash
+   "$OPS/check-caddy.sh" gated "$BEFORE"
+   ```
+
+6. Человек входит в Postiz, открывает календарь и картинку поста. Не вышло: раздел 5.
 
 Первые дни смотреть маршруты без строки в таблице, в окне они закрыты: `journalctl --user -u cf-postiz-gate -g 'unlisted route'`.
 
 ## 4. Что видят люди и как понять причину
+
+```bash
+ask() { curl -s -m 5 -o /dev/null -w '%{http_code} %header{x-cf-gate-code}\n' -H "X-Forwarded-Method: $1" \
+  -H "X-Forwarded-Uri: $2" -H "X-Forwarded-Host: postiz.croscor.com" http://127.0.0.1:8913/policy/gate; }
+ask GET /launches
+```
 
 | У человека | `ask GET /launches` на S2 | Причина |
 |---|---|---|
@@ -120,7 +140,16 @@ postiz.croscor.com {
 
 ## 5. Откат
 
-**Caddy, один шаг (server-root).** Вернуть прежний блок: `git -C /home/claude/caddy-sites revert --no-edit <коммит шага 3>`, `call-guard` с кодом 0, `aif-caddy-reload.sh`. Прежний блок:
+Сначала Caddy, потом служба. Пока Caddy спрашивает шлюз, его остановка даёт 502 на весь Postiz.
+
+**1. Caddy (server-root).** `CADDY_COMMIT` это хеш из раздела 3, шаг 2. Вернуть прежний блок:
+
+```bash
+git -C /home/claude/caddy-sites cat-file -e "${CADDY_COMMIT:?хеш из раздела 3, шаг 2}^{commit}" &&
+  git -C /home/claude/caddy-sites revert --no-edit "$CADDY_COMMIT"
+```
+
+Затем `call-guard` с кодом 0, `aif-caddy-reload.sh` с кодом 0. Прежний блок:
 
 ```caddy
 postiz.croscor.com {
@@ -140,25 +169,31 @@ postiz.croscor.com {
 
 После отката шабат на входе Postiz не держит никто. До следующего окна вернуть шлюз или сказать Pavel'ю.
 
-**Служба (смотритель).** Только после отката Caddy, иначе весь Postiz отдаёт 502:
+**2. Прежний маршрут обслуживает запросы (S2, от `pavel`).** Нет `ROUTE OK: plain`: reload не сработал, шлюз не останавливать.
 
 ```bash
-systemctl --user disable --now cf-postiz-gate-health.timer cf-postiz-gate.service
+"$OPS/check-caddy.sh" plain "$BEFORE"
+```
+
+**3. Служба (смотритель), если шлюз больше не нужен.** Возвращает юниты, `gate.env` и состояние, которые были до установки:
+
+```bash
+"$OPS/restore.sh" "$SAVED"
+```
+
+Шлюза до установки не было: скрипт ещё раз сверяет маршрут, останавливает службу и убирает её файлы. Шлюз был: возвращается прежний выпуск, автозапуск и работа службы и таймера такие, как были. Выключить и её:
+
+```bash
+"$OPS/check-caddy.sh" plain "$BEFORE" && systemctl --user disable --now cf-postiz-gate-health.timer cf-postiz-gate.service
 ```
 
 ## 6. Новый выпуск, тенант или город
 
 Тенанты читаются при старте. Файл мест платформы читается на каждый запрос.
 
-1. Собрать новый выпуск. Записать настройку в `$GATE/gate.env.new`: команда из раздела 1, другое имя файла.
-2. Проверить старт, не трогая службу. Код не 0: стоп, рестарта нет.
+1. Собрать новый выпуск и заново задать переменные из начала этой страницы. Новый тенант: дописать его имя в список раздела 1.
+2. Выполнить раздел 1, шаги 2 и 3. Настройка не проходит проверку: службу скрипт не трогает. Пока новый процесс стартует, люди получают 502 несколько секунд.
+3. Повторить раздел 2 без проверки тревоги.
+4. Откат выпуска: `"$OPS/restore.sh" "$SAVED"`, затем раздел 2 без проверки тревоги. Caddy при этом не меняется. `gate.env` выпуска старше 28.12.2026 списка тенантов не содержит, `check-gate.sh` его не примет: спросить шлюз командой `ask` из раздела 4.
 
-   ```bash
-   ( unset CF_RELEASE; set -a; . "$GATE/gate.env.new" && cd / && "${CF_RELEASE:?}/venv/bin/python" -c 'from content_factory.api.gate import app_from_env; app_from_env()' ) && echo старт проверен
-   ```
-
-3. Заменить настройку: `cp -p "$GATE/gate.env" "$GATE/gate.env.prev" && mv "$GATE/gate.env.new" "$GATE/gate.env"`.
-4. Юниты в выпуске изменились: скопировать их и сделать `daemon-reload`, как в разделе 1. Затем `systemctl --user restart cf-postiz-gate`. Пока он стартует, люди получают 502 несколько секунд. Повторить раздел 2 без проверки тревоги.
-5. Откат выпуска: `mv "$GATE/gate.env.prev" "$GATE/gate.env"`, скопировать юниты прежнего выпуска, `systemctl --user daemon-reload && systemctl --user restart cf-postiz-gate`. Повторить раздел 2 без проверки тревоги.
-
-Старый каталог выпуска не удалять, пока на него смотрит `gate.env` или `gate.env.prev`.
+Старый каталог выпуска не удалять, пока на него смотрит `gate.env` или `gate.env` в последнем `saved-*`.

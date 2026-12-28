@@ -13,6 +13,7 @@ HERE=Path(sys.argv[1])
 os.environ.update(CF_POSTIZ_HOSTS="postiz.test", CF_PLATFORM_PLACES=str(HERE/"places.json"))
 import uvicorn
 from content_factory.api.policy import create_app
+from hang import hanging_factory  # beside this file
 NOW=[None]
 hits=[]
 def upstream(port,name):
@@ -83,6 +84,7 @@ srv.should_exit=True; th.join(15); hits.clear()
 check("factory stopped, page",raw("GET","/launches"),502); check("factory stopped, post",raw("POST","/api/posts"),502)
 print("reached Postiz while stopped:",hits); bad+=len(hits)
 # a factory that accepts and never answers
-s=socket.create_server(("127.0.0.1",18791)); t=time.perf_counter(); r=raw("GET","/launches"); check("factory hangs",r,504 if r[0]==504 else 502); print("seconds",round(time.perf_counter()-t,1))
+hits.clear(); r,waited,problems=hanging_factory(18791,lambda: raw("GET","/launches"),hits)
+print("FAIL" if problems else "ok  ","factory hangs",r,"seconds",round(waited,1),*problems); bad+=len(problems)
 print("RESULT","PASS" if not bad else f"FAIL {bad}")
 sys.exit(bool(bad))
