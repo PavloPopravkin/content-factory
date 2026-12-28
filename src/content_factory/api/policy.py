@@ -18,7 +18,8 @@ The wire is docs/guard-contract.md, the single source of truth for both sides. R
 
 `GET /policy/gate` is the odd one out: Caddy asks it before every request to Postiz (OPS-3, docs/policy-api.md). It is
 unsigned and must not be proxied outside; it reads three headers, never a cookie, a body or the database. 204 lets the
-request through, everything else is 503. The rules are in ../postiz_gate.py.
+request through, everything else is 503. The handler is in gate.py, which also serves it alone; the rules are in
+../postiz_gate.py.
 """
 from __future__ import annotations
 
@@ -37,14 +38,14 @@ from typing import Any
 from fastapi import FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
 
-from .. import postiz_gate
 from ..admission import (PLATFORM_KEY_ID, AutomationRequest, ContextRequest, ProbeRequest, ReserveRequest, StepRequest,
                          decide, decide_automation, decide_context, decide_step, is_connect_call,
                          is_platform_email_call, parse_admit)
-from ..config import Tenant, load_tenant
+from ..config import Tenant
 from ..guard_journal import LEASE, ReportRequest, decision_clock as real_decision_clock, record_report
 from ..shabbat import baseline
 from ..storage import Store, utc_text
+from .gate import GATE_PATH, answer as gate_answer, load_tenants
 
 log = logging.getLogger("content_factory.policy")
 
@@ -58,8 +59,7 @@ KEY_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 TIMESTAMP = re.compile(r"[0-9]{1,12}")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 SCHEME = "cf-policy-v1"
-ADMIT_PATH, REPORT_PATH, GATE_PATH = "/policy/admit", "/policy/report", "/policy/gate"
-GATE_HEADERS = ("X-Forwarded-Method", "X-Forwarded-Host", "X-Forwarded-Uri")  # Caddy writes them, one of each
+ADMIT_PATH, REPORT_PATH = "/policy/admit", "/policy/report"
 # Reserved organisation id from the one-phase protocol's probe; the watchdog's filters still name it. No tenant may
 # own it, nor `platform`.
 PROBE_ORG = "cf-health-probe"
@@ -283,23 +283,7 @@ def create_app(*, db_path: str | Path, tenants: Iterable[Tenant], secret: str,
 
     @app.get(GATE_PATH)
     def gate(request: Request) -> Response:
-        try:
-            values = [request.headers.getlist(name) for name in GATE_HEADERS]
-            if any(len(value) != 1 for value in values):
-                decision = postiz_gate.Decision(False, "bad_headers", "each X-Forwarded header is needed exactly once")
-            else:
-                # The platform window, as in admission.decide_context. A generator, so that `shabbat.check` does the
-                # reading: a tenant whose places cannot be read is its `shabbat_unknown`.
-                locations = (place for tenant in everyone for place in tenant.shabbat_locations)
-                decision = postiz_gate.decide(*(value for [value] in values), decision_clock(), locations)
-        except Exception:
-            log.exception("policy gate failed; answering deny")
-            decision = postiz_gate.Decision(False, "internal_error", "internal_error")
-        response = Response(status_code=204) if decision.allow else failure(503, decision.code, decision.reason)
-        response.headers["X-CF-Gate-Code"] = decision.code
-        if decision.retry_after is not None:
-            response.headers["Retry-After"] = str(decision.retry_after)
-        return response
+        return gate_answer(request, everyone, decision_clock)
 
     return app
 
@@ -309,12 +293,7 @@ def app_from_env() -> FastAPI:
     secret = os.environ.get(SECRET_ENV, "")
     root = Path(os.environ.get("CF_TENANTS_ROOT", "tenants"))
     db = Path(os.environ.get("CF_DB", ".cf/content_factory.sqlite3"))
-    tenants = []
-    for path in sorted(root.glob("*/tenant.yaml")):
-        tenant = load_tenant(path)
-        if tenant.slug != path.parent.name:
-            raise ValueError(f"tenant slug {tenant.slug!r} differs from directory name {path.parent.name!r}")
-        tenants.append(tenant)
+    tenants = load_tenants(root)
     if not any(t.postiz_org_id for t in tenants):
         raise ValueError(f"no tenant under {root} has postiz_org_id: nothing to admit")
     if len(secret.encode()) < MIN_SECRET_BYTES:

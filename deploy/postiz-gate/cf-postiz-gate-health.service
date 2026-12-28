@@ -1,0 +1,13 @@
+[Unit]
+Description=Content Factory: one question to the Postiz gate, as Caddy asks it
+OnFailure=cf-postiz-gate-alert@%n.service
+
+[Service]
+Type=oneshot
+# The same file as the gate: the probe asks the port and the host the gate was started with.
+EnvironmentFile=/secure/automation/content-factory/postiz-gate/gate.env
+# Fails only when two tries a minute apart both failed. The timer waits for a running probe.
+ExecStart=/usr/bin/python3 -I ${CF_RELEASE}/deploy/postiz-gate/probe.py
+TimeoutStartSec=90s
+UMask=0077
+NoNewPrivileges=yes

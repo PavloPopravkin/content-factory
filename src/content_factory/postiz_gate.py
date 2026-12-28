@@ -1,7 +1,7 @@
 """The Postiz gate (OPS-3): may this request reach Postiz now? Asked by Caddy `forward_auth`, one call a request.
 
 One table of routes and one function. `decide(method, host, uri, now, locations)` never raises; the HTTP side is
-`GET /policy/gate` in api/policy.py. Contract and deploy notes: docs/policy-api.md. The table serves two versions of
+`GET /policy/gate` in api/gate.py. Contract and deploy notes: docs/policy-api.md. The table serves two versions of
 Postiz at once: the fork (v2.26.0) and prod (v2.31.0).
 
 * The Shabbat window is the union of the platform baseline and `locations`, the places of every tenant.

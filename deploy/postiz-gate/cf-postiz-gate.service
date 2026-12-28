@@ -1,0 +1,20 @@
+[Unit]
+Description=Content Factory: Shabbat gate, asked by Caddy before every request to Postiz
+# /secure may be unlocked long after a boot: keep trying, never give up.
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/secure/automation/content-factory/postiz-gate/gate.env
+ExecStartPre=/usr/bin/mountpoint -q /secure
+# uvicorn puts the working directory on sys.path, and a user unit starts in the home directory.
+WorkingDirectory=/
+# Keep-alive longer than the 2 minutes Caddy keeps an idle connection: a request must not meet one closed from here.
+ExecStart=/usr/bin/env ${CF_RELEASE}/venv/bin/uvicorn content_factory.api.gate:app_from_env --factory --host 127.0.0.1 --port ${CF_GATE_PORT} --no-access-log --timeout-keep-alive 150
+Restart=always
+RestartSec=5s
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

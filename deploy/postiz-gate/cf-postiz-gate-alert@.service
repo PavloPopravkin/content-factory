@@ -1,0 +1,10 @@
+[Unit]
+Description=Content Factory: alert that %i failed
+# The user-manager twin of cf-yourhelp-alert@: a user unit cannot start a system one. One message per hour and unit.
+StartLimitIntervalSec=3600
+StartLimitBurst=1
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /Users/pavlopopravkin/www/server-root/scripts/steward/notify.py --now content-factory "Postiz: шлюз шабата не отвечает 2 минуты. Если Caddy уже спрашивает шлюз, postiz.croscor.com не открывается. Проверить: systemctl --user status cf-postiz-gate, journalctl --user -u %i. Откат: ops/postiz-gate/README.md"
+TimeoutStartSec=60s

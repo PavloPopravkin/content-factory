@@ -1,0 +1,9 @@
+[Unit]
+Description=Content Factory: probe of the Postiz gate, every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:15
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,200 @@
+"""The gate-only process of prod Postiz (OPS-3): the answers of api/policy.py, a strict start, no other route, and its
+user units. The route table itself is tests/test_postiz_gate.py."""
+from configparser import ConfigParser
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib.util
+from pathlib import Path
+import shutil
+import threading
+
+from fastapi.testclient import TestClient
+import pytest
+
+from content_factory.api import gate, policy
+from content_factory.shabbat import check as shabbat_check
+
+ROOT = Path(__file__).resolve().parents[1]
+UNITS = ROOT / "deploy/postiz-gate"
+HOST = "postiz.test"
+WED = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
+SABBATH = datetime(2026, 11, 7, 12, tzinfo=timezone.utc)
+
+
+def question(method="GET", uri="/launches", host=HOST):
+    return [("X-Forwarded-Method", method), ("X-Forwarded-Host", host), ("X-Forwarded-Uri", uri)]
+
+
+@pytest.fixture
+def hosts(monkeypatch):
+    monkeypatch.setenv("CF_POSTIZ_HOSTS", HOST)
+
+
+@pytest.fixture
+def both(hosts, tenant, tmp_path):
+    """The same question to the two apps at the same moment; the answers must be equal to the byte."""
+    tenants, now = [tenant], [WED]
+    alone = TestClient(gate.create_app(tenants=tenants, clock=lambda: now[0]))
+    full = TestClient(policy.create_app(db_path=tmp_path / "none.sqlite3", tenants=tenants, secret="stand-only-" + "x" * 40,
+                                        clock=lambda: now[0], keys={}))
+
+    def ask(headers, at):
+        now[0] = at
+        one, other = (client.get("/policy/gate", headers=headers) for client in (alone, full))
+        assert (one.status_code, one.content, one.headers) == (other.status_code, other.content, other.headers)
+        return one
+    return ask
+
+
+@pytest.mark.parametrize(("headers", "weekday", "sabbath"), [
+    (question(), "ok", "ok"),
+    (question("HEAD"), "ok", "ok"),
+    (question("POST", "/cf/tg/bot-1"), "ok", "ok"),
+    (question("POST", "/api/posts"), "ok", "shabbat_window"),
+    (question(uri="/launches?org=x"), "ok", "shabbat_window"),
+    (question(uri="/brand-new-page?loggedAuth=secret"), "route_unlisted", "route_unlisted"),
+    (question(uri="/uploads/../api/posts"), "bad_path", "bad_path"),
+    (question("get"), "bad_method", "bad_method"),
+    (question(host="evil.test"), "unknown_host", "unknown_host"),
+    (question()[1:], "bad_headers", "bad_headers"),
+    (question() + [("X-Forwarded-Uri", "/launches")], "bad_headers", "bad_headers"),
+])
+def test_the_answers_are_those_of_the_policy_api(both, headers, weekday, sabbath):
+    assert both(headers, WED).headers["X-CF-Gate-Code"] == weekday
+    assert both(headers, SABBATH).headers["X-CF-Gate-Code"] == sabbath
+
+
+def test_the_edges_of_the_window_and_a_lost_places_file(both, places_file):
+    window = shabbat_check(WED).window
+    for at, status in ((window.start - timedelta(minutes=1), 204), (window.start, 503), (window.end, 204)):
+        assert both(question("POST", "/api/posts"), at).status_code == status
+    places_file.path.unlink()
+    assert both(question(), WED).headers["X-CF-Gate-Code"] == "shabbat_unknown"
+
+
+# --- the start and the routes -----------------------------------------------------------------------------------
+
+@pytest.fixture
+def installed(hosts, tmp_path, monkeypatch, places_file):
+    """A good configuration, with none of the variables of the policy API."""
+    root = tmp_path / "tenants"
+    shutil.copytree(ROOT / "examples/tenants/demo", root / "demo")
+    monkeypatch.setenv("CF_TENANTS_ROOT", str(root))
+    for name in ("CF_DB", "CF_POLICY_HMAC_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    return root
+
+
+def test_it_serves_the_gate_and_nothing_else(installed, tmp_path):
+    client = TestClient(gate.app_from_env(), follow_redirects=False)
+    assert client.get("/policy/gate", headers=question()).status_code == 204  # an open route, whatever the day
+    assert client.head("/policy/gate", headers=question()).status_code == 405
+    assert client.post("/policy/gate", headers=question()).status_code == 405
+    for path in ("/", "/policy/gate/", "/policy/admit", "/policy/report", "/docs", "/redoc", "/openapi.json"):
+        assert client.get(path, headers=question()).status_code == 404, path
+        assert client.post(path, headers=question()).status_code == 404, path
+    assert not list(tmp_path.rglob("*.sqlite3"))
+
+
+@pytest.mark.parametrize(("name", "value", "error"), [
+    ("CF_POSTIZ_HOSTS", None, "CF_POSTIZ_HOSTS is empty"),
+    ("CF_POSTIZ_HOSTS", " , ", "CF_POSTIZ_HOSTS is empty"),
+    ("CF_POSTIZ_HOSTS", "https://postiz.test", "without a scheme"),
+    ("CF_TENANTS_ROOT", None, "CF_TENANTS_ROOT is not set"),
+    ("CF_TENANTS_ROOT", "/nonexistent/tenants", "no tenant under"),
+])
+def test_a_wrong_variable_stops_the_start(installed, monkeypatch, name, value, error):
+    monkeypatch.delenv(name) if value is None else monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=error):
+        gate.app_from_env()
+
+
+def test_a_broken_tenant_or_no_platform_places_stops_the_start(installed, places_file):
+    assert gate.app_from_env()
+    config = installed / "demo/tenant.yaml"
+    good = config.read_text(encoding="utf-8")
+    config.write_text("slug: demo\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid tenant config"):
+        gate.app_from_env()
+    config.write_text(good, encoding="utf-8")
+    (installed / "demo").rename(installed / "renamed")
+    with pytest.raises(ValueError, match="differs from directory name"):
+        gate.app_from_env()
+    (installed / "renamed").rename(installed / "demo")
+    places_file.path.unlink()
+    with pytest.raises(Exception, match="no platform baseline"):
+        gate.app_from_env()
+
+
+# --- the probe and the units ------------------------------------------------------------------------------------
+
+@pytest.fixture
+def probe():
+    spec = importlib.util.spec_from_file_location("postiz_gate_probe", UNITS / "probe.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_probe_asks_an_open_route_over_http(hosts, tenant, probe):
+    now = [WED]
+    client = TestClient(gate.create_app(tenants=[tenant], clock=lambda: now[0]))
+
+    class Gate(BaseHTTPRequestHandler):
+        def do_GET(self):
+            answer = client.get(self.path, headers=[(k, v) for k, v in self.headers.items() if k.startswith("X-")])
+            self.send_response(answer.status_code)
+            self.send_header("X-CF-Gate-Code", answer.headers["X-CF-Gate-Code"])
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Gate) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for now[0] in (WED, SABBATH):
+                assert probe.ask(server.server_port, HOST) == ""
+            assert probe.ask(server.server_port, "evil.test") == "status 503, code unknown_host"
+        finally:
+            server.shutdown()
+        port = server.server_port
+    assert "ConnectionRefusedError" in probe.ask(port, HOST)
+
+
+@pytest.mark.parametrize(("answers", "code", "pauses"), [
+    ([""], 0, []), (["down", ""], 0, [60]), (["down", "down"], 1, [60, 0])])
+def test_the_probe_fails_after_two_minutes_in_a_row(probe, monkeypatch, answers, code, pauses):
+    monkeypatch.setenv("CF_GATE_PORT", "8913")
+    monkeypatch.setenv("CF_POSTIZ_HOSTS", f"{HOST}, second.test")
+    slept, asked = [], []
+    monkeypatch.setattr(probe.time, "sleep", slept.append)
+    monkeypatch.setattr(probe, "ask", lambda *args: asked.append(args) or answers[len(asked) - 1])
+    assert probe.main() == code
+    assert (slept, set(asked)) == (pauses, {(8913, HOST)})
+
+
+def unit(name):
+    parser = ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#",))
+    parser.optionxform = str
+    parser.read_string((UNITS / name).read_text(encoding="utf-8"))  # strict: a repeated key is an error
+    return parser
+
+
+def test_user_units():
+    service, health = unit("cf-postiz-gate.service"), unit("cf-postiz-gate-health.service")
+    run = service["Service"]
+    assert "content_factory.api.gate:app_from_env --factory --host 127.0.0.1 --port ${CF_GATE_PORT} " in run["ExecStart"]
+    assert (run["Restart"], service["Unit"]["StartLimitIntervalSec"]) == ("always", "0")
+    assert service["Install"]["WantedBy"] == "default.target"  # multi-user.target does not exist in a user manager
+    # No leading "-": a missing file stops the unit.
+    assert run["EnvironmentFile"] == health["Service"]["EnvironmentFile"] == (
+        "/secure/automation/content-factory/postiz-gate/gate.env")
+    assert health["Unit"]["OnFailure"] == "cf-postiz-gate-alert@%n.service"
+    assert health["Service"]["ExecStart"].endswith("${CF_RELEASE}/deploy/postiz-gate/probe.py")
+    assert unit("cf-postiz-gate-health.timer")["Install"]["WantedBy"] == "timers.target"
+    alert = unit("cf-postiz-gate-alert@.service")
+    assert alert["Unit"]["StartLimitBurst"] == "1" and "EnvironmentFile" not in alert["Service"]
+    for file in UNITS.glob("*.service"):
+        assert not {"User", "Group"} & set(unit(file.name)["Service"]), file.name  # a user manager refuses them

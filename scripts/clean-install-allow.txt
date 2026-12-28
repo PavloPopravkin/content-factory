@@ -38,7 +38,9 @@ factory tests/test_importers.py home/www/server-root/scripts/lib/shabbat.py
 
 # Units, backup and handoff of the author's own server; no block of the clean install reads them.
 factory deploy/yourhelp/*
+factory deploy/postiz-gate/*
 factory ops/*
+factory tests/test_postiz_gate_service.py
 factory tests/test_yourhelp_units.py
 factory tests/test_yourhelp_bootstrap.py
 factory tests/test_yourhelp_handoff.py
