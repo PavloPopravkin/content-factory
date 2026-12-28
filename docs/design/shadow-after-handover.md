@@ -22,9 +22,9 @@
 
 | Вопрос | Решение |
 |---|---|
-| Путь базы | `CFS_YH_FACTORY_DB` в строке крона, дальше `cf shadow match --factory-db`. `daily.sh` сверяет путь с `cf_db` из `.tgcamp-handoff.json`, его же читает legacy (patch `:91`). Не равен или не читается: отказ. |
+| Путь базы | `CFS_YH_FACTORY_DB` в строке крона, дальше `cf shadow match --factory-db`. `daily.sh` сверяет путь с `cf_db` из `.tgcamp-handoff.json`, его же читает legacy (patch `:91`). Не равен, не читается или симлинк: отказ до остановки shadow-фабрики, обновления в эту ночь нет. |
 | Момент передачи | Новый `Store.publisher_for(slot, channel)` читает события `active_publisher_changed` по порядку: `to`, `starts_at`, `next_slot_id` (`storage.py:369-372,446`). Границу считает один предикат, общий с `slot_in_publisher_window`. Последнее событие обязано совпасть с `publisher_handoff` и `active_publisher`, иначе отказ. |
-| Чтение | Источник `mode=ro` без `immutable` (тик пишет), `query_only`, таймаут 2 с, как `health.py:226-232`. Backup API в файл в tmpfs-каталоге снимка, источник закрыть, дальше `Store(copy, read_only=True)`. В каталоге базы ничего не пишем и не удаляем, список sidecar до и после идёт в лог. |
+| Чтение | Источник `mode=ro` без `immutable` (тик пишет), `query_only`, таймаут 2 с, как `health.py:226-232`. Backup API в файл в tmpfs-каталоге снимка, источник закрыть, дальше `Store(copy, read_only=True)`. Новых файлов рядом с базой нет: `-wal` и `-shm`, созданные чтением, убирает штатное закрытие SQLite, сами файлы не удаляем. Работающий писатель свои сохраняет. Список sidecar до и после идёт в лог. |
 | База недоступна | `ValueError`, код 1, файл серии не тронут (запись одна, в конце, `:390`). Режима "сверить только fb и ig" нет. Следующая ночь перекрывает 3 дня (`shadow_evidence.py:26`). |
 | Доставка | Слот в окне фабрики требует доставку рабочей базы: ключ не `!legacy:`, `published`, `has_public_receipt` (`common.py:172`), `chat_id` равен `external_id` канала. День считается по времени плана. Доставка не позже `max_lateness`. |
 | Содержимое | Три стороны. (1) `legacy_content` из сырой строки плана (`:93`). (2) Слот рабочей базы через `for_channel` и `store.media`, тем же кодом, что `:234-235`. (3) Версия в `delivery_key` (`storage.py:1077`) равна версии слота; `revise` после доставки запрещён (`storage.py:1035`). |

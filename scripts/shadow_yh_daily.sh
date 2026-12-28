@@ -3,7 +3,8 @@
 # copies 3 files (read-only `sudo -n cat`), rebuilds only the private shadow DB and checks Postiz = 1 org, 0
 # integrations, 0 posts. It has no publish path.
 #
-#   Shabbat guard (now + whole budget) -> prove the container is the shadow one -> capture, stage and check retention
+#   Shabbat guard (now + whole budget) -> prove the container is the shadow one -> check the pair of the working
+#   database, if one is set -> capture, stage and check retention
 #   -> [guard] stop cfs-factory -> [guard] scripts/shadow_yh_refresh.sh -> [guard] start cfs-factory (one retry)
 #   -> scripts/shadow_yh_verify.py with the shadow Postiz counts -> [guard] match closed Kyiv days -> delete snapshot.
 #
@@ -12,7 +13,9 @@
 #   <fork-dir>   postiz-cf checkout with deploy/compose.shadow.yml
 # CFS_YH_SOURCE overrides the refresh source. Only direct reads of the canonical legacy source count as match evidence.
 # CFS_YH_FACTORY_DB, set after a channel handoff, is the working factory database: the match reads a snapshot of it to
-#   prove the factory's posts. It must equal cf_db in .tgcamp-handoff.json of the legacy source, else no match runs.
+#   prove the factory's posts. It must equal cf_db in .tgcamp-handoff.json of the legacy source, and that file must not
+#   be a symlink. Checked before the capture: when it fails there is no refresh either, the factory keeps running on the
+#   old shadow DB, the match report stays as it was and the run exits 1.
 #
 # Exit: 0 refreshed, verified and reported, or skipped (Shabbat window, or another run is active: nothing touched);
 #       1 a step failed; 2 usage.
@@ -216,7 +219,8 @@ sys.exit(0 if ok else 1)
 # factory_db_paired: no working database is asked for, or it is the one the legacy side handed the channel to.
 factory_db_paired() {
     [[ -n "$factory_db" ]] || return 0
-    run 30 bash -c 'set -o pipefail; sudo -n cat -- "$1" | head -c 4096' _ "$legacy_dir/.tgcamp-handoff.json" \
+    # nofollow: the handoff refuses a symlink here too (O_NOFOLLOW in yourhelp_handoff.configured_root).
+    run 30 sudo -n dd "if=$legacy_dir/.tgcamp-handoff.json" iflag=nofollow bs=4096 count=1 status=none \
         >"$work/pair.out" 2>/dev/null || return 1
     run 30 python3 -I -c "$PAIR_PY" "$work/pair.out" "$factory_db" "$legacy_dir" >/dev/null 2>&1
 }
@@ -354,6 +358,10 @@ refresh_phases() {
         return
     fi
     if [[ "$source_dir" == "$legacy_dir" ]]; then
+        if ! factory_db_paired; then
+            failed+=("match refused: CFS_YH_FACTORY_DB is not cf_db of the handoff configuration")
+            return
+        fi
         prepared=("$work/staged.sqlite3" "$work/import.out")
         retention=(--check "$snap/slots.json" "$db" "${prepared[0]}")
         # Both sets of reads and the staged import share the previous 120-second capture window.
@@ -466,8 +474,6 @@ if (( ! skipped && ! terminated && ${#failed[@]} == 0 )); then
     fi
     if [[ "$source_dir" != "$legacy_dir" ]]; then
         echo "skip: match requires the authoritative YourHelp source"
-    elif ! factory_db_paired; then
-        failed+=("match refused: CFS_YH_FACTORY_DB is not cf_db of the handoff configuration")
     elif ! stateful_ok match 120; then
         failed+=("match blocked: $block")
     else

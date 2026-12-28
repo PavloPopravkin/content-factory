@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -169,15 +170,18 @@ def _public_receipt_url(value: Any, provider: str) -> bool:
     return False
 
 
-def has_public_receipt(fields: Any, provider: str) -> bool:
-    if not isinstance(fields, dict) or fields.get("error"):
-        return False
+def public_ids(fields: dict[str, Any], provider: str) -> Iterator[int | str]:
     keys = {"ig": ("media_id", "id", "story_id", "story_ids"),
             "fb_page": ("post_id", "id", "video_id", "photo_id", "story_id", "story_ids"),
             "tg_channel": ("message_id", "message_ids")}.get(provider, PART_KINDS)
-    ids = (item for key in keys for item in _external_ids(fields.get(key)))
+    return (item for key in keys for item in _external_ids(fields.get(key)))
+
+
+def has_public_receipt(fields: Any, provider: str) -> bool:
+    if not isinstance(fields, dict) or fields.get("error"):
+        return False
     return (any((item > 0 if isinstance(item, int) else re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", item))
-                for item in ids)
+                for item in public_ids(fields, provider))
             or any(_public_receipt_url(fields.get(key), provider) for key in ("url", "permalink")))
 
 

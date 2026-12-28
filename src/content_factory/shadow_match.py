@@ -11,7 +11,7 @@ the factory's own delivery against the same raw row; without it they stay missin
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import fcntl
@@ -29,9 +29,9 @@ from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
 from . import shabbat, shadow_evidence
 from .config import Schedule, Tenant
-from .importers.common import (Report, has_public_receipt, legacy_channel_id, legacy_channels, legacy_slot, read_json,
-                               time_at)
-from .importers.yourhelp import KYIV, PROTECTED_DONOR, read_yourhelp
+from .importers.common import (Report, has_public_receipt, legacy_channel_id, legacy_channels, legacy_slot, public_ids,
+                               read_json, time_at)
+from .importers.yourhelp import KYIV, PROTECTED_DONOR, YourHelpReport, read_yourhelp
 from .models import (IMPORTED_DELIVERY_PREFIX, ActivePublisher, Asset, Delivery, Kind, Model, Slot, State,
                      is_imported_delivery_key)
 from .planner import admit, shabbat_violations
@@ -109,7 +109,6 @@ class Planned:
 @dataclass(frozen=True)
 class Working:
     """The factory's working database as of one snapshot: whose slots are whose, and what the factory sent."""
-    path: Path  # the live file, never opened again
     store: Store
     lateness: timedelta
     owners: dict[str, PublisherHistory]
@@ -210,7 +209,8 @@ def _working_posts(working: Working, planned: dict[tuple[str, str], Planned], si
 
 def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, media_root: Path,
                   working: Working | None
-                  ) -> tuple[dict[str, list[Publication]], list[Mismatch], dict[tuple[str, str], Planned]]:
+                  ) -> tuple[dict[str, list[Publication]], list[Mismatch], dict[tuple[str, str], Planned],
+                             YourHelpReport]:
     # Keep enough history for the policy's own calendar and for min_gap across midnight.
     zone = ZoneInfo(tenant.timezone)
     policy_midnight = datetime.combine(start.astimezone(zone).date(), time.min, tzinfo=zone).astimezone(timezone.utc)
@@ -253,16 +253,16 @@ def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, 
     timeline.sort(key=lambda item: (item[0].at, item[0].slot_id, item[0].channel_id))
 
     expected: dict[str, list[Publication]] = defaultdict(list)
-    mismatches = []
+    # Legacy sent a slot of the factory: a conflict on the slot's plan day, whatever day the receipt carries.
+    sent = {entry.legacy_id: entry.receipts for entry in report.entries}
+    mismatches = [Mismatch(channel_id=channel_id, legacy_id=item.legacy_id, reason="unexpected_legacy_receipt")
+                  for (_, channel_id), item in planned.items()
+                  if item.factory and start <= item.at < end and item.token in sent.get(item.legacy_id, {})]
     history: dict[str, Slot] = {}
     attempts: list[tuple[str, str, datetime]] = []
     for post, slot, assets, factory_id in timeline:
-        if post.at >= start and factory_id is None:
-            if (post.slot_id, post.channel_id) in owned:
-                mismatches.append(Mismatch(channel_id=post.channel_id, legacy_id=post.legacy_id,
-                                           reason="unexpected_legacy_receipt"))
-            else:
-                expected[post.channel_id].append(post)
+        if post.at >= start and factory_id is None and (post.slot_id, post.channel_id) not in owned:
+            expected[post.channel_id].append(post)
         candidate = slot.model_copy(update={"at": post.at})
         if post.at >= start:
             reasons = (shabbat_violations(post.at, tenant, "send", assets)
@@ -299,7 +299,7 @@ def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, 
                     channel_id = token
                 mismatches.append(Mismatch(channel_id=channel_id, legacy_id=legacy_id,
                                            reason="attempt_without_legacy_slot"))
-    return expected, mismatches, planned
+    return expected, mismatches, planned, report
 
 
 def _factory_posts(tenant: Tenant, store: Store, start: datetime, end: datetime,
@@ -403,7 +403,28 @@ def _undelivered(working: Working, tenant: str, slot_id: str, channel_id: str) -
                      "missed_factory_slot" if row["missed"] else "missing_factory_delivery")
 
 
-def _delivered(working: Working, item: Planned, delivery: Delivery) -> tuple[list[str], Compared | None]:
+def _reused_messages(tenant: Tenant, working: Working, planned: dict[tuple[str, str], Planned], report: YourHelpReport
+                     ) -> set[tuple[str, str]]:
+    """Slots and channels whose message another slot claims too, on any day: one message proves one slot."""
+    tokens = {item.token: channel_id for (_, channel_id), item in planned.items()}
+    claimed = [(key, delivery.external_ids.get("chat_id"), delivery.external_ids)
+               for key, delivery in working.deliveries.items()]
+    for legacy_id, receipts in [*((entry.legacy_id, entry.receipts) for entry in report.entries),
+                                *report.orphan_receipts.items()]:
+        claimed.extend(((_slot_id(legacy_id), tokens[token]), None, receipt.fields)  # None: the channel's own chat
+                       for token, receipt in receipts.items() if token in tokens)
+    configs = {channel_id: working.store.channel_config(tenant.slug, channel_id)
+               for channel_id in {key[1] for key, _, _ in claimed}}
+    messages: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    for key, chat, fields in claimed:
+        config = configs[key[1]]
+        for message in public_ids(fields, config["type"]):
+            messages[str(chat or config.get("external_id")), str(message)].add(key)
+    return {key for keys in messages.values() if len(keys) > 1 for key in keys}
+
+
+def _delivered(working: Working, item: Planned, delivery: Delivery, reused: set[tuple[str, str]]
+               ) -> tuple[list[str], Compared | None]:
     """Everything wrong with the delivery of a slot the factory had to send, and the pair once it is confirmed."""
     slot, config = working.slots[delivery.slot_id], working.store.channel_config(delivery.tenant_slug, delivery.channel_id)
     own = slot.for_channel(delivery.channel_id)
@@ -421,6 +442,8 @@ def _delivered(working: Working, item: Planned, delivery: Delivery) -> tuple[lis
         reasons.append("unconfirmed_factory_receipt")
     elif config["type"].startswith("tg") and str(delivery.external_ids.get("chat_id")) != config.get("external_id"):
         reasons.append("factory_chat_mismatch")
+    if (delivery.slot_id, delivery.channel_id) in reused:
+        reasons.append("factory_message_reused")
     if delivery.delivery_key != f"{slot.tenant_slug}:{slot.id}:v{slot.version}:{delivery.channel_id}":
         reasons.append("factory_version_mismatch")
     if slot.at != item.at or not timedelta(0) <= delivery.created_at - item.at <= working.lateness:
@@ -436,10 +459,11 @@ def _delivered(working: Working, item: Planned, delivery: Delivery) -> tuple[lis
                              evidence="operator" if resolved else "factory_delivery")
 
 
-def _factory_owned(tenant: Tenant, working: Working, planned: dict[tuple[str, str], Planned], start: datetime,
-                   end: datetime) -> tuple[list[Mismatch], list[Compared], str | None]:
+def _factory_owned(tenant: Tenant, working: Working, planned: dict[tuple[str, str], Planned], report: YourHelpReport,
+                   start: datetime, end: datetime) -> tuple[list[Mismatch], list[Compared], str | None]:
     """Prove the day's factory slots by deliveries, then account for every other factory delivery of the day."""
     mismatches, compared, judged = [], [], False
+    reused = _reused_messages(tenant, working, planned, report)
     for (slot_id, channel_id), item in sorted(planned.items(), key=lambda pair: (pair[1].at, pair[0])):
         if not item.factory or not start <= item.at < end:
             continue
@@ -452,7 +476,7 @@ def _factory_owned(tenant: Tenant, working: Working, planned: dict[tuple[str, st
             reasons = [reason]
         else:
             factory_id = slot_id
-            reasons, pair = _delivered(working, item, delivery)
+            reasons, pair = _delivered(working, item, delivery, reused)
             if pair is not None:
                 compared.append(pair)
         mismatches.extend(Mismatch(channel_id=channel_id, legacy_id=item.legacy_id, factory_id=factory_id, reason=reason)
@@ -476,7 +500,7 @@ def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture:
                  working: Working | None) -> DayMatch:
     start = datetime.combine(day, time.min, tzinfo=KYIV).astimezone(timezone.utc)
     end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=KYIV).astimezone(timezone.utc)
-    expected, mismatches, planned = _legacy_posts(tenant, source, start, end, Path(capture.media_root), working)
+    expected, mismatches, planned, report = _legacy_posts(tenant, source, start, end, Path(capture.media_root), working)
     visible_orphans = {(m.legacy_id, m.channel_id) for m in mismatches if m.reason == "receipt_without_legacy_slot"}
     mismatches.extend(Mismatch(channel_id=channel, legacy_id=legacy, reason="receipt_without_legacy_slot")
                       for legacy, channel, orphan_day in capture.orphans
@@ -492,7 +516,7 @@ def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture:
                                      text_sha256=text, media_sha256=media))
     ownership = None
     if working:
-        found, proven, ownership = _factory_owned(tenant, working, planned, start, end)
+        found, proven, ownership = _factory_owned(tenant, working, planned, report, start, end)
         mismatches.extend(found)
         compared.extend(proven)
     return DayMatch(day=day, matched=not mismatches, mismatches=mismatches, captured_at=capture.time(),
@@ -500,27 +524,36 @@ def _compare_day(tenant: Tenant, day: date, source: Path, store: Store, capture:
                     ownership_sha256=ownership)
 
 
-def _sidecars(db: Path) -> str:
-    return ",".join(suffix for suffix in SIDECARS if db.with_name(db.name + suffix).exists()) or "none"
+def _sidecars(db: Path) -> list[str]:
+    return [suffix for suffix in SIDECARS if db.with_name(db.name + suffix).exists()]
 
 
 def _backup(live: Path, copy: Path) -> None:
     before = _sidecars(live)
-    # No immutable: the tick may write now, and an immutable reader ignores the WAL.
-    with (closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True, timeout=2)) as source,
-          closing(sqlite3.connect(copy)) as target):
-        source.execute("PRAGMA query_only=ON")
-        # Take the read lock here, under the timeout: backup() itself retries a busy database without end.
-        source.execute("BEGIN")
-        source.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        source.backup(target)
-    log.info("factory database sidecars before=%s after=%s", before, _sidecars(live))
+    try:
+        # No immutable: the tick may write now, and an immutable reader ignores the WAL.
+        with (closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True, timeout=2)) as source,
+              closing(sqlite3.connect(copy)) as target):
+            source.execute("PRAGMA query_only=ON")
+            # Take the read lock here, under the timeout: backup() itself retries a busy database without end.
+            source.execute("BEGIN")
+            source.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            source.backup(target)
+    finally:
+        if set(_sidecars(live)) - set(before):
+            # A read-only connection cannot remove the WAL files SQLite created for it; the last regular close does.
+            # While a writer is connected this close is not the last one, and SQLite keeps the files for the writer.
+            with (suppress(sqlite3.Error),
+                  closing(sqlite3.connect(live.as_uri() + "?mode=rw", uri=True, timeout=0)) as last):
+                last.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    log.info("factory database sidecars before=%s after=%s", ",".join(before) or "none",
+             ",".join(_sidecars(live)) or "none")
 
 
 @contextmanager
 def _open_working(tenant: Tenant, live: Path, shadow: Path, folder: Path) -> Iterator[Working]:
-    """The working database copied beside the snapshot; nothing is written or removed beside the live file."""
-    live, folder = live.resolve(), folder.resolve()
+    """The working database copied beside the snapshot; the read leaves no new file beside the live one."""
+    folder = folder.resolve()
     if not live.is_file():
         raise ValueError("factory database file does not exist")
     if live.samefile(shadow):
@@ -543,15 +576,36 @@ def _open_working(tenant: Tenant, live: Path, shadow: Path, folder: Path) -> Ite
                     raise ValueError("tenant is not registered in the factory database")
                 schedule = Schedule.model_validate(json.loads(row["config"])["schedule"])
                 owners = {channel.id: store.publisher_history(tenant.slug, channel.id) for channel in tenant.channels}
+                for channel_id, history in owners.items():
+                    # Every YourHelp channel began with legacy: without that handoff no boundary tells whose a slot was.
+                    if history.origin != ActivePublisher.LEGACY_YOURHELP:
+                        raise ValueError(f"channel {channel_id} has no recorded handoff from legacy")
                 deliveries = {(item.slot_id, item.channel_id): item for item in store.deliveries(tenant.slug)
                               if not is_imported_delivery_key(item.delivery_key)}
                 slots = {slot_id: store.get_slot(tenant.slug, slot_id) for slot_id, _ in deliveries}
             except (sqlite3.Error, LookupError, TypeError) as exc:
                 raise ValueError("cannot read the factory database") from exc
-            yield Working(live, store, timedelta(minutes=schedule.max_lateness_minutes), owners, deliveries, slots)
+            yield Working(store, timedelta(minutes=schedule.max_lateness_minutes), owners, deliveries, slots)
     finally:
         for suffix in ("", *SIDECARS):
             copy.with_name(copy.name + suffix).unlink(missing_ok=True)
+
+
+def _lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
+def _check_output(path: Path, source: Path, shadow: Path, live: Path | None) -> None:
+    """Runs before the working database is opened: a refused run must not make SQLite create files beside it."""
+    protected = snapshot_paths(source)
+    for db in [shadow] + ([live] if live else []):
+        protected.extend(db.with_name(db.name + suffix) for suffix in ("", *SIDECARS, ".lock", ".refresh.lock"))
+    for output in (path, _lock_path(path)):
+        if any(output.resolve() == item.resolve() or
+               (output.exists() and item.exists() and output.samefile(item)) for item in protected):
+            raise ValueError("match output overlaps the database or snapshot")
+    if live and path.parent == live.parent:
+        raise ValueError("match output is in the directory of the factory database")
 
 
 def match_days(tenant: Tenant, day: date | None, source: Path, db: Path, path: Path,
@@ -571,8 +625,9 @@ def match_days(tenant: Tenant, day: date | None, source: Path, db: Path, path: P
                     raise ValueError("requested Kyiv day had not closed when the snapshot was captured")
                 raise ValueError("YourHelp capture does not cover the requested Kyiv day")
             capture.verify(source)
-            with (nullcontext() if factory_db is None
-                  else _open_working(tenant, factory_db, db, source.parent)) as working:
+            path, live = path.resolve(), factory_db.resolve() if factory_db else None
+            _check_output(path, source, store.path, live)
+            with nullcontext() if live is None else _open_working(tenant, live, db, source.parent) as working:
                 return _record_days(tenant, day, days, source, store, path, capture, working)
     except sqlite3.Error as exc:
         raise ValueError("cannot read the shadow database") from exc
@@ -580,17 +635,7 @@ def match_days(tenant: Tenant, day: date | None, source: Path, db: Path, path: P
 
 def _record_days(tenant: Tenant, day: date | None, days: list[date], source: Path, store: Store, path: Path,
                  capture: Capture, working: Working | None) -> list[DayMatch]:
-    path = path.resolve()
-    lock_path = path.with_name(path.name + ".lock")
-    protected = snapshot_paths(source)
-    for db in [store.path] + ([working.path] if working else []):
-        protected.extend(db.with_name(db.name + suffix) for suffix in ("", *SIDECARS, ".lock", ".refresh.lock"))
-    for output in (path, lock_path):
-        if any(output.resolve() == item.resolve() or
-               (output.exists() and item.exists() and output.samefile(item)) for item in protected):
-            raise ValueError("match output overlaps the database or snapshot")
-
-    with lock_path.open("a") as lock:
+    with _lock_path(path).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             before = path.read_bytes()

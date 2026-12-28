@@ -72,10 +72,9 @@ PY
 echo "$*" >>"$CTL/sudo.log"
 if [[ -f "$CTL/read_sleep" && "$*" == *"$(cat "$CTL/read_sleep")"* ]]; then touch "$CTL/read_started"; sleep 3; fi
 [[ "$*" == *"$CTL_FAIL_READ"* && -n "${CTL_FAIL_READ:-}" ]] && exit 1
-if [[ "$3" == /root/compute/yourhelp-autopost/* ]]; then
-    exec "$1" "$2" "${CTL%/ctl}/src/${3##*/}"
-fi
-exec "$@"
+legacy=/root/compute/yourhelp-autopost
+src=${CTL%/ctl}/src
+exec "${@//"$legacy"/$src}"
 SH
     cat >"$T/bin/docker" <<'SH'
 #!/usr/bin/env bash
@@ -398,7 +397,15 @@ CFS_YH_FACTORY_DB=$FACTORY daily; rc=$?
 ok "another path: exit 1" test "$rc" = 1
 ok "another path: the fixed reason" has "$T/log" "match refused: CFS_YH_FACTORY_DB is not cf_db of the handoff configuration"
 ok "another path: no match ran" test ! -e "$CTL/cli.log"
+ok "another path: the factory was never stopped" lacks "$CTL/docker.log" " stop "
+ok "another path: the old DB stays" test "$(cat "$T/state/factory-db/shadow.sqlite3")" = old
 ok "another path: no path in the log" bash -c "! grep -qE 'elsewhere|$FACTORY' '$T/log'"
+teardown
+setup; printf '{"cf_db":"%s","legacy_root":"/root/compute/yourhelp-autopost"}\n' "$FACTORY" >"$T/src/pair.json"
+ln -s pair.json "$T/src/.tgcamp-handoff.json"
+CFS_YH_FACTORY_DB=$FACTORY daily; rc=$?
+ok "symlinked configuration: exit 1, no match" bash -c "[[ $rc == 1 && ! -e '$CTL/cli.log' ]]"
+ok "symlinked configuration: the factory was never stopped" lacks "$CTL/docker.log" " stop "
 teardown
 setup
 CFS_YH_FACTORY_DB=$FACTORY daily; rc=$?

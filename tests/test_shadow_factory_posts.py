@@ -8,6 +8,7 @@ import sqlite3
 import pytest
 import yaml
 
+from content_factory import shadow_match
 from content_factory.config import load_tenant
 from content_factory.importers.common import process_report
 from content_factory.importers.yourhelp import read_yourhelp
@@ -72,10 +73,12 @@ def hand_over(db, legacy_id, *, to="factory", held=()):
             "unmatched_slots": [], "expected": owner})
 
 
-def deliver(db, slot_id, *, state="published", late=timedelta(minutes=1), chat=CHAT):
+def deliver(db, slot_id, *, state="published", late=timedelta(minutes=1), chat=CHAT, messages=None):
     with Store(db) as store, store.db:
         slot = store.get_slot("yourhelp", slot_id)
-        ids = {"chat_id": chat, "message_ids": ["7"]} if state == "published" else {}
+        if messages is None:  # Telegram never gives two posts of a chat the same ID
+            messages = [str(100 + store.db.execute("SELECT COUNT(*) FROM delivery").fetchone()[0])]
+        ids = {"chat_id": chat, "message_ids": messages} if state == "published" else {}
         store._insert_delivery(Delivery(
             tenant_slug="yourhelp", slot_id=slot.id, channel_id=TG, external_ids=ids, created_at=slot.at + late,
             delivery_key=f"yourhelp:{slot.id}:v{slot.version}:{TG}"))
@@ -98,6 +101,10 @@ def compare(handed, db, day=DAY):
 
 def reasons(report):
     return [(row.get("legacy_id"), row["reason"]) for row in report["mismatches"]]
+
+
+def files(folder):
+    return {path.name: sha256(path.read_bytes()).hexdigest() for path in folder.iterdir() if path.is_file()}
 
 
 def test_published_factory_posts_match_and_extend_the_streak(handed):
@@ -164,6 +171,33 @@ def test_a_legacy_receipt_on_a_factory_slot_is_a_mismatch(handed, delivered):
         deliver(db, _slot_id("p1"))
     assert reasons(compare(handed, db)) == [("p1", "unexpected_legacy_receipt")] + (
         [] if delivered else [("p1", "missing_factory_delivery")])
+
+
+@pytest.mark.parametrize("sent", ["2026-12-10T00:01", "2026-12-08T23:00"])
+def test_a_legacy_receipt_of_another_day_reddens_the_plan_day_of_the_slot(handed, sent):
+    db = prepare(handed, [camp("p1", "2026-12-09T18:00")], state={"p1": receipt(sent)})
+    hand_over(db, "p1")
+    deliver(db, _slot_id("p1"))
+    assert reasons(compare(handed, db, DAY - timedelta(days=1))) == [("p1", "unexpected_legacy_receipt")]
+    assert compare(handed, db, date.fromisoformat(sent[:10]))["matched"]
+
+
+def test_one_message_cannot_prove_two_factory_slots(handed):
+    db = prepare(handed, [camp("p1", "2026-12-09T18:00"), camp("p2")])
+    hand_over(db, "p1")
+    deliver(db, _slot_id("p1"), messages=["7", "8"])
+    deliver(db, _slot_id("p2"), messages=["8"])
+    for legacy_id, day in (("p1", DAY - timedelta(days=1)), ("p2", DAY)):
+        assert reasons(compare(handed, db, day)) == [(legacy_id, "factory_message_reused")]
+
+
+@pytest.mark.parametrize("in_plan", [True, False])
+def test_a_message_of_legacy_cannot_prove_a_factory_slot(handed, in_plan):
+    sent = "2026-12-09T18:00"
+    db = prepare(handed, [camp("p1", sent)] * in_plan + [camp("p2")], state={"p1": receipt(sent)})
+    hand_over(db, "p2")
+    deliver(db, _slot_id("p2"), messages=["5"])
+    assert reasons(compare(handed, db)) == [("p2", "factory_message_reused")]
 
 
 @pytest.mark.parametrize("sent_by_legacy", [False, True])
@@ -318,11 +352,32 @@ def test_an_unusable_working_database_refuses_without_a_write(handed, fault):
             "lost event": "DELETE FROM event_log WHERE event='active_publisher_changed'",
             "bare event": "UPDATE event_log SET details=json_remove(details,'$.starts_at') "
                           "WHERE event='active_publisher_changed'"}[fault])
+    beside = files(db.parent)
     result = invoke(handed, DAY, "--factory-db", str(db))
     assert result.exit_code == 1 and "Error: " in result.output, (result.output, result.exception)
-    assert state.read_bytes() == before
+    assert state.read_bytes() == before and files(db.parent) == beside
     assert not list(handed[2].parent.glob("factory-*"))
-    assert fault != "absent" or not db.exists()
+
+
+@pytest.mark.parametrize("channel", [TG, "yourhelp-fb"])
+def test_a_factory_owner_without_a_recorded_handoff_is_refused(handed, channel):
+    db = prepare(handed, [camp("p1")])
+    change(db, f"UPDATE channel SET active_publisher='factory' WHERE id='{channel}'")
+    deliver(db, _slot_id("p1"))
+    result = invoke(handed, DAY, "--factory-db", str(db))
+    assert result.exit_code == 1 and f"channel {channel} has no recorded handoff from legacy" in result.output
+    assert not handed[1].with_suffix(".match.json").exists()
+
+
+def test_a_journal_that_lost_its_first_handoff_is_refused(handed):
+    db = prepare(handed, [camp("p1"), camp("p2", EVENING)], state={"p2": receipt(EVENING)})
+    hand_over(db, "p1")
+    deliver(db, _slot_id("p1"))
+    hand_over(db, "p2", to="legacy_yourhelp")
+    assert compare(handed, db)["matched"]
+    change(db, "DELETE FROM event_log WHERE event='active_publisher_changed' AND json_extract(details,'$.to')='factory'")
+    result = invoke(handed, DAY, "--factory-db", str(db))
+    assert result.exit_code == 1 and f"channel {TG} has no recorded handoff from legacy" in result.output
 
 
 def test_a_working_database_without_a_handoff_keeps_the_report_bytes(handed):
@@ -353,12 +408,47 @@ def test_the_working_database_is_only_read_while_a_writer_is_active(handed):
         writer.rollback()
 
 
-def test_the_report_cannot_overwrite_the_working_database(handed):
+def test_the_read_leaves_no_new_files_beside_an_idle_working_database(handed):
     db = prepare(handed, [camp("p1")])
-    before = db.read_bytes()
-    result = invoke(handed, DAY, "--factory-db", str(db), "--state", str(db))
-    assert result.exit_code == 1 and "overlaps" in result.output
-    assert db.read_bytes() == before
+    hand_over(db, "p1")
+    deliver(db, _slot_id("p1"))
+    before = files(db.parent)
+    assert compare(handed, db)["matched"]
+    assert files(db.parent) == before
+
+
+def test_a_writer_that_connects_during_the_read_keeps_its_files(handed, monkeypatch):
+    db = prepare(handed, [camp("p1")])
+    hand_over(db, "p1")
+    deliver(db, _slot_id("p1"))
+    sidecars, writers = shadow_match._sidecars, []
+
+    def list_then_connect(path):
+        found = sidecars(path)
+        if not writers:
+            writers.append(sqlite3.connect(db))
+            writers[0].execute("UPDATE slot SET caption=caption")
+            writers[0].commit()
+        return found
+
+    monkeypatch.setattr(shadow_match, "_sidecars", list_then_connect)
+    assert compare(handed, db)["matched"]
+    with closing(writers[0]) as writer:
+        assert sidecars(db) == ["-wal", "-shm"]
+        writer.execute("UPDATE slot SET caption='written after the read'")
+        writer.commit()
+    with Store(db) as store:
+        assert store.get_slot("yourhelp", _slot_id("p1")).caption == "written after the read"
+
+
+@pytest.mark.parametrize(("name", "message"), [
+    ("factory.sqlite3", "overlaps"), ("factory.sqlite3-wal", "overlaps"), ("report.json", "is in the directory")])
+def test_a_report_beside_the_working_database_is_refused_before_it_is_opened(handed, name, message):
+    db = prepare(handed, [camp("p1")])
+    before = files(db.parent)
+    result = invoke(handed, DAY, "--factory-db", str(db), "--state", str(db.with_name(name)))
+    assert result.exit_code == 1 and message in result.output
+    assert files(db.parent) == before
 
 
 def test_a_factory_post_is_judged_by_the_platform_shabbat(handed):

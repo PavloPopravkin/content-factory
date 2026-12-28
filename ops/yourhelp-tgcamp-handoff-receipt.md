@@ -418,7 +418,7 @@ cf --db "$CF_DB" publisher-handoff --legacy-root /root/compute/yourhelp-autopost
 - Пост фабрики совпал: в `compared` есть строка с `evidence: factory_delivery`.
 - Любая причина у tgcamp это настоящее расхождение. `missing_factory_delivery`: пост не вышел, это авария.
 - `unconfirmed_factory_receipt`: открыть канал, закрыть доставку через `cf delivery-resolve`, затем `shadow match --day` с сохранённым комплектом и `--factory-db`. В отчёте будет `evidence: operator`.
-- `match refused: ...`: переменная и `cf_db` расходятся. `match (exit 1)`: рабочая база не читается или журнал передач в ней противоречив. Отчёт в обоих случаях прежний.
+- `match refused: ...`: переменная и `cf_db` расходятся или конфиг не обычный файл. Shadow в эту ночь не обновлён, фабрика не останавливалась. `match (exit 1)`: рабочая база не читается или журнал передач в ней противоречив. Отчёт в обоих случаях прежний.
 - После отката переменную не убирать: посты между передачей и откатом доказывает только рабочая база.
 
 Без переменной сверка рабочую базу не видит. Проверено 24.12 на выдуманных данных: патченый legacy прошёл слот, который отправила фабрика, затем отработал `shadow match`. Тест `test_a_telegram_slot_sent_by_the_factory_reads_as_a_missing_legacy_receipt`.

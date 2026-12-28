@@ -41,11 +41,14 @@ class PublisherHistory:
     current: ActivePublisher
     events: tuple[dict[str, Any], ...]
 
+    @property
+    def origin(self) -> ActivePublisher:
+        """Who had the channel before the first recorded handoff."""
+        return ActivePublisher(self.events[0]["from"]) if self.events else self.current
+
     def publisher_for(self, slot_id: str, at: datetime) -> ActivePublisher:
         """Who had to send this slot, also after later handoffs."""
-        if not self.events:
-            return self.current
-        owner = ActivePublisher(self.events[0]["from"])
+        owner = self.origin
         for event in self.events:
             # Boundaries only grow. A held slot stays with the side that had it; at a rollback that includes sent ones.
             if (slot_id in event["held"]

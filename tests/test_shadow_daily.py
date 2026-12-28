@@ -63,6 +63,8 @@ def setup(tmp_path: Path, *, shabbat_rc: int = 1, counts: str = "1|0|0", fail: s
         f'  cat "{clock}"\nelse\n  exec /bin/date "$@"\nfi\n')
     (bin_dir / "sudo").write_text(
         f'#!/bin/sh\necho "sudo $*" >>"{log}"\n[ "$1" = -n ] && shift\n'
+        f'case "$2" in if=/root/compute/yourhelp-autopost/*)\n'
+        f'  file="if={tmp_path}/source/${{2##*/}}"; shift 2; exec dd "$file" "$@";;\nesac\n'
         f'case "$3" in /root/compute/yourhelp-autopost/*)\n'
         f'  cat "{tmp_path}/source/${{3##*/}}" || exit $?\n'
         f'  if [ "${{3##*/}}" = posted.jsonl ] && [ -f "{clock}.after" ]; then\n'
@@ -152,35 +154,41 @@ def working_db(env: dict) -> Path:
     return db
 
 
-def test_a_paired_working_database_is_passed_to_the_match_and_only_its_sidecars_are_logged(tmp_path):
+def test_a_paired_working_database_is_passed_to_the_match_and_gets_no_new_files(tmp_path):
     env = setup(tmp_path)
     assert run(env).returncode == 0
     report = env["match"].read_bytes()
     db = working_db(env)
     (env["source"] / ".tgcamp-handoff.json").write_text(json.dumps({"cf_db": str(db), "legacy_root": LEGACY_ROOT}))
-    before = db.read_bytes()
+    before = {path.name: path.read_bytes() for path in db.parent.iterdir()}
     done = run(env, factory_db=db)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "factory database sidecars before=none after=" in done.stdout
+    assert "factory database sidecars before=none after=none\n" in done.stdout
     assert done.stdout.count("match day=") == 3 and str(db) not in done.stdout + done.stderr
-    assert db.read_bytes() == before and env["match"].read_bytes() == report
-    assert f"sudo -n cat -- {LEGACY_ROOT}/.tgcamp-handoff.json" in calls(env)
+    assert {path.name: path.read_bytes() for path in db.parent.iterdir()} == before
+    assert env["match"].read_bytes() == report
+    assert f"sudo -n dd if={LEGACY_ROOT}/.tgcamp-handoff.json iflag=nofollow bs=4096 count=1 status=none" in calls(env)
 
 
-@pytest.mark.parametrize("fault", ["path", "root", "extra key", "broken", "absent", "relative"])
-def test_a_working_database_outside_the_handoff_pair_refuses_the_match(tmp_path, fault):
+@pytest.mark.parametrize("fault", ["path", "root", "extra key", "broken", "absent", "relative", "symlink"])
+def test_a_working_database_outside_the_handoff_pair_refuses_the_match_before_the_stop(tmp_path, fault):
     env = setup(tmp_path)
     assert run(env).returncode == 0
-    report = env["match"].read_bytes()
+    report, shadow = env["match"].read_bytes(), (env["db"].stat().st_ino, env["db"].read_bytes())
     db = "factory.sqlite3" if fault == "relative" else working_db(env)
     pair = {"cf_db": str(db), "legacy_root": LEGACY_ROOT} | {
         "path": {"cf_db": f"{db}.other"}, "root": {"legacy_root": "/elsewhere"}, "extra key": {"more": 1}}.get(fault, {})
+    config = env["source"] / ".tgcamp-handoff.json"
+    if fault == "symlink":
+        config.symlink_to("pair.json")  # a valid pair behind it
     if fault != "absent":
-        (env["source"] / ".tgcamp-handoff.json").write_text("{" if fault == "broken" else json.dumps(pair))
+        config.write_text("{" if fault == "broken" else json.dumps(pair))
     done = run(env, factory_db=db)
     assert done.returncode == 1 and "match day=" not in done.stdout
     assert "match refused: CFS_YH_FACTORY_DB is not cf_db of the handoff configuration" in done.stderr
     assert "match refused" in env["notify"].read_text()
+    assert "Service: not touched" in done.stderr and sum(" stop " in line for line in calls(env)) == 1
+    assert (env["db"].stat().st_ino, env["db"].read_bytes()) == shadow
     assert str(db) not in done.stdout + done.stderr and env["match"].read_bytes() == report
 
 
