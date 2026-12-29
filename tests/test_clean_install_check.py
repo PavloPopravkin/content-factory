@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 
 import pytest
@@ -881,10 +882,10 @@ def test_usage_needs_the_fork_source():
 class Host:
     """A fake host for host_problem: stubs of the tools in one directory that is also the blocks' PATH."""
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, sock_dir):
         self.dir = tmp_path / "host"
         self.bin = self.dir / "bin"
-        self.sock_path = self.dir / "d.sock"
+        self.sock_path = sock_dir / "d.sock"
         self.system_python = self.dir / "system-python"
         self.uname = ("Linux", "x86_64")
         self.bin.mkdir(parents=True)
@@ -928,9 +929,11 @@ esac""")
 
 @pytest.fixture
 def host(tmp_path):
-    fake = Host(tmp_path)
-    yield fake
-    fake.close()
+    # An AF_UNIX path holds about 107 bytes; tmp_path and TMPDIR of an xdist worker can be longer, /tmp is not.
+    with tempfile.TemporaryDirectory(prefix="cf-sock-", dir="/tmp") as sock_dir:
+        fake = Host(tmp_path, Path(sock_dir))
+        yield fake
+        fake.close()
 
 
 def test_a_host_with_everything_has_no_problem(host):

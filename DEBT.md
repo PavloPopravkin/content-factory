@@ -1,5 +1,15 @@
 # DEBT - Content Factory
 
+## Путь Unix-сокета в проверке чистой установки
+- Под xdist длинный `tmp_path` ломал фикстуру `host` с `AF_UNIX path too long`. Это общий отказ фикстуры, зависящий от пути.
+- Сокет создаётся в отдельном коротком временном каталоге. Блок проверки по-прежнему получает настоящий сокет.
+- Затронутые тесты в `tests/test_clean_install_check.py`:
+  - `test_a_host_with_everything_has_no_problem`
+  - `test_the_preflight_names_the_missing_tool`
+  - `test_the_preflight_names_the_platform`
+  - `test_the_preflight_names_the_docker_problem`
+  - `test_the_preflight_names_python_bubblewrap_and_tzdata`
+
 ## 🟡 Сверка после передачи: три остатка ревью Sol (28.12.2026)
 - Сверка упала во время снимка рабочей базы: рядом остаются `-wal` и `-shm`. Их уберёт следующий тик, когда закроет базу.
 - Тик упал после записи: сверка при закрытии переносит WAL в базу. Данные те же, это сделал бы и следующий тик.
