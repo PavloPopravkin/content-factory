@@ -2,11 +2,17 @@
 user units. The route table itself is tests/test_postiz_gate.py."""
 from configparser import ConfigParser
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
+import os
 from pathlib import Path
 import shutil
+import socket
+import subprocess
+import sys
 import threading
+import time
 
 from fastapi.testclient import TestClient
 import pytest
@@ -72,6 +78,101 @@ def test_the_edges_of_the_window_and_a_lost_places_file(both, places_file):
     assert both(question(), WED).headers["X-CF-Gate-Code"] == "shabbat_unknown"
 
 
+# --- the log of refusals ----------------------------------------------------------------------------------------
+
+def gate_lines(text):
+    return [line.removeprefix("postiz gate: ") for line in text if line.startswith("postiz gate: ")]
+
+
+@pytest.mark.parametrize(("headers", "line"), [
+    (question("POST", "/api/posts"), "refused shabbat_window POST /api/posts"),
+    (question("DELETE", "/api/mcp/pk_secret?key=secret"), "refused shabbat_window DELETE /api/mcp"),
+    (question(uri="/launches?org=secret"), "refused shabbat_window GET /launches"),
+    (question("POST", "/mcp/pk_secret?key=secret"), "refused route_unlisted POST /mcp"),  # one line, not two
+    (question(uri="/" + "a" * 5000), "refused route_unlisted GET /" + "a" * 95),
+    (question(uri="/uploads/../secret"), "refused bad_path"),
+    (question("secret"), "refused bad_method"),
+    (question(host="secret.test"), "refused unknown_host"),
+    (question(uri="/secret")[1:], "refused bad_headers"),
+])
+def test_a_refusal_is_one_line_without_a_secret(hosts, tenant, caplog, headers, line):
+    client = TestClient(gate.create_app(tenants=[tenant], clock=lambda: SABBATH))
+    assert client.get("/policy/gate", headers=headers).status_code == 503
+    assert gate_lines(caplog.messages) == [line]
+    assert "secret" not in caplog.text
+
+
+def test_an_unknown_window_is_in_the_log_and_a_pass_is_not(hosts, tenant, places_file, caplog):
+    now = [WED]
+    client = TestClient(gate.create_app(tenants=[tenant], clock=lambda: now[0]))
+    assert client.get("/policy/gate", headers=question("POST", "/api/posts")).status_code == 204
+    now[0] = SABBATH
+    assert client.get("/policy/gate", headers=question()).status_code == 204
+    assert gate_lines(caplog.messages) == []
+    places_file.path.unlink()
+    assert client.get("/policy/gate", headers=question()).status_code == 503
+    assert gate_lines(caplog.messages) == ["refused shabbat_unknown GET /launches"]
+
+
+def test_a_flood_of_refusals_does_not_fill_the_log(hosts, tenant, caplog):
+    client = TestClient(gate.create_app(tenants=[tenant], clock=lambda: SABBATH))
+    for _ in range(200):
+        assert client.get("/policy/gate", headers=question("POST", "/api/posts")).status_code == 503
+    assert 30 < len(gate_lines(caplog.messages)) < 100  # the 200 may fall into two minutes
+
+
+def test_a_flood_of_one_code_is_counted_and_hides_no_other(caplog):
+    now = [30.0]
+    write = gate.limited_refusals(lambda: now[0])
+    for _ in range(1000):
+        write("bad_path", "")
+    write("shabbat_unknown", "GET /launches")
+    assert gate_lines(caplog.messages) == ["refused bad_path"] * 30 + [
+        "refused bad_path: over 30 in a minute, the rest are counted", "refused shabbat_unknown GET /launches"]
+    caplog.clear()
+    now[0] = 60.0
+    write("bad_path", "")
+    write("shabbat_unknown", "GET /launches")
+    assert gate_lines(caplog.messages) == [
+        "refused bad_path: 970 more were not written", "refused bad_path", "refused shabbat_unknown GET /launches"]
+
+
+def test_a_refusal_reaches_the_journal_from_the_command_of_the_unit(installed, places_file):
+    """uvicorn sets up logging itself, so the real command runs here; systemd sends both of its streams to the journal."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    _, command = unit("cf-postiz-gate.service")["Service"]["ExecStart"].split("${CF_RELEASE}/venv/bin/uvicorn ")
+    arguments = command.replace("${CF_GATE_PORT}", str(port)).split()
+
+    def ask(headers):
+        connection = HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.request("GET", "/policy/gate", headers=dict(headers))
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
+    process = subprocess.Popen([sys.executable, "-m", "uvicorn", *arguments], cwd="/", text=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, env=os.environ | {"PYTHONPATH": str(ROOT / "src")})
+    try:
+        for _ in range(300):
+            try:
+                assert ask(question()) == 204
+                break
+            except ConnectionRefusedError:
+                assert process.poll() is None, process.stdout.read()
+                time.sleep(0.1)
+        assert ask(question(uri="/uploads/../pk_secret")) == 503
+        places_file.path.unlink()  # refused whatever the day of this run
+        assert ask(question("POST", "/api/mcp/pk_secret?key=secret")) == 503
+    finally:
+        process.terminate()
+        output, _ = process.communicate(timeout=30)
+    assert gate_lines(output.splitlines()) == ["refused bad_path", "refused shabbat_unknown POST /api/mcp"], output
+    assert "secret" not in output
+
+
 # --- the start and the routes -----------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -131,6 +232,28 @@ def test_a_broken_tenant_or_no_platform_places_stops_the_start(installed, places
     places_file.path.unlink()
     with pytest.raises(Exception, match="no platform baseline"):
         gate.app_from_env()
+
+
+@pytest.mark.parametrize(("good", "wrong", "reason"), [
+    ("lon: 30.5234", "lon: -87.6298", "tz Europe/Kyiv does not fit longitude -87.6298"),
+    ("lat: 50.4501", "lat: 89.9", "no sunset at"),
+])
+def test_places_that_only_the_config_accepts_stop_the_start(installed, monkeypatch, good, wrong, reason):
+    """The gate used to start and then answered 503 to every request."""
+    monkeypatch.setattr(gate, "_now", lambda: WED)
+    config = installed / "demo/tenant.yaml"
+    text = config.read_text(encoding="utf-8")
+    assert good in text
+    config.write_text(text.replace(good, wrong, 1), encoding="utf-8")
+    assert gate.load_tenants(installed)
+    with pytest.raises(ValueError, match=f"would be refused: shabbat_unknown, {reason}"):
+        gate.app_from_env()
+
+
+def test_the_gate_starts_inside_the_window(installed, monkeypatch):
+    monkeypatch.setattr(gate, "_now", lambda: SABBATH)
+    assert not shabbat_check(SABBATH).allowed
+    assert gate.app_from_env()
 
 
 def test_a_tenant_directory_without_its_file_stops_the_start(installed, monkeypatch):
@@ -210,8 +333,9 @@ def test_user_units():
     assert (run["Restart"], service["Unit"]["StartLimitIntervalSec"]) == ("always", "0")
     assert service["Install"]["WantedBy"] == "default.target"  # multi-user.target does not exist in a user manager
     # No leading "-": a missing file stops the unit.
-    assert run["EnvironmentFile"] == health["Service"]["EnvironmentFile"] == (
-        "/secure/automation/content-factory/postiz-gate/gate.env")
+    assert run["EnvironmentFile"] == health["Service"]["EnvironmentFile"] == "%h/.local/share/cf-postiz-gate/gate.env"
+    assert "ExecStartPre" not in run  # nothing waits for a volume that a person opens after a boot
+    assert not [file.name for file in UNITS.iterdir() if file.is_file() and "/secure" in file.read_text(encoding="utf-8")]
     assert health["Unit"]["OnFailure"] == "cf-postiz-gate-alert@%n.service"
     assert health["Service"]["ExecStart"].endswith("${CF_RELEASE}/deploy/postiz-gate/probe.py")
     assert unit("cf-postiz-gate-health.timer")["Install"]["WantedBy"] == "timers.target"

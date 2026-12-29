@@ -8,7 +8,7 @@
 Код: `src/content_factory/api/policy.py`, `admission.py`, `guard_journal.py`, миграции `005_policy_admit.sql` и
 `012_guard_contract.sql`. Тесты `tests/test_policy_api.py`, `tests/test_guard_contract.py` и `tests/test_policy_automation.py`.
 Шлюз OPS-3: `src/content_factory/postiz_gate.py`, тесты `tests/test_postiz_gate.py` и раздел `forward_auth` в `tests/test_policy_api.py`.
-Для прода шлюз запускается отдельно, без базы и секретов: `content_factory.api.gate:app_from_env`, установка и откат в [ops/postiz-gate/README.md](../ops/postiz-gate/README.md), тесты `tests/test_postiz_gate_service.py` и `tests/test_postiz_gate_scripts.py`. `CF_GATE_TENANTS` называет всех тенантов выпуска, расхождение с каталогом останавливает старт.
+Для прода шлюз запускается отдельно, без базы и секретов: `content_factory.api.gate:app_from_env`, установка и откат в [ops/postiz-gate/README.md](../ops/postiz-gate/README.md), тесты `tests/test_postiz_gate_service.py` и `tests/test_postiz_gate_scripts.py`. `CF_GATE_TENANTS` называет всех тенантов выпуска, расхождение с каталогом останавливает старт. Старт принимает одно пробное решение: места, по которым окно не считается, его тоже останавливают. Настройка и выпуск шлюза лежат в `~/.local/share/cf-postiz-gate`, том `/secure` ему не нужен.
 
 ## Сквозная проверка контракта
 
@@ -65,7 +65,7 @@ Watchdog (`health.py`, [health.md](health.md)) раз в минуту шлёт `
 
 Схема T0.3 в [DECISIONS.md](../DECISIONS.md). Внутренний `GET /policy/gate` написан 27.12.2026, Caddy его ещё не спрашивает. Он решает, разрешён ли исходный запрос к Postiz в окне шабата. Вход человека остаётся на `POST /cf/sso`.
 
-**Вход.** Ровно по одному заголовку `X-Forwarded-Method`, `X-Forwarded-Host`, `X-Forwarded-Uri`, их пишет Caddy. Cookie, тело и токены маршрут не читает. Подписи нет, поэтому `/policy/*` наружу не проксировать. Query в ответ и лог не попадает: Postiz носит там `loggedAuth`. На решение влияет один ключ `org`, см. ниже.
+**Вход.** Ровно по одному заголовку `X-Forwarded-Method`, `X-Forwarded-Host`, `X-Forwarded-Uri`, их пишет Caddy. Cookie, тело и токены маршрут не читает. Caddy срезает `Cookie` и `Authorization` в вопросе к шлюзу, запрос к Postiz сохраняет оба. Подписи нет, поэтому `/policy/*` наружу не проксировать. Query в ответ и лог не попадает: Postiz носит там `loggedAuth`. На решение влияет один ключ `org`, см. ниже.
 
 **Настройка.** `CF_POSTIZ_HOSTS`: публичные хосты Postiz через запятую, порт только если его шлёт клиент. Пустая переменная закрывает всё и вне окна. Поэтому задать её до включения `forward_auth`.
 
@@ -76,10 +76,14 @@ Watchdog (`health.py`, [health.md](health.md)) раз в минуту шлёт `
 | Код | Статус | Когда |
 |---|---|---|
 | `ok` | 204 | вне окна, либо открытый класс в окне |
-| `route_unlisted` | 204 вне окна, 503 с `Retry-After` в окне | маршрута нет в таблице; каждый случай пишется в лог как warning: метод и начало пути (`/api/mcp`, вне `/api` один сегмент), глубже может стоять ключ (`/api/mcp/<ключ>/messages`) |
+| `route_unlisted` | 204 вне окна, 503 с `Retry-After` в окне | маршрута нет в таблице; вне окна в журнал идёт строка `unlisted route`, в окне обычная строка отказа |
 | `shabbat_window` | 503 с `Retry-After` до конца объединённого окна | закрытый класс в окне |
-| `shabbat_unknown` | 503 | окно не вычислено, например нет файла базы или сломано место тенанта |
+| `shabbat_unknown` | 503 | окно не вычислено, например файл базы пропал после старта. Сломанное место тенанта процесс шлюза ловит на старте |
 | `bad_headers`, `bad_method`, `bad_path`, `unknown_host`, `hosts_not_configured`, `internal_error` | 503 в любое время | запрос нельзя прочитать однозначно или шлюз сломан |
+
+**Журнал.** Каждый отказ это одна строка: `postiz gate: refused shabbat_window POST /api/posts`. В ней код, метод и начало пути: `/api/mcp`, вне `/api` один сегмент. Глубже может стоять ключ (`/api/mcp/<ключ>/messages`). Для `bad_headers`, `bad_method`, `bad_path`, `unknown_host`, `hosts_not_configured` и `internal_error` в строке только код, `internal_error` пишет ещё и traceback. Пропущенный запрос не пишется, кроме маршрута вне таблицы. Уровень warning: uvicorn настраивает только свои логгеры, а без обработчика Python пишет в stderr от warning и выше.
+
+Процесс шлюза пишет не больше 30 строк в минуту на каждый код. Остальные отказы минуты он считает, число пишет следующий отказ с тем же кодом в другую минуту. Предел отдельный на каждый код, поэтому перебор чужих путей не прячет `shabbat_unknown`.
 
 Неканонический путь: сегменты `.` и `..`, `//`, обратная косая черта, пробел, управляющие и не-ASCII символы, `#`, битый `%`. Туда же входят закодированные `/`, `\`, `%`, управляющие символы и символы, которым кодирование не нужно (точка, буквы, цифры). nginx форка декодирует путь до выбора location, поэтому иначе шлюз и Postiz увидели бы разные маршруты.
 
@@ -124,6 +128,8 @@ python3 scripts/extract_postiz_routes.py /path/to/prod-src > tests/fixtures/post
 - `NEXT_PUBLIC_SENTRY_DSN` не задана, либо отправка в Sentry в окне принята явно. С заданной переменной Postiz шлёт данные наружу и на открытых маршрутах (`initialize.sentry.ts:29`).
 
 **Стенд с Caddy, 27.12.2026: PASS.** Фрагмент `ops/postiz-gate/postiz-gate.caddy`, проверка `ops/postiz-gate/stand.py`. Настоящий Caddy 2.11.3, часы подменены, вместо Postiz две заглушки. В окне 17 обходов получили 503: подделанные `X-Forwarded-*`, `Connection`, точки, `%70`, `//`, приглашение. До заглушек не дошло ничего. Фабрика остановлена: 502. Фабрика висит: 504 через 3 секунды. Цена шлюза около 5 мс на запрос. Повтор 13:41 UTC после закрытия `/p/{id}`: PASS, 18 обходов получили 503. На проде заменить адрес сайта и порты, глобальный блок не переносить.
+
+Оба прогона шли на приложении policy API. С 29.12.2026 `stand.py` запускает приложение прода `content_factory.api.gate` и проверяет, что `Cookie` и `Authorization` доходят до Postiz и не доходят до шлюза. Нового прогона с Caddy ещё не было.
 
 ```bash
 docker run --rm --name cf-gate-stand --network host -v $PWD/ops/postiz-gate/postiz-gate.caddy:/etc/caddy/Caddyfile:ro --entrypoint caddy <образ caddy 2.11> run --config /etc/caddy/Caddyfile

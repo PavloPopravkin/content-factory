@@ -12,14 +12,16 @@ HERE=Path(sys.argv[1])
 (HERE/"places.json").write_text(json.dumps({"schema":1,"places":[{"name":"Kyiv","lat":50.45,"lon":30.52,"tz":"Europe/Kyiv"}]}))
 os.environ.update(CF_POSTIZ_HOSTS="postiz.test", CF_PLATFORM_PLACES=str(HERE/"places.json"))
 import uvicorn
-from content_factory.api.policy import create_app
+from content_factory.api.gate import create_app  # the application of prod
 from hang import hanging_factory  # beside this file
 NOW=[None]
 hits=[]
+sessions={}  # who was asked -> Cookie and Authorization of its last request
 def upstream(port,name):
     class H(BaseHTTPRequestHandler):
         def any(self):
             hits.append((name,self.command,self.path))
+            sessions[name]=(self.headers.get("cookie"),self.headers.get("authorization"))
             n=int(self.headers.get("content-length") or 0); self.rfile.read(n)
             body=name.encode(); self.send_response(200); self.send_header("content-length",str(len(body))); self.end_headers()
             if self.command!="HEAD": self.wfile.write(body)
@@ -27,8 +29,12 @@ def upstream(port,name):
         def log_message(self,*a): pass
     s=ThreadingHTTPServer(("127.0.0.1",port),H); threading.Thread(target=s.serve_forever,daemon=True).start()
 upstream(18792,"api4007"); upstream(18793,"fanout8912")
-tenants=[SimpleNamespace(slug="wwg",postiz_org_id=None,postiz_api_key_ref=None,shabbat_locations=[])]
-app=create_app(db_path=HERE/"none.sqlite3",tenants=tenants,secret="stand-only-"+"x"*40,clock=lambda:NOW[0],keys={})
+gate=create_app(tenants=[SimpleNamespace(slug="wwg",shabbat_locations=[])],clock=lambda:NOW[0])
+async def app(scope,receive,send):
+    if scope["type"]=="http":
+        got={name.decode().lower():value.decode() for name,value in scope["headers"]}
+        sessions["gate"]=(got.get("cookie"),got.get("authorization"))
+    await gate(scope,receive,send)
 srv=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=18791,log_level="warning",access_log=False))
 th=threading.Thread(target=srv.run,daemon=True); th.start()
 def raw(method,uri,*headers,host="postiz.test",body=b""):
@@ -57,6 +63,10 @@ check("weekday page",raw("GET","/launches"),200,"fanout8912")
 check("weekday api post",raw("POST","/api/posts",body=b"{}"),200,"api4007")
 check("weekday docs",raw("GET","/api/docs"),404)
 check("foreign host at gate",raw("GET","/launches",host="evil.test"),503)
+for uri,name in (("/launches","fanout8912"),("/api/posts","api4007")):
+    sessions.clear(); check("session "+uri,raw("GET",uri,"Cookie: auth=T","Authorization: Bearer K"),200,name)
+    ok=sessions=={"gate":(None,None),name:("auth=T","Bearer K")}; bad+=not ok
+    print("ok  " if ok else "FAIL","Postiz gets the session, the gate does not",sessions)
 NOW[0]=SAB; hits.clear()
 check("window page",raw("GET","/launches"),200,"fanout8912")
 check("window static",raw("GET","/_next/static/a/b.js"),200,"api4007")

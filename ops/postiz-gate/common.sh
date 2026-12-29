@@ -30,6 +30,13 @@ read_env() {
   [[ $CF_GATE_PORT =~ ^[1-9][0-9]{0,4}$ ]] || die "$file: CF_GATE_PORT is not a port"
 }
 
+# The environment file that a unit file reads. %h is the home directory, as in systemd.
+unit_env() {
+  local path
+  path=$(sed -n 's/^EnvironmentFile=//p' "$1")
+  printf '%s\n' "${path/#%h/$HOME}"
+}
+
 # One request to the site through the local Caddy: "<HTTP code> <gate code>", the gate code only when the gate refused.
 via() {
   curl -q -s -m 10 -o /dev/null -w '%{http_code} %header{x-cf-gate-code}' --path-as-is \

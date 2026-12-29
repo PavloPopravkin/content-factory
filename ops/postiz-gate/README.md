@@ -9,13 +9,15 @@ Caddy перед каждым запросом к `postiz.croscor.com` спра�
 
 Порядок жёсткий: сначала шлюз отвечает, потом меняется Caddy. Наоборот весь Postiz отдаёт 502.
 
+Настройка, выпуски шлюза и `saved-*` лежат на открытом диске, в `~/.local/share/cf-postiz-gate`. Секретов там нет. Том `/secure` шлюзу не нужен: после перезагрузки S2 он стартует сам.
+
 Проверки делают скрипты этого каталога. Код 0 значит "всё совпало". Другой код и строка `STOP: ...`: дальше не идти. Переменные для всех блоков ниже, `RELEASE` уже задан шагом сборки:
 
 ```bash
 unset OPS GATE SAVED BEFORE             # без них ни один блок ниже не сработает
 if test -d "${RELEASE:?сначала шаг сборки}"; then
   OPS=$RELEASE/ops/postiz-gate
-  GATE=/secure/automation/content-factory/postiz-gate
+  GATE=$HOME/.local/share/cf-postiz-gate
   SAVED=$GATE/saved-${RELEASE##*/}      # что стояло до этой установки
   BEFORE=$GATE/caddy-before             # ответы Postiz до правки Caddy; для новой попытки новое имя
 else
@@ -26,7 +28,27 @@ fi
 
 ## 1. Установка (смотритель)
 
-1. Собрать выпуск из принятого коммита: блок шага 1 в `ops/yourhelp-tgcamp-handoff-receipt.md`. Он задаёт `RELEASE`. Коммит должен содержать этот каталог и `src/content_factory/api/gate.py`. Готовый каталог не менять.
+1. Собрать выпуск шлюза из принятого коммита, в корне репозитория. Блок задаёт `RELEASE`. Выпуск остальной фабрики собирается отдельно, на `/secure`: `ops/yourhelp-tgcamp-handoff-receipt.md`, шаг 1. Шлюзу он не подходит.
+
+   ```bash
+   COMMIT=$(git rev-parse platform)
+   RELEASE=$HOME/.local/share/cf-postiz-gate/releases/${COMMIT:0:12}
+   (
+     set -euo pipefail
+     umask 077
+     mkdir -p "${RELEASE%/*}"
+     mkdir "$RELEASE"
+     git archive "$COMMIT" LICENSE README.md pyproject.toml deploy migrations ops src tenants | tar -x -C "$RELEASE"
+     echo "$COMMIT" > "$RELEASE/COMMIT"
+     cp /secure/automation/content-factory/releases/372a2ccb266b/constraints.txt "$RELEASE/"  # том нужен только для сборки
+     python3 -m venv "$RELEASE/venv"
+     "$RELEASE/venv/bin/pip" install -q -c "$RELEASE/constraints.txt" "$RELEASE"
+     "$RELEASE/venv/bin/python" -c 'import content_factory.api.gate'
+     chmod -R a-w "$RELEASE"
+   )
+   ```
+
+   Код не 0: этот каталог не использовать, дальше не идти. Готовый каталог не менять. Затем задать переменные из начала страницы.
 2. Записать настройку. Секретов в ней нет.
 
    ```bash
@@ -43,7 +65,13 @@ fi
 
    Скрипт проверяет `Linger` (без него процесс умрёт с последней сессией `pavel`) и порт. Прежние юниты, `gate.env` и состояние он сохраняет в `$SAVED`, затем ставит новые и запускает.
 
-Плохая настройка останавливает старт: нет хостов, нет каталога тенантов, список тенантов пуст или не совпал, тенант не читается, нет файла мест. Причина в `journalctl --user -u cf-postiz-gate -n 30`. systemd повторяет старт каждые 5 секунд без предела.
+Плохая настройка останавливает старт: нет хостов, нет каталога тенантов, список тенантов пуст или не совпал, тенант не читается, нет файла мест. На старте шлюз принимает одно пробное решение по настоящим хостам и местам. Место прочиталось, но окно по нему не считается (пояс не подходит к долготе, нет заката): старта нет. Окно шабата в момент старта не мешает. `install.sh` проверяет то же самое до остановки службы. Причина в `journalctl --user -u cf-postiz-gate -n 30`. systemd повторяет старт каждые 5 секунд без предела.
+
+**Переезд с `/secure`, один раз.** Установка 28.12.2026 (выпуск `3438c57ff0c4`) работает из `/secure/automation/content-factory/postiz-gate`. Отдельных команд нет, шаги 1-3 те же:
+
+- `install.sh` узнаёт прежний `gate.env` из стоящего юнита, копирует его в `$SAVED` и на прежнем месте не трогает;
+- `restore.sh "$SAVED"` возвращает прежние юниты, они снова читают `gate.env` на `/secure`. Новый `gate.env` он убирает. Прежний файл не пишет, только сверяет с копией. Файл изменился или том закрыт: `STOP`, новый шлюз работает дальше;
+- прежние `gate.env`, `saved-*` и выпуск `3438c57ff0c4` не менять и не удалять, пока возможен откат.
 
 ## 2. Проверки до Caddy (смотритель)
 
@@ -68,6 +96,9 @@ postiz.croscor.com {
 	route {
 		forward_auth 127.0.0.1:8913 {
 			uri /policy/gate
+			# The gate needs neither the session nor the API key of a person. Postiz still gets both.
+			header_up -Cookie
+			header_up -Authorization
 			transport http {
 				dial_timeout 2s
 				response_header_timeout 3s
@@ -115,7 +146,15 @@ postiz.croscor.com {
 
 6. Человек входит в Postiz, открывает календарь и картинку поста. Не вышло: раздел 5.
 
-Первые дни смотреть маршруты без строки в таблице, в окне они закрыты: `journalctl --user -u cf-postiz-gate -g 'unlisted route'`.
+Первые дни смотреть маршруты без строки в таблице, в окне они закрыты: `journalctl --user -u cf-postiz-gate -g 'unlisted route|route_unlisted'`. Первый вариант пишется вне окна, второй это отказ в окне.
+
+Каждый отказ это строка журнала: код, метод, начало пути. Так видно, что шлюз держал запись в окне:
+
+```bash
+journalctl --user -u cf-postiz-gate --since '3 days ago' -g 'postiz gate: refused'
+```
+
+После первого окна в выводе есть `shabbat_window` на запись и нет `shabbat_unknown`. Одного кода больше 30 за минуту: остальные отказы этой минуты только считаются, число пишет следующий отказ с тем же кодом.
 
 ## 4. Что видят люди и как понять причину
 
@@ -127,10 +166,9 @@ ask GET /launches
 
 | У человека | `ask GET /launches` на S2 | Причина |
 |---|---|---|
-| 502 на любой странице | `000` | шлюз не работает |
-| 502 после перезагрузки S2 | `000`, `mountpoint /secure` не 0 | том `/secure` ещё закрыт, шлюз стартует сам после открытия. Тревога в это время молчит |
+| 502 на любой странице | `000` | шлюз не работает. После перезагрузки S2 он стартует сам, `/secure` ему не нужен. Исключение: откат на выпуск `3438c57ff0c4`, он ждёт открытия тома, тревога в это время молчит |
 | 504 через 3 секунды | `000` через 5 секунд | шлюз завис |
-| 503 на любой странице | `503` и код | `shabbat_unknown`: нет файла мест или места тенанта не считаются. Другой код: таблица в policy-api.md |
+| 503 на любой странице | `503` и код | `shabbat_unknown`: файл мест пропал или сломан после старта. Места тенантов проверены на старте. Другой код: таблица в policy-api.md |
 | 503 на части действий в шабат | `204 ok` | так и задумано, заголовок `X-CF-Gate-Code: shabbat_window` |
 | 502, а шлюз отвечает | `204 ok` | шлюз ни при чём: смотреть Postiz на `4007` и `fanout_server.py` на `8912` |
 

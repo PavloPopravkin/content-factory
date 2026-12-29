@@ -90,17 +90,14 @@ class Machine:
 
     def __init__(self, root, places):
         self.root, self.stub = root, root / "stub"
-        self.gate, self.release = root / "postiz-gate", root / "release"
+        self.gate, self.release = root / "home/.local/share/cf-postiz-gate", root / "release"  # %h/... of the units
         self.units, self.env = root / "home/.config/systemd/user", self.gate / "gate.env"
         self.before = root / "before"
-        for directory in (self.stub, self.gate, self.release / "deploy", root / "home"):
+        for directory in (self.stub, self.gate, self.release / "deploy"):
             directory.mkdir(parents=True)
         for name, body in STUBS.items():
             executable(self.stub / "bin" / name, body)
         shutil.copytree(ROOT / "deploy/postiz-gate", self.release / "deploy/postiz-gate")
-        for unit in (self.release / "deploy/postiz-gate").glob("*.service"):
-            text = unit.read_text(encoding="utf-8")
-            unit.write_text(re.sub("(?m)^EnvironmentFile=.*", f"EnvironmentFile={self.env}", text), encoding="utf-8")
         shutil.copytree(ROOT / "examples/tenants/demo", self.release / "tenants/demo")
         # The python of the release: this one, with the places of the test; it notes the environment it was given.
         executable(self.release / "venv/bin/python", f"""
@@ -560,6 +557,72 @@ def test_a_rollback_brings_back_both_states_of_every_unit(machine, service, time
     assert (f"systemctl --user stop {SERVICE}" in machine.calls) == ("inactive" in service)  # else Postiz would be 502
 
 
+@pytest.fixture
+def moved(machine):
+    """A gate that runs from another directory, as the one of 28.12.2026 does, and the install that moves it."""
+    old = machine.root / "volume/postiz-gate/gate.env"
+    old.parent.mkdir(parents=True)
+    machine.write_env(old)
+    old.chmod(0o400)
+    machine.units.mkdir(parents=True)
+    for source in (machine.release / "deploy/postiz-gate").glob("cf-*"):
+        text = source.read_text().replace("EnvironmentFile=%h/.local/share/cf-postiz-gate/gate.env",
+                                          f"EnvironmentFile={old}\nExecStartPre=/usr/bin/true")
+        (machine.units / source.name).write_text(text)
+    for unit in (SERVICE, TIMER):
+        machine.flag(f"is-enabled-{unit}", "enabled\n")
+        machine.flag(f"is-active-{unit}", "active\n")
+    machine.old, machine.old_units = old, {path.name: path.read_text() for path in machine.units.iterdir()}
+    facts = (old.read_bytes(), old.stat().st_mtime_ns, old.stat().st_ino)
+    machine.old_is_untouched = lambda: (old.read_bytes(), old.stat().st_mtime_ns, old.stat().st_ino) == facts
+    passed(install(machine, "saved", CF_POSTIZ_HOSTS="postiz.croscor.com,second.test"), "INSTALLED, now run check-gate.sh")
+    return machine
+
+
+def test_the_move_to_another_directory_and_the_way_back(moved):
+    assert f"EnvironmentFile={moved.old}" not in (moved.units / SERVICE).read_text()
+    assert "second.test" in moved.env.read_text() and moved.old_is_untouched()
+    assert (moved.root / "saved/gate.env").read_bytes() == moved.old.read_bytes()
+    moved.route("gated")  # a gate runs before and after, so Caddy keeps its route
+    for _ in range(2):  # the second run finds everything in its place
+        passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
+        assert {path.name: path.read_text() for path in moved.units.iterdir()} == moved.old_units
+        assert moved.old_is_untouched() and f"systemctl --user restart {SERVICE}" in moved.calls
+        assert not any(verb in call for call in moved.calls for verb in (" stop ", " disable "))
+    assert not moved.env.exists()
+    passed(install(moved, "again"), "INSTALLED, now run check-gate.sh")
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_the_way_back_needs_the_former_file_as_it_was(moved, lost):
+    """Lost: the volume of the former gate is closed. Its unit would not start, so the present gate stays."""
+    moved.old.unlink()
+    if not lost:
+        moved.old.write_text("CF_GATE_PORT=8914\n")
+    units = {path.name: path.read_text() for path in moved.units.iterdir()}
+    refused(moved.run("restore.sh", moved.root / "saved"), "cannot be read or differs from")
+    assert {path.name: path.read_text() for path in moved.units.iterdir()} == units and moved.env.exists()
+    assert not moved.calls
+
+
+def test_a_move_does_not_overwrite_a_file_that_no_unit_reads(moved):
+    passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
+    moved.env.write_text("somebody's\n")
+    refused(install(moved, "again"), "exists, but the installed unit reads")
+    assert moved.env.read_text() == "somebody's\n" and not (moved.root / "again").exists()
+
+
+def test_places_that_only_the_config_accepts_stop_the_install(machine):
+    """The service used to be restarted with them and then refused every request."""
+    (machine.stub / "listen").unlink()
+    config = machine.release / "tenants/demo/tenant.yaml"
+    config.write_text(config.read_text().replace("lon: 30.5234", "lon: -87.6298", 1))
+    result = install(machine, "saved")
+    refused(result, "the gate does not start")
+    assert "tz Europe/Kyiv does not fit longitude" in result.stderr
+    assert not machine.units.exists() and not machine.calls
+
+
 def test_an_install_that_cannot_work_changes_nothing(machine):
     refused(install(machine, "saved"), "port 8913 is taken")
     (machine.stub / "listen").unlink()
@@ -593,12 +656,43 @@ def test_every_block_of_the_instruction_is_bash():
 
 
 def test_the_first_block_of_the_instruction_stops_without_a_release(tmp_path):
-    assert run_block("GATE=/secure").returncode != 0
+    assert run_block("GATE=$HOME").returncode != 0
     missing = {"RELEASE": str(tmp_path / "none"), "OPS": "/earlier/release"}
-    assert run_block("GATE=/secure", **missing).returncode != 0
-    assert run_block("GATE=/secure", after='echo "${OPS-unset}"', **missing).stdout == "unset\n"
-    result = run_block("GATE=/secure", after='echo "$? $OPS"', RELEASE=str(tmp_path))
-    assert result.stdout == f"0 {tmp_path}/ops/postiz-gate\n"
+    assert run_block("GATE=$HOME", **missing).returncode != 0
+    assert run_block("GATE=$HOME", after='echo "${OPS-unset}"', **missing).stdout == "unset\n"
+    result = run_block("GATE=$HOME", after='echo "$? $OPS $GATE"', RELEASE=str(tmp_path), HOME="/home-of-pavel")
+    assert result.stdout == f"0 {tmp_path}/ops/postiz-gate /home-of-pavel/.local/share/cf-postiz-gate\n"
+
+
+def test_the_gate_and_its_release_are_in_the_directory_of_the_units():
+    unit = (ROOT / "deploy/postiz-gate" / SERVICE).read_text(encoding="utf-8")
+    directory, = re.findall(r"(?m)^EnvironmentFile=%h/(.+)/gate\.env$", unit)
+    variables, = (block for block in BLOCKS if "GATE=$HOME" in block)
+    build, = (block for block in BLOCKS if "git archive" in block)
+    assert f"GATE=$HOME/{directory}\n" in variables
+    assert f"RELEASE=$HOME/{directory}/releases/${{COMMIT:0:12}}\n" in build
+
+
+def test_the_block_for_caddy_is_the_fragment_of_the_stand_and_drops_the_session_only_for_the_gate():
+    def route(text):
+        found, = re.findall(r"(?ms)^\troute \{\n(.*?)^\t\}$", text)
+        return [line for line in found.splitlines() if not line.strip().startswith("#")]
+    block, = (block for block in re.findall(r"(?ms)^```caddy\n(.*?)^```$", README) if "forward_auth" in block)
+    fragment = (SCRIPTS / "postiz-gate.caddy").read_text(encoding="utf-8")
+    for stand, prod in (("18791", "8913"), ("127.0.0.1:18792", "localhost:4007"), ("127.0.0.1:18793", "localhost:8912")):
+        fragment = fragment.replace(stand, prod)
+    assert route(block) == route(fragment)
+    question, rest = "\n".join(route(block)).split("\t@static")
+    for header in ("Cookie", "Authorization"):
+        assert f"\t\t\theader_up -{header}\n" in question
+    assert "header_up" not in rest
+
+
+def test_the_stand_asks_the_application_of_prod():
+    unit = (ROOT / "deploy/postiz-gate" / SERVICE).read_text(encoding="utf-8")
+    module, = re.findall(r"uvicorn (\S+):app_from_env", unit)
+    stand = (SCRIPTS / "stand.py").read_text(encoding="utf-8")
+    assert re.findall(r"(?m)^from (content_factory\S+) import create_app\b", stand) == [module]
 
 
 def test_the_instruction_reverts_only_a_commit_that_exists(tmp_path):

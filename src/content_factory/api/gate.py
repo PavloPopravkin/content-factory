@@ -13,12 +13,13 @@ import logging
 import os
 from pathlib import Path
 import re
+from threading import Lock
+import time
 
 from fastapi import FastAPI, Request, Response
 
-from .. import postiz_gate
+from .. import postiz_gate, shabbat
 from ..config import Tenant, load_tenant
-from ..shabbat import baseline
 
 log = logging.getLogger("content_factory.policy")
 
@@ -27,10 +28,43 @@ GATE_HEADERS = ("X-Forwarded-Method", "X-Forwarded-Host", "X-Forwarded-Uri")  # 
 TENANTS_ENV = "CF_TENANTS_ROOT"
 EXPECTED_ENV = "CF_GATE_TENANTS"  # the tenants of the release, comma separated
 HOST = re.compile(r"[a-z0-9.-]+(:[0-9]{1,5})?")
+REFUSAL_LINES = 30  # a minute, for each code
 
 
-def answer(request: Request, tenants: Iterable[Tenant], clock: Callable[[], datetime]) -> Response:
-    """204 lets the request through, everything else is 503. Reads three headers, never a cookie or a body."""
+def _write_refusal(code: str, asked: str) -> None:
+    # A warning on purpose. uvicorn configures only its own loggers, so this one has no handler, and then logging prints
+    # warnings and above to stderr, which is the journal of the unit. An info line would be lost.
+    log.warning("postiz gate: refused %s", f"{code} {asked}".rstrip())
+
+
+def limited_refusals(now: Callable[[], float] = time.monotonic) -> Callable[[str, str], None]:
+    """`_write_refusal` with a ceiling: after REFUSAL_LINES of one code in a minute the rest are only counted, and the
+    next refusal of that code in a later minute writes the count. Each code has its own share, so a scan of odd paths
+    cannot hide a `shabbat_unknown`. The codes are a fixed set, so the state does not grow."""
+    lock = Lock()  # the endpoint runs in a thread pool
+    seen: dict[str, tuple[float, int]] = {}  # code -> the minute of its last refusal, refusals in that minute
+
+    def write(code: str, asked: str) -> None:
+        with lock:
+            minute = now() // 60
+            last, count = seen.get(code, (minute, 0))
+            if last != minute:
+                if count > REFUSAL_LINES:
+                    log.warning("postiz gate: refused %s: %d more were not written", code, count - REFUSAL_LINES)
+                count = 0
+            count += 1
+            seen[code] = minute, count
+            if count <= REFUSAL_LINES:
+                _write_refusal(code, asked)
+            elif count == REFUSAL_LINES + 1:
+                log.warning("postiz gate: refused %s: over %d in a minute, the rest are counted", code, REFUSAL_LINES)
+    return write
+
+
+def answer(request: Request, tenants: Iterable[Tenant], clock: Callable[[], datetime],
+           refused: Callable[[str, str], None] = _write_refusal) -> Response:
+    """204 lets the request through, everything else is 503 and one call of `refused`: the code, then the method and the
+    head of the path if they could be read. Reads three headers, never a cookie or a body."""
     try:
         values = [request.headers.getlist(name) for name in GATE_HEADERS]
         if any(len(value) != 1 for value in values):
@@ -46,6 +80,7 @@ def answer(request: Request, tenants: Iterable[Tenant], clock: Callable[[], date
     if decision.allow:
         response = Response(status_code=204)
     else:
+        refused(decision.code, decision.asked)
         body = {"verdict": "deny", "allow": False, "code": decision.code, "reasons": [decision.reason]}
         response = Response(json.dumps(body, sort_keys=True, separators=(",", ":")).encode(), status_code=503,
                             media_type="application/json")
@@ -71,15 +106,15 @@ def _now() -> datetime:
 
 
 def create_app(*, tenants: Iterable[Tenant], clock: Callable[[], datetime] = _now) -> FastAPI:
-    everyone = list(tenants)
-    baseline()  # an installation without its places file does not start
+    everyone, refused = list(tenants), limited_refusals()
+    shabbat.baseline()  # an installation without its places file does not start
     # No slash redirects: a 307 is one more answer that is neither "yes" nor "no".
     app = FastAPI(title="content-factory postiz gate", docs_url=None, redoc_url=None, openapi_url=None,
                   redirect_slashes=False)
 
     @app.get(GATE_PATH)
     def gate(request: Request) -> Response:
-        return answer(request, everyone, clock)
+        return answer(request, everyone, clock, refused)
 
     return app
 
@@ -104,4 +139,10 @@ def app_from_env() -> FastAPI:
         raise ValueError(f"no tenant under {root} for {missing}: their Shabbat places are unknown")
     if extra := sorted({path.name for path in Path(root).glob("*") if path.is_dir()} - expected):
         raise ValueError(f"{extra} under {root} are not in {EXPECTED_ENV}")
+    # One decision on the real hosts and places: config.py accepts places that shabbat.py refuses, and one of them turns
+    # every answer into a 503. /launches is an open route, so a start inside the window passes.
+    now, places = _now(), [place for tenant in tenants for place in tenant.shabbat_locations]
+    trial = postiz_gate.decide("GET", min(hosts), "/launches", now, places)
+    if not trial.allow:
+        raise ValueError(f"every request to Postiz would be refused: {trial.code}, {shabbat.check(now, places).reason}")
     return create_app(tenants=tenants)

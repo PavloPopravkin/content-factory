@@ -13,9 +13,14 @@ mapfile -t state < "$saved/state"
 for i in "${!RUNNING[@]}"; do
   [[ ${state[i]} == "${RUNNING[i]} "?*' '?* ]] || die "cannot read $saved/state"
 done
-# The installed unit knows where gate.env is.
-current=$(sed -n 's/^EnvironmentFile=//p' "$user_units/cf-postiz-gate.service")
+# The installed unit knows where gate.env is, the saved one where it was.
+current=$(unit_env "$user_units/cf-postiz-gate.service")
 [[ $current == /*/gate.env ]] || die 'cannot tell the environment file from the installed unit'
+former=$current
+if [[ -f $saved/${RUNNING[0]} ]]; then former=$(unit_env "$saved/${RUNNING[0]}"); fi
+# install.sh left a file of another directory in place, so here it is compared and never written.
+[[ $former == "$current" || ! -e $saved/gate.env ]] || cmp -s -- "$saved/gate.env" "$former" ||
+  die "$former cannot be read or differs from $saved/gate.env"
 
 if [[ ${state[0]} == *' active' ]]; then
   [[ -f $saved/gate.env && -f $saved/${RUNNING[0]} ]] || die "$saved lacks the files of the gate that ran"
@@ -31,7 +36,11 @@ done
 for unit in "${UNITS[@]}"; do
   if [[ -e $saved/$unit ]]; then cp -p -- "$saved/$unit" "$user_units/$unit"; else rm -f -- "$user_units/$unit"; fi
 done
-if [[ -e $saved/gate.env ]]; then cp -p -- "$saved/gate.env" "$current"; else rm -f -- "$current"; fi
+if [[ $former != "$current" || ! -e $saved/gate.env ]]; then
+  rm -f -- "$current"
+elif ! cmp -s -- "$saved/gate.env" "$current"; then  # a second run after a move finds the former file, still untouched
+  cp -p -- "$saved/gate.env" "$current"
+fi
 systemctl --user daemon-reload
 for line in "${state[@]}"; do
   read -r unit enabled active <<< "$line"

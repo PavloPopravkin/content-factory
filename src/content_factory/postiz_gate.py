@@ -416,6 +416,7 @@ class Decision:
     reason: str = ""
     route: Route | None = None
     retry_after: int | None = None  # seconds until the window ends
+    asked: str = ""  # for the log: method and head of the path; empty when the request could not be read
 
 
 @dataclass(frozen=True)
@@ -518,20 +519,20 @@ def _decide(method: str, host: str, uri: str, now: datetime, locations: Iterable
     if host.lower() not in hosts:
         return Decision(False, "unknown_host", "not a host of Postiz")
     route = _classify(method, segments)
-    if route is None:
-        # The head of the path and never the query: a deeper segment may be a key (`/api/mcp/<key>/messages`, or
-        # `/mcp/<key>` from a client that lost `/api`). Inside the window this is a page that broke, outside it a row
-        # to add.
-        head = segments[:2] if segments[:1] == ("api",) else segments[:1]
-        log.warning("postiz gate: unlisted route %s /%s", method, "/".join(head))
-    elif route in OPEN and _joins_org(uri):
+    # The head of the path and never the query: a deeper segment may be a key (`/api/mcp/<key>/messages`, or `/mcp/<key>`
+    # from a client that lost `/api`). Cut, because a client may send one segment of many kilobytes.
+    head = segments[:2] if segments[:1] == ("api",) else segments[:1]
+    asked = f"{method} /{'/'.join(head)}"[:100]
+    if route in OPEN and _joins_org(uri):
         route = Route.WRITE
     verdict = shabbat.check(now, locations)
     if verdict.allowed:
+        if route is None:  # a row to add; inside the window it is a refusal, and api/gate.py writes those
+            log.warning("postiz gate: unlisted route %s", asked)
         return Decision(True, "ok" if route else "route_unlisted", route=route)
     if verdict.is_error or verdict.resume_at is None:
-        return Decision(False, "shabbat_unknown", f"shabbat_error:{verdict.code.value}", route)
+        return Decision(False, "shabbat_unknown", f"shabbat_error:{verdict.code.value}", route, asked=asked)
     if route in OPEN:
         return Decision(True, "ok", route=route)
     retry_after = max(1, math.ceil((verdict.resume_at - now).total_seconds()))
-    return Decision(False, "shabbat_window" if route else "route_unlisted", "shabbat_window", route, retry_after)
+    return Decision(False, "shabbat_window" if route else "route_unlisted", "shabbat_window", route, retry_after, asked)
