@@ -3,7 +3,7 @@
 set -euo pipefail
 export CF_FORK="$HOME/www/.worktrees/postiz-cf-stand-v2.26.0"
 fork_sha=$(git -C "$CF_FORK" rev-parse HEAD)
-hq-once --project content-factory --suite full --key "p11-release-$fork_sha-py312" -- bash -c '
+hq-once --project content-factory --suite full --key "p11-release-$fork_sha-py312-xdist2-loadfile" -- bash -c '
   set -euo pipefail
   out=.cf/p11-release
   mkdir -p "$out"
@@ -12,7 +12,7 @@ hq-once --project content-factory --suite full --key "p11-release-$fork_sha-py31
     mkdir -p .cf/p11-release
     test -x .venv/bin/python || python3 -m venv .venv
     .venv/bin/pip install -q -e ".[dev]"
-    .venv/bin/python -m pytest -q -p no:cacheprovider
+    .venv/bin/python -m pytest -q -p no:cacheprovider -n 2 --dist loadfile
     port=$(python3 -c "import socket;s=socket.socket();s.bind((\"127.0.0.1\",0));print(s.getsockname()[1])")
     PYTHONPATH=src .venv/bin/python scripts/admin_devstand.py --fresh --db .cf/p11-release/stand.sqlite3 --port "$port" >.cf/p11-release/stand.out 2>&1 &
     pid=$!

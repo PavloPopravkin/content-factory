@@ -40,7 +40,7 @@ if [ "$mode" = pytest ]; then
     mkdir -p .cf/p11-release; rm -f .cf/p11-release/pytest.ran
     test -x .venv/bin/python || python3 -m venv .venv
     .venv/bin/pip install -q -e ".[dev]"
-    .venv/bin/python -m pytest -q -p no:cacheprovider
+    .venv/bin/python -m pytest -q -p no:cacheprovider -n 2 --dist loadfile
     echo "$run" >.cf/p11-release/pytest.ran'
   rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -57,7 +57,7 @@ fi
 echo "tree $(git rev-parse HEAD) dirty=$(git status --porcelain | wc -l) $(date -u +%FT%TZ)"
 if [ "$mode" = all ]; then
   rm -f "$out/pytest.ran"  # only a suite that ran now brings it back, a cached answer of hq-once does not
-  hq-once --project content-factory --suite full --key short-py312 -- bash "$self" pytest >"$out/pytest.out" 2>&1; rc=$?
+  hq-once --project content-factory --suite full --key short-py312-xdist2-loadfile -- bash "$self" pytest >"$out/pytest.out" 2>&1; rc=$?
   grep -E '^(FAILED|ERROR)|passed' "$out/pytest.out"
   suite=run note=
   if [ "$rc" -eq 0 ] && [ ! -e "$out/pytest.ran" ]; then
