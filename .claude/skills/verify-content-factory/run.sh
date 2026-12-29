@@ -28,7 +28,9 @@ inc() { echo "INCOMPLETE $1"; incomplete=1; }
 want() { local m; for m in "${modes[@]}"; do { [ "$m" = all ] && [ "$1" != matrix ]; } || [ "$m" = "$1" ] && return 0; done; return 1; }
 
 s3run() {  # s3run <log> <script>; returns the remote exit code, 74/75 = S3 not available
-  timeout 1500 "$HOME/bin/s3" bash -c "$2" </dev/null >"$1" 2>&1
+  local log=$1 script=$2
+  shift 2
+  timeout 1500 "$HOME/bin/s3" "$@" bash -c "$script" </dev/null >"$log" 2>&1
 }
 
 if want tests; then
@@ -36,7 +38,7 @@ if want tests; then
     mkdir -p .cf
     test -x .venv/bin/python || python3 -m venv .venv || exit 97
     .venv/bin/pip install -q -e ".[dev]" >/dev/null 2>&1 || exit 97
-    .venv/bin/python -m pytest -q -p no:cacheprovider -n 2 --dist loadfile'
+    .venv/bin/python -m pytest -q -p no:cacheprovider -n 2 --dist loadfile' hq run --project content-factory --kind test --short --label verify --
   rc=$?
   # The final pytest line can include two-word counters such as "36 subtests passed".
   summary=$(grep -E '^(=+ )?[0-9]+ (subtests? )?[a-z]+(, [0-9]+ (subtests? )?[a-z]+)* in [0-9.]+s' "$out/pytest.log" | tail -1)
