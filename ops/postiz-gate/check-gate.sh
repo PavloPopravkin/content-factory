@@ -34,7 +34,8 @@ echo 'ok  probe'
 if [[ $# == 3 ]]; then
   old=$(main_pid) || die 'systemctl does not show the process of the gate'
   [[ $old =~ ^[1-9][0-9]*$ ]] || die "cf-postiz-gate has no process (MainPID '$old')"
-  systemctl --user kill -s KILL cf-postiz-gate.service || die 'the kill failed'
+  # Only the main process: it is the only one, and a sweep of the rest fails when it is already gone (systemd 255).
+  systemctl --user kill --kill-whom=main -s KILL cf-postiz-gate.service || die 'the kill failed'
   sleep 10
   new=$(main_pid) || die 'systemctl does not show the process of the gate'
   [[ $new =~ ^[1-9][0-9]*$ && $new != "$old" ]] || die "no new process after the kill (MainPID '$old', then '$new')"
