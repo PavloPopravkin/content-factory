@@ -129,7 +129,7 @@ python3 scripts/extract_postiz_routes.py /path/to/prod-src > tests/fixtures/post
 
 **Стенд с Caddy, 27.12.2026: PASS.** Фрагмент `ops/postiz-gate/postiz-gate.caddy`, проверка `ops/postiz-gate/stand.py`. Настоящий Caddy 2.11.3, часы подменены, вместо Postiz две заглушки. В окне 17 обходов получили 503: подделанные `X-Forwarded-*`, `Connection`, точки, `%70`, `//`, приглашение. До заглушек не дошло ничего. Фабрика остановлена: 502. Фабрика висит: 504 через 3 секунды. Цена шлюза около 5 мс на запрос. Повтор 13:41 UTC после закрытия `/p/{id}`: PASS, 18 обходов получили 503. На проде заменить адрес сайта и порты, глобальный блок не переносить.
 
-Оба прогона шли на приложении policy API. С 29.12.2026 `stand.py` запускает приложение прода `content_factory.api.gate` и проверяет, что `Cookie` и `Authorization` доходят до Postiz и не доходят до шлюза. Нового прогона с Caddy ещё не было.
+Оба прогона шли на приложении policy API. С 29.12.2026 `stand.py` запускает приложение прода `content_factory.api.gate` и проверяет, что `Cookie` и `Authorization` доходят до Postiz и не доходят до шлюза. Прогон 29.12.2026 02:46 UTC на коммите `63fed0b`: `RESULT PASS`, 18 обходов получили 503, цена шлюза около 3 мс на запрос.
 
 ```bash
 docker run --rm --name cf-gate-stand --network host -v $PWD/ops/postiz-gate/postiz-gate.caddy:/etc/caddy/Caddyfile:ro --entrypoint caddy <образ caddy 2.11> run --config /etc/caddy/Caddyfile

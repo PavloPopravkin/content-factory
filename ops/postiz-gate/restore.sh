@@ -19,7 +19,7 @@ current=$(unit_env "$user_units/cf-postiz-gate.service")
 former=$current
 if [[ -f $saved/${RUNNING[0]} ]]; then former=$(unit_env "$saved/${RUNNING[0]}"); fi
 # install.sh left a file of another directory in place, so here it is compared and never written.
-[[ $former == "$current" || ! -e $saved/gate.env ]] || cmp -s -- "$saved/gate.env" "$former" ||
+[[ ! -e $saved/moved || ! -e $saved/gate.env ]] || cmp -s -- "$saved/gate.env" "$former" ||
   die "$former cannot be read or differs from $saved/gate.env"
 
 if [[ ${state[0]} == *' active' ]]; then
@@ -38,7 +38,7 @@ for unit in "${UNITS[@]}"; do
 done
 if [[ $former != "$current" || ! -e $saved/gate.env ]]; then
   rm -f -- "$current"
-elif ! cmp -s -- "$saved/gate.env" "$current"; then  # a second run after a move finds the former file, still untouched
+elif [[ ! -e $saved/moved ]]; then  # after a move a second run finds the former file here: it was compared above
   cp -p -- "$saved/gate.env" "$current"
 fi
 systemctl --user daemon-reload

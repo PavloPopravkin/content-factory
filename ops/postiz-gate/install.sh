@@ -18,7 +18,11 @@ done
   die "the unit of the release does not read $current"
 former=$current
 if [[ -e $user_units/cf-postiz-gate.service ]]; then former=$(unit_env "$user_units/cf-postiz-gate.service"); fi
-[[ $former == "$current" || ! -e $current ]] || die "$current exists, but the installed unit reads $former"
+[[ $former == "$current" || ! -e $current ]] ||
+  die "$current exists, but the installed unit reads $former: remove it if an install stopped half way"
+if systemctl --user is-active --quiet cf-postiz-gate.service; then
+  [[ -r $former ]] || die "the gate runs, but its $former cannot be read: there would be no way back"
+fi
 expect yes 'Linger' loginctl show-user "$(id -un)" -p Linger --value  # or the gate dies with the last session
 if ! systemctl --user is-active --quiet cf-postiz-gate.service; then
   busy=$(ss -ltnH "sport = :$CF_GATE_PORT") || die 'cannot list the listening ports'
@@ -31,6 +35,7 @@ for unit in "${UNITS[@]}"; do
   if [[ -e $user_units/$unit ]]; then cp -p -- "$user_units/$unit" "$saved/"; fi
 done
 if [[ -e $former ]]; then cp -p -- "$former" "$saved/gate.env"; fi
+if [[ $former != "$current" ]]; then : > "$saved/moved"; fi  # restore.sh must not write the former file, ever
 for unit in "${RUNNING[@]}"; do  # both commands exit non-zero for a unit that is off or unknown
   enabled=$(systemctl --user is-enabled "$unit" 2>/dev/null) || :
   active=$(systemctl --user is-active "$unit" 2>/dev/null) || :
@@ -38,11 +43,11 @@ for unit in "${RUNNING[@]}"; do  # both commands exit non-zero for a unit that i
 done > "$saved/state"
 echo "ok  present state saved in $saved"
 
+mv -- "$new" "$current"  # before the units: a unit without its file would not start after a boot
 mkdir -p -- "$user_units"
 for unit in "${UNITS[@]}"; do
   install -m 644 -- "$CF_RELEASE/deploy/postiz-gate/$unit" "$user_units/$unit"
 done
-mv -- "$new" "$current"
 systemctl --user daemon-reload
 systemctl --user enable "${RUNNING[@]}"
 systemctl --user restart "${RUNNING[@]}"

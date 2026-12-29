@@ -612,6 +612,33 @@ def test_a_move_does_not_overwrite_a_file_that_no_unit_reads(moved):
     assert moved.env.read_text() == "somebody's\n" and not (moved.root / "again").exists()
 
 
+def test_a_second_way_back_does_not_write_the_former_file(moved):
+    passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
+    moved.old.chmod(0o600)
+    moved.old.write_text("edited since\n")
+    refused(moved.run("restore.sh", moved.root / "saved"), "cannot be read or differs from")
+    assert moved.old.read_text() == "edited since\n"
+
+
+def test_a_move_that_stops_half_way_leaves_the_former_units(moved):
+    """The old process would go on, but after a boot a unit without its environment file does not start."""
+    passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
+    mv = moved.stub / "bin/mv"
+    mv.write_text("#!/bin/sh\necho injected >&2\nexit 1\n")
+    mv.chmod(0o755)
+    result = install(moved, "again")
+    assert result.returncode != 0 and "injected" in result.stderr
+    assert {path.name: path.read_text() for path in moved.units.iterdir()} == moved.old_units
+
+
+def test_a_move_needs_the_file_of_the_gate_that_runs(moved):
+    passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
+    moved.old.unlink()
+    refused(install(moved, "again"), "there would be no way back")
+    assert {path.name: path.read_text() for path in moved.units.iterdir()} == moved.old_units
+    assert not (moved.root / "again").exists() and not moved.env.exists()
+
+
 def test_places_that_only_the_config_accepts_stop_the_install(machine):
     """The service used to be restarted with them and then refused every request."""
     (machine.stub / "listen").unlink()
