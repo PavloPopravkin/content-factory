@@ -631,6 +631,36 @@ def test_a_move_that_stops_half_way_leaves_the_former_units(moved):
     assert {path.name: path.read_text() for path in moved.units.iterdir()} == moved.old_units
 
 
+def test_a_move_that_stops_at_the_units_can_be_taken_back_and_repeated(moved):
+    passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
+    stub = moved.stub / "bin/install"
+    executable(stub, "echo injected >&2; exit 1")
+    result = install(moved, "half")
+    assert result.returncode != 0 and "injected" in result.stderr and moved.env.exists()
+    stub.unlink()
+    passed(moved.run("restore.sh", moved.root / "half"), f"RESTORED from {moved.root / 'half'}")
+    assert {path.name: path.read_text() for path in moved.units.iterdir()} == moved.old_units
+    assert not moved.env.exists() and moved.old_is_untouched()
+    passed(install(moved, "again"), "INSTALLED, now run check-gate.sh")
+
+
+def test_the_way_back_from_a_state_without_the_mark_of_a_move(moved):
+    (moved.root / "saved/moved").unlink()
+    moved.old.unlink()
+    refused(moved.run("restore.sh", moved.root / "saved"), "cannot be read or differs from")
+    assert moved.env.exists() and not moved.calls
+
+
+def test_the_same_read_only_file_does_not_stop_a_rollback(moved):
+    passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
+    passed(install(moved, "again"), "INSTALLED, now run check-gate.sh")
+    moved.env.chmod(0o400)
+    passed(install(moved, "next"), "INSTALLED, now run check-gate.sh")
+    shutil.copy(moved.root / "next/gate.env", moved.env)
+    moved.env.chmod(0o400)
+    passed(moved.run("restore.sh", moved.root / "next"), f"RESTORED from {moved.root / 'next'}")
+
+
 def test_a_move_needs_the_file_of_the_gate_that_runs(moved):
     passed(moved.run("restore.sh", moved.root / "saved"), f"RESTORED from {moved.root / 'saved'}")
     moved.old.unlink()

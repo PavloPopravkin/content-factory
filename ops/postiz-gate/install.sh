@@ -35,7 +35,7 @@ for unit in "${UNITS[@]}"; do
   if [[ -e $user_units/$unit ]]; then cp -p -- "$user_units/$unit" "$saved/"; fi
 done
 if [[ -e $former ]]; then cp -p -- "$former" "$saved/gate.env"; fi
-if [[ $former != "$current" ]]; then : > "$saved/moved"; fi  # restore.sh must not write the former file, ever
+if [[ $former != "$current" ]]; then echo "$current" > "$saved/moved"; fi  # restore.sh removes this one and never writes the former
 for unit in "${RUNNING[@]}"; do  # both commands exit non-zero for a unit that is off or unknown
   enabled=$(systemctl --user is-enabled "$unit" 2>/dev/null) || :
   active=$(systemctl --user is-active "$unit" 2>/dev/null) || :
