@@ -36,7 +36,7 @@ if want tests; then
     mkdir -p .cf
     test -x .venv/bin/python || python3 -m venv .venv || exit 97
     .venv/bin/pip install -q -e ".[dev]" >/dev/null 2>&1 || exit 97
-    .venv/bin/python -m pytest -q -p no:cacheprovider'
+    .venv/bin/python -m pytest -q -p no:cacheprovider -n 2 --dist loadfile'
   rc=$?
   # The final pytest line can include two-word counters such as "36 subtests passed".
   summary=$(grep -E '^(=+ )?[0-9]+ (subtests? )?[a-z]+(, [0-9]+ (subtests? )?[a-z]+)* in [0-9.]+s' "$out/pytest.log" | tail -1)
