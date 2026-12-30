@@ -40,7 +40,8 @@ if want tests; then
   summary=$(grep -E '^(=+ )?[0-9]+ (subtests? )?[a-z]+(, [0-9]+ (subtests? )?[a-z]+)* in [0-9.]+s' "$out/pytest.log" | tail -1)
   cached=$(grep -E '^hq-once: content-factory/full is already green on tree [0-9a-f]{12}, ' "$out/pytest.log" | tail -1)
   case $rc in
-    0) if [[ -n "$cached" ]]; then ok "tests: reused the passing full suite ($cached)"
+    0) if grep -Fq 'hq-once: the tree changed during the run' "$out/pytest.log"; then inc "tests: the source tree changed during pytest, see $out/pytest.log"
+       elif [[ -n "$cached" ]]; then ok "tests: reused the passing full suite ($cached)"
        elif [[ $summary =~ (^|[=,]\ |^=+\ )[1-9][0-9]*\ passed(,|\ in\ ) ]] && ! [[ $summary =~ [0-9]+\ (subtests?\ )?(failed|errors?)([ ,]|$) ]] && grep -q '^PYTEST-ONLY rc=0 ' "$out/pytest.log"; then ok "tests: pytest on S3 green ($summary)"
        else inc "tests: exit 0 but no passing pytest summary, see $out/pytest.log"; fi;;
     74|75) inc "tests: S3 not available (exit $rc), see $out/pytest.log";;

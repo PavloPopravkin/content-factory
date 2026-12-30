@@ -64,6 +64,7 @@ if [ "$mode" = all ]; then
   rm -f "$out/pytest.ran"  # only a suite that ran now brings it back, a cached answer of hq-once does not
   bash "$suite" pytest-cached >"$out/pytest.out" 2>&1; rc=$?
   grep -E '^(FAILED|ERROR)|passed' "$out/pytest.out"
+  if grep -Fq 'hq-once: the tree changed during the run' "$out/pytest.out"; then fail 1 "$out/pytest.out"; fi
   suite=run note=
   if [ "$rc" -eq 0 ] && [ ! -e "$out/pytest.ran" ]; then
     green=$(grep -E '^hq-once: content-factory/full is already green on tree [0-9a-f]{12}, ' "$out/pytest.out") || {
