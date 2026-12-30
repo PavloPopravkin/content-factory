@@ -170,16 +170,28 @@ def _public_receipt_url(value: Any, provider: str) -> bool:
     return False
 
 
+def _telegram_message_id(item: Any) -> bool:
+    return (type(item) is int and item > 0
+            or isinstance(item, str) and bool(re.fullmatch(r"[1-9][0-9]*", item)))
+
+
 def public_ids(fields: dict[str, Any], provider: str) -> Iterator[int | str]:
     keys = {"ig": ("media_id", "id", "story_id", "story_ids"),
             "fb_page": ("post_id", "id", "video_id", "photo_id", "story_id", "story_ids"),
             "tg_channel": ("message_id", "message_ids")}.get(provider, PART_KINDS)
-    return (item for key in keys for item in _external_ids(fields.get(key)))
+    ids = (item for key in keys for item in _external_ids(fields.get(key)))
+    return (item for item in ids if _telegram_message_id(item)) if provider == "tg_channel" else ids
 
 
 def has_public_receipt(fields: Any, provider: str) -> bool:
     if not isinstance(fields, dict) or fields.get("error"):
         return False
+    if provider == "tg_channel":
+        for key in ("message_id", "message_ids"):
+            if key in fields:
+                ids = fields[key] if isinstance(fields[key], list) else [fields[key]]
+                if not ids or not all(_telegram_message_id(item) for item in ids):
+                    return False
     return (any((item > 0 if isinstance(item, int) else re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", item))
                 for item in public_ids(fields, provider))
             or any(_public_receipt_url(fields.get(key), provider) for key in ("url", "permalink")))
@@ -195,9 +207,11 @@ def read_receipts(result: Any, at: datetime, *, channel: str | None = None,
             continue
         if not isinstance(fields, dict) or not fields or fields.get("error"):
             continue
-        public = (has_public_receipt(fields, CHANNEL_TYPES[name]) if for_match
+        provider = CHANNEL_TYPES[name]
+        public = (has_public_receipt(fields, provider) if for_match or provider == "tg_channel"
                   else any(fields.get(key) for key in (*PART_KINDS, "url", "permalink")))
-        if not public and not fields.get("container"):
+        invalid_telegram_receipt = provider == "tg_channel" and ("message_id" in fields or "message_ids" in fields)
+        if not public and not fields.get("container") and not invalid_telegram_receipt:
             continue
         state = State.PUBLISHED
         if (not public or (name == "gbp" and fields.get("state") not in (None, "LIVE"))
@@ -236,6 +250,8 @@ def _parts(delivery: Delivery, fields: dict[str, Any]) -> list[Part]:
     url = fields.get("url") or fields.get("permalink")
     for key, kind in PART_KINDS.items():
         for external_id in _external_ids(fields.get(key)):
+            if kind == "message" and not _telegram_message_id(external_id):
+                continue
             parts.append(Part(tenant_slug=delivery.tenant_slug, delivery_id=delivery.id, kind=kind,
                               external_id=str(external_id), url=url if isinstance(url, str) else None))
     return parts

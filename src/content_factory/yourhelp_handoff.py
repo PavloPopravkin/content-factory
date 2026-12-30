@@ -8,14 +8,13 @@ import re
 import sqlite3
 import stat
 from uuid import NAMESPACE_URL, uuid5
-from zoneinfo import ZoneInfo
 
 from .config import Schedule
+from .importers.yourhelp import legacy_plan_time, planned_entry
 from .models import Slot
 from .publishers import telegram
 from .storage import Store, YOURHELP_TGCAMP, in_handoff_window, utc_text
 
-KYIV = ZoneInfo("Europe/Kyiv")
 LEGACY_LATENESS = timedelta(hours=3)
 CONFIG_NAME = ".tgcamp-handoff.json"
 TIME_WAY_OUT = ("For time run `cf slot move` back to the plan time, or `cf slot cancel` if nobody should send the slot, "
@@ -120,7 +119,7 @@ def check_legacy(root: Path, slot: Slot, *, require_plan: bool) -> tuple[
         if not isinstance(ident, str) or not ident or channels.count("tgcamp") != 1 or ident in rows:
             raise ValueError("legacy tgcamp slot does not identify a unique plan row")
         try:
-            at = datetime.fromisoformat(item["at"]).replace(tzinfo=KYIV)
+            at = legacy_plan_time(item["at"])
         except (KeyError, ValueError, TypeError) as exc:
             raise ValueError("invalid time for legacy tgcamp slot") from exc
         reason = None
@@ -293,8 +292,6 @@ def check_shared_time(store: Store, shared: list[str], legacy: dict[str, tuple[d
 def check_shared_content(store: Store, root: Path, channel: str, shared: list[str],
                          legacy: dict[str, tuple[datetime, str | None]]) -> None:
     """Refuse when the factory would send a slot of both plans otherwise than the plan says. Names no content."""
-    from .importers.yourhelp import planned_entry  # the importers read this package's storage
-
     plan = {_slot_id(row["id"]): row for row in _read(root / "slots.json", list) if "tgcamp" in row["channels"]}
     problems = []
     for ident in shared:

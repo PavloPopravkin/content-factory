@@ -55,7 +55,7 @@ def test_poison_slot_does_not_abort_tick(store, tenant, slot, now, client, fault
     assert slot.channel_ids[0] in event[0]
 
 
-@pytest.mark.parametrize('failure', ['503', 'timeout'])
+@pytest.mark.parametrize('failure', ['503', 'timeout', 'null-status', 'null-phase', 'null-error'])
 def test_meta_reconcile_recovers_after_read_error(respx_mock, store, tenant, slot, video, now, client, monkeypatch, failure):
     channel = enable(tenant, monkeypatch, 'meta')
     channel.type, channel.external_id = 'fb_page', 'page'
@@ -72,16 +72,27 @@ def test_meta_reconcile_recovers_after_read_error(respx_mock, store, tenant, slo
     read = respx_mock.get(GRAPH + '/v1')
     if failure == '503':
         read.respond(503, json={})
-    else:
+    elif failure == 'timeout':
         read.mock(side_effect=httpx.ReadTimeout('lost read'))
+    else:
+        read.respond(200, json={
+            'null-status': {'status': None},
+            'null-phase': {'status': {'publishing_phase': None}},
+            'null-error': {'error': None},
+        }[failure])
+        due = slot.model_copy(update={'id': 'later-post', 'kind': 'post', 'media_ids': []})
+        store.add_slot(due)
+        feed = respx_mock.post(GRAPH + '/page/feed').respond(200, json={'id': 'p2'})
     tick(store, tenant, clock=lambda: now, client=client)
-    delivery = store.deliveries(tenant.slug)[0]
+    delivery = store.deliveries(tenant.slug, slot.id)[0]
     assert delivery.state == State.ACCEPTED
     assert delivery.external_ids['sequence_complete'] is True
     assert store.db.execute("SELECT COUNT(*) FROM event_log WHERE event='reconcile_error'").fetchone()[0] == 1
+    if failure.startswith('null-'):
+        assert feed.called and store.deliveries(tenant.slug, due.id)[0].state == State.PUBLISHED
     read.respond(200, json={'status': {'publishing_phase': {'status': 'complete'}}})
     tick(store, tenant, clock=lambda: now, client=client)
-    assert store.deliveries(tenant.slug)[0].state == State.PUBLISHED
+    assert store.deliveries(tenant.slug, slot.id)[0].state == State.PUBLISHED
     assert create.call_count == 2
 
 

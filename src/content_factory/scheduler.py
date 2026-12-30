@@ -14,7 +14,8 @@ from .models import ActivePublisher, Asset, Delivery, Result, Slot, State, is_im
 from .planner import admit, blackout_violations, shabbat_violations
 from .publishers import DryPublisher, MetaPublisher, PostizPublisher, TelegramPublisher
 from .publishers.base import PolicyBlocked, PublishDeferred, Publisher, PublisherError, PublishRejected
-from .publishers.postiz import DraftRef, PROMOTION_REJECTED, PROMOTION_STAGES, STAGE_VERIFIED, guard_doubt_error, minute
+from .publishers.postiz import (DraftRef, PROMOTION_REJECTED, PROMOTION_STAGES, STAGE_VERIFIED,
+                                 draft_caption_fingerprint, guard_doubt_error, minute)
 from .storage import Store, YOURHELP_TGCAMP, utc_text
 
 log = logging.getLogger(__name__)
@@ -116,8 +117,9 @@ def _sync_draft(store: Store, adapter: PostizPublisher, slot: Slot, channel: Cha
 
     def before_create() -> None:
         with db:
-            db.execute("""INSERT INTO postiz_draft (tenant_slug,slot_id,channel_id,publish_date)
-                          VALUES (?,?,?,?)""", (*key, minute(slot.at)))
+            db.execute("""INSERT INTO postiz_draft (tenant_slug,slot_id,channel_id,publish_date,fingerprint)
+                          VALUES (?,?,?,?,?)""",
+                       (*key, minute(slot.at), draft_caption_fingerprint(slot.for_channel(channel.id).caption)))
 
     def before_update(post_id: str, current_date: str, date: str) -> None:
         with db:
@@ -346,7 +348,7 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
                     with store.db:
                         store.db.execute(f"UPDATE postiz_draft SET post_id=? WHERE {_DRAFT_KEY}", (post_id, *key))
 
-                post_id = adapter.recover_showcase_draft(slot, channel, row["publish_date"], remember)
+                post_id = adapter.recover_showcase_draft(slot, channel, row["publish_date"], remember, row["fingerprint"])
                 if post_id is None:
                     with store.db:
                         store.db.execute(f"DELETE FROM postiz_draft WHERE {_DRAFT_KEY}", key)
@@ -376,7 +378,7 @@ def _mirror_drafts(store: Store, tenant: Tenant, clock: Callable[[], datetime], 
             missing = False
             if row is not None:
                 missing = not adapter.draft_exists(_draft_ref(row), slot, channel)
-                if not missing and row["fingerprint"] is None:
+                if not missing and row["slot_hash"] is None:
                     row = store.db.execute(f"SELECT * FROM postiz_draft WHERE {_DRAFT_KEY}", key).fetchone()
                 if not missing and row["slot_hash"] == slot_hash:
                     schedule(slot, channel_id, _MIRROR_INTERVAL, clear_uploads=True)

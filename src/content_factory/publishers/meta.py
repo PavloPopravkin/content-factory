@@ -28,10 +28,13 @@ class MetaPublisher(HttpPublisher):
 
     def _call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         data = self.request(method, f"{self.base}/{path}", headers=self.headers, **kwargs)
-        if isinstance(data, dict) and "error" in data:
-            raise PublishRejected(f"Meta error code {data['error'].get('code', 'unknown')}")
         if not isinstance(data, dict):
             raise UnknownResult("Meta response must be an object")
+        if "error" in data:
+            error = data["error"]
+            if not isinstance(error, dict):
+                raise UnknownResult("Meta error response must be an object")
+            raise PublishRejected(f"Meta error code {error.get('code', 'unknown')}")
         return data
 
     @staticmethod
@@ -204,10 +207,14 @@ class MetaPublisher(HttpPublisher):
             for video_id in ids["videos"]:
                 data = self._call("GET", video_id, params={"fields": "status"})
                 status = data.get("status", {})
+                if not isinstance(status, dict):
+                    raise UnknownResult("Meta video status must be an object")
                 if status.get("video_status") == "error":
                     return Result(state=State.FAILED, error="Meta video processing failed")
-                done = (status.get("publishing_phase", {}).get("status") == "complete"
-                        or status.get("video_status") == "published")
+                phase = status.get("publishing_phase", {})
+                if not isinstance(phase, dict):
+                    raise UnknownResult("Meta video publishing phase must be an object")
+                done = phase.get("status") == "complete" or status.get("video_status") == "published"
                 if not done:
                     return Result(state=State.ACCEPTED if delivery.state == State.ACCEPTED else State.UNKNOWN)
                 published.append(self.part(delivery, "video", video_id))

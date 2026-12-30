@@ -1209,7 +1209,7 @@ class Store:
         if not reason.strip():
             raise ValueError("the reason must not be empty")
         ids = [str(i) for i in message_ids]
-        if published != bool(ids) or len(set(ids)) != len(ids) or any(i <= 0 for i in message_ids):
+        if published != bool(ids) or len(set(ids)) != len(ids) or any(type(i) is not int or i <= 0 for i in message_ids):
             raise ValueError("give every message ID once, as a positive number, for `published` and none for `not-published`")
         with self.lock(), self.db:  # the tick reconciles `unknown` under the same lock and would overwrite the answer
             self.db.execute("BEGIN IMMEDIATE")
@@ -1225,6 +1225,8 @@ class Store:
                                  "legacy receipts, not to the factory")
             known = {str(i) for i in delivery.external_ids.get("message_ids", [])}
             known |= {part.external_id for part in self.parts(tenant, delivery.id)}
+            # Older versions could checkpoint Telegram's provisional ID 0, which cannot identify a sent message.
+            known = {message_id for message_id in known if re.fullmatch(r"[1-9][0-9]*", message_id)}
             if known - set(ids):
                 raise ValueError(f"Telegram already returned message IDs {', '.join(sorted(known))}: "
                                  "close the delivery as published and list them too")

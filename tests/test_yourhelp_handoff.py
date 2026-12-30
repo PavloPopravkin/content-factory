@@ -75,6 +75,18 @@ def scheduled(ident, at):
     return slot, item
 
 
+def test_plan_offset_matches_legacy_wall_clock_in_import_and_handoff(tmp_path):
+    slot, item = scheduled("local-time", AT)
+    item["at"] += "+00:00"
+    write_json(tmp_path / "slots.json", [item])
+    write_json(tmp_path / "slots-state.json", {})
+    report = read_yourhelp(tmp_path / "slots.json", now=AT - timedelta(minutes=1))
+    entry, = report.entries
+    assert entry.at == AT
+    rows, _ = yourhelp_handoff.check_legacy(tmp_path, slot, require_plan=True)
+    assert rows[slot.id] == (entry.at, None)
+
+
 def guard_attempt(store, slot, state, *, channel=TARGET, step="send", continuation=None, method="post"):
     post_id = f"synthetic-post-{slot.id}-{channel}"
     with store.db:
@@ -1951,6 +1963,20 @@ def test_closing_keeps_the_ids_telegram_already_returned(rehearsal):
     assert result.exit_code == 0, result.output
     with Store(target, existing=True) as store:
         assert sorted(part.external_id for part in store.parts(tenant.slug, delivery.id)) == ["40", "41", "42"]
+
+
+def test_closing_ignores_provisional_telegram_ids_checkpointed_by_old_versions(rehearsal):
+    _, tenant, _, target, first, *_ = rehearsal
+    with Store(target) as store:
+        delivery = store.begin_delivery(first, TARGET)
+        store.checkpoint(delivery, Result(state=State.UNKNOWN,
+                         parts=[Part(tenant_slug=tenant.slug, delivery_id=delivery.id, kind="message", external_id="0")],
+                         external_ids=dict(chat_id="-1000000000001", message_ids=["0"])))
+    result = resolve(target, first, *PUBLISHED)
+    assert result.exit_code == 0, result.output
+    with Store(target, existing=True) as store:
+        delivery, = store.deliveries(tenant.slug, first.id)
+        assert delivery.state == State.PUBLISHED and delivery.external_ids["message_ids"] == ["41", "42"]
 
 
 def test_closing_is_atomic_and_refuses_while_a_tick_runs(rehearsal, monkeypatch):

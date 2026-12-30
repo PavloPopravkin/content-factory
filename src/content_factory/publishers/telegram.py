@@ -87,13 +87,13 @@ class TelegramPublisher(HttpPublisher):
 
     def _messages(self, delivery: Delivery, result: Any, kind: str) -> list[Part]:
         messages = result if isinstance(result, list) else [result]
-        valid = [m for m in messages if isinstance(m, dict) and m.get("message_id") is not None]
-        parts = [self.part(delivery, kind, m["message_id"]) for m in valid]
+        returned = [m.get("message_id") for m in messages if isinstance(m, dict)]
+        parts = [self.part(delivery, kind, mid) for mid in returned if type(mid) is int and mid > 0]
         if parts:
             ids = delivery.external_ids.get("message_ids", []) + [p.external_id for p in parts]
             self.save(delivery, ids={"chat_id": self.chat_id, "message_ids": ids}, parts=parts)
-        if not messages or len(valid) != len(messages):
-            raise UnknownResult("Telegram response missing message_id")
+        if not messages or len(parts) != len(messages):
+            raise UnknownResult("Telegram response missing message_id or containing an invalid message_id")
         return parts
 
     def _send_media(self, stack: ExitStack, media: list[Asset], caption: str) -> Any:
