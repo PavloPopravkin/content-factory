@@ -10,7 +10,8 @@
 | Веб-пост без апрува | В обычное время тот же пробный веб-пост получает `unknown_post` и ERROR. Счётчики связей, попыток и отправок сохраняются. Изоляция организаций покрыта тестом политики. |
 | Правка после апрува | Правка слота во временной БД фабрики сбрасывает апрув. Тик блокирует доставку, исходный DRAFT остаётся в Postiz. Изменения на стороне Postiz покрыты тестами политики. |
 | Недоступная фабрика | При остановке фабрики инструмент агента получает `policy_unreachable`. Новых отправок нет. После запуска сервис снова healthy. |
-| Матрица стенда | `CF_BM01_STAND=1 bash scripts/behavior-matrix.sh` требует 0 FAIL и 0 TODO. 27.12 на свежем стенде `a11905f2` получено 16 PASS, 0 FAIL, 2 TODO (альбом Telegram BM09 и исходники выпуска BM16). Доказательства в `/secure/automation/content-factory/evidence-20261227-bm/`. |
+| Матрица стенда | `CF_BM01_STAND=1 bash scripts/behavior-matrix.sh` требует 0 FAIL и 0 TODO. Полный прогон 27.12 на `a11905f2`: 16 PASS, 0 FAIL, 2 TODO. Дополнительный прогон 30.12 закрыл BM09 на `380d3138`. BM16 ждёт релизного образа и анонимно доступного дерева его точной ревизии. |
+| BM09: начало окна между частями отправки | `CF_BM01_STAND=1 bash scripts/behavior-matrix.sh --only BM09` принимает обе ветки, Instagram и Telegram. Подменный Telegram получает один `sendMediaGroup` с 10 ID. Guard отклоняет вторую часть с `shabbat_window`. Вторая отправка до Telegram не доходит. |
 | C7: голос на чистой установке | `scripts/clean-install-check.sh` даёт `PASS curator=offline voice=ok dist=build`. Фикстура проходит от голосового сообщения до результата STT. 27.12 прогон занял 2445 с, итог `FOREIGN unchanged` в `/var/tmp/cf-p12-20261226/live.out`. |
 | Health | `cf health run` против стенда: `db`, `ticks`, `guard_api`, `postiz` ok |
 
