@@ -47,7 +47,7 @@ STUBS = {
     "docker": """echo "docker $*" >> "$STUB/calls"; cat "$STUB/neighbours" """,
     # The linked restore itself: its counts, its exit code, and maybe a neighbour that restarts meanwhile.
     "heavy": """
-        echo "heavy $*" >> "$STUB/calls"
+        printf '%s %s\n' "${0##*/}" "$*" >> "$STUB/calls"
         [ ! -e "$STUB/neighbour-restarts" ] || echo restarted > "$STUB/neighbours"
         cat "$STUB/counts"
         exit "$(cat "$STUB/heavy-exit" 2>/dev/null || echo 0)"
@@ -244,8 +244,7 @@ def test_a_gate_that_does_not_answer_fails_the_check(machine):
 def backup(tmp_path, capsys):
     """Write the three receipts, `change` may break them first; returns the path of the linked one.
 
-    The generation is from the writer of postiz_prod_backup.sh, the other two have the shape of the accepted receipts of
-    21.12.2026 in /secure/backups/postiz-es-plan."""
+    The generation comes from the backup writer. The other two follow the linked restore receipt formats."""
     helper = runpy.run_path(str(ROOT / "ops/postiz_backup_checks.py"))
     directory, plan = tmp_path / "backups/20261228T062104Z", tmp_path / "plan"
     directory.mkdir(parents=True)
@@ -409,8 +408,12 @@ def test_the_linked_restore_writes_the_receipt_that_allows_the_change(machine, b
     given = json.loads(linked.read_text())
     result = restore_linked(machine, linked)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (f"heavy python3 -B temporal_restore_linked.py --sql-generation {given['history_generation']} "
-            f"--visibility-receipt {given['visibility_receipt']}") in machine.calls
+    command = [
+        "heavy", "python3", "-B", "temporal_restore_linked.py",
+        "--sql-generation", given["history_generation"],
+        "--visibility-receipt", given["visibility_receipt"],
+    ]
+    assert " ".join(command) in machine.calls
     passed(machine.run("before-caddy.sh", machine.write_env(), result.stdout.splitlines()[-1], machine.before),
            "CADDY MAY BE CHANGED")
 
