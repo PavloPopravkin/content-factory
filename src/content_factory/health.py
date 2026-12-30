@@ -588,7 +588,7 @@ class _Alerts:
         count = f"{len(rows)}+" if len(rows) == DIGEST_LIMIT else str(len(rows))
         text = (f"Отказы guard Postiz, всего {count}, с {datetime.fromisoformat(rows[0]['ts']).strftime('%H:%M')} "
                 f"по {datetime.fromisoformat(rows[-1]['ts']).strftime('%H:%M')} UTC. Причины {top}. Организации {orgs}. "
-                "Журнал в /factory/journal.")
+                "Журнал в /cf/journal?tab=guard.")
         self.send(text, f"health:guard:{rows[-1]['id']}")
         self.state.put("guard_cursor", {"ts": rows[-1]["ts"], "id": rows[-1]["id"], "alerted_at": stamp(self.now)}, self.now)
 

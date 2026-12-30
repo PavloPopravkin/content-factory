@@ -866,7 +866,7 @@ def test_guard_alert_waits_for_window_end(world):
     world.run()
     [message] = world.io.sent
     assert "Отказы guard Postiz, всего 3" in message["text"] and "unknown_post (3)" in message["text"]
-    assert ORG in message["text"] and "/factory/journal" in message["text"]
+    assert ORG in message["text"] and "/cf/journal?tab=guard" in message["text"]
     world.beat()
     world.run()
     assert len(world.io.sent) == 1                                   # the cursor moved on: no second digest
