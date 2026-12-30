@@ -350,8 +350,27 @@ refresh_reason() {
     esac
 }
 
+# Match shadow_yh_refresh.sh: check the physical directory and, for a DB symlink, its target too.
+refresh_has_sidecar() {
+    local dir path suffix target
+    dir=$(cd -- "${db%/*}" 2>/dev/null && pwd -P 2>/dev/null) || return 0
+    local paths=("$dir/${db##*/}")
+    if [[ -L "${paths[0]}" ]]; then
+        target=$(realpath -e -- "${paths[0]}" 2>/dev/null) || return 0
+        paths+=("$target")
+    fi
+    for path in "${paths[@]}"; do
+        for suffix in -wal -shm -journal; do
+            [[ -e "$path$suffix" || -L "$path$suffix" ]] && return 0
+        done
+    done
+    return 1
+}
+
 refresh_phases() {
     local name rc line stopped_id prior_inode prior_identity installed_inode
+    local poll_deadline poll_left poll_delay polls=0
+    local -r poll_window=90 poll_interval=5 retry_budget=390
     local prepared=() retention=(--check-manual "$db")
     if ! prove_owner; then
         failed+=("ownership (container is not the shadow one)")
@@ -417,9 +436,20 @@ refresh_phases() {
     phase refresh "$rc"
     if (( rc == 75 && ${#prepared[@]} && ! terminated )) && [[ $(refresh_reason) == 'current SQLite sidecar' ]]; then
         echo "refresh recovery: current SQLite sidecar"
-        # Give shutdown one short grace period. Recheck the guard and the same stopped container.
-        run 2 sleep 1 >/dev/null 2>&1 || { failed+=("refresh recovery interrupted"); return; }
-        if ! stateful_ok refresh 390; then failed+=("refresh recovery blocked: $block"); return; fi
+        if ! stateful_ok refresh "$((poll_window + retry_budget))"; then failed+=("refresh recovery blocked: $block"); return; fi
+        if ! prove_owner "$stopped_id"; then failed+=("refresh recovery blocked: stopped ownership"); return; fi
+        poll_deadline=$((SECONDS + poll_window))
+        while refresh_has_sidecar; do
+            poll_left=$((poll_deadline - SECONDS))
+            if (( polls >= poll_window / poll_interval || poll_left <= 0 )); then
+                failed+=("refresh: current SQLite sidecar (exit 75), still present after waiting up to $poll_window s")
+                return
+            fi
+            poll_delay=$((poll_left < poll_interval ? poll_left : poll_interval))
+            run "$((poll_delay + 1))" sleep "$poll_delay" >/dev/null 2>&1 || { failed+=("refresh recovery interrupted"); return; }
+            (( ++polls ))
+        done
+        if ! stateful_ok refresh "$retry_budget"; then failed+=("refresh recovery blocked: $block"); return; fi
         if ! prove_owner "$stopped_id"; then failed+=("refresh recovery blocked: stopped ownership"); return; fi
         # The refresh lock protects the identity comparison and repeats retention on the staged copy.
         run 300 env CFS_YH_EXPECTED_DB_IDENTITY="$prior_identity" bash scripts/shadow_yh_refresh.sh \
