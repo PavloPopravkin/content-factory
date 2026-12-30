@@ -613,12 +613,37 @@ def test_duplicate_telegram_confirmations_are_reported_on_both_days(shadow, type
                 "reason": "duplicate_legacy_receipt"} in match["mismatches"]
 
 
+@pytest.mark.parametrize("second", ["journal-progress", "state-progress", "state-result", "undated-state"])
+def test_disjoint_telegram_progress_and_state_are_independent_evidence(shadow, second):
+    row = planned("p1", channels=("tgcamp",))
+    first_at, second_at = "2026-12-10T12:00+02:00", "2026-12-11T12:00+02:00"
+    first = {"id": "p1", "ts": first_at, "ch": "tgcamp", "event": "confirmed",
+             "result": {"tgcamp": {"message_ids": [41]}}}
+    part = {"message_ids": [42, 0]}
+    journal, state = [first], {}
+    if second == "journal-progress":
+        journal.append({"id": "p1", "ts": second_at, "ch": "tgcamp", "event": "progress", "progress": part})
+    elif second == "state-result":
+        state["p1"] = {"ts": second_at, "result": {"tgcamp": part}}
+    else:
+        progress = {"status": "inflight", "progress": part}
+        if second == "state-progress":
+            progress["ts"] = second_at
+        state["p1"] = {"delivery": {"anchor": second_at, "channels": {"tgcamp": progress}}}
+    snapshot(shadow, [row], journal=journal, state=state)
+    build_factory(shadow, captured_at="2026-12-12T04:00:00Z")
+    duplicate = {"channel_id": "yourhelp-tgcamp", "legacy_id": "p1", "reason": "duplicate_legacy_receipt"}
+    assert duplicate in run(shadow)["mismatches"]
+    assert (duplicate in run(shadow, DAY + timedelta(days=1))["mismatches"]) == (second != "undated-state")
+
+
 def test_telegram_album_progress_and_cumulative_confirmations_are_one_send(shadow):
     row = planned("p1", channels=("tgcamp",))
     receipt = {"tgcamp": {"message_ids": [41, 42]}}
     confirmed = {"id": "p1", "ts": "2026-12-10T12:01+02:00", "ch": "tgcamp",
                  "event": "confirmed", "result": receipt}
-    snapshot(shadow, [row], journal=[
+    snapshot(shadow, [row], state={"p1": {"delivery": {"anchor": confirmed["ts"], "channels": {"tgcamp": {
+        "status": "inflight", "ts": "2026-12-10T12:00:30+02:00", "progress": {"message_ids": [41, 0]}}}}}}, journal=[
         {"id": "p1", "ts": "2026-12-10T12:00+02:00", "ch": "tgcamp", "event": "progress",
          "progress": {"message_ids": [41]}},
         confirmed, confirmed | {"recovered": True},

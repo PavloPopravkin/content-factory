@@ -1972,11 +1972,16 @@ def test_closing_ignores_provisional_telegram_ids_checkpointed_by_old_versions(r
         store.checkpoint(delivery, Result(state=State.UNKNOWN,
                          parts=[Part(tenant_slug=tenant.slug, delivery_id=delivery.id, kind="message", external_id="0")],
                          external_ids=dict(chat_id="-1000000000001", message_ids=["0"])))
+        assert store.parts(tenant.slug, delivery.id) == []
+        assert "message_ids" not in store.deliveries(tenant.slug, first.id)[0].external_ids
     result = resolve(target, first, *PUBLISHED)
     assert result.exit_code == 0, result.output
     with Store(target, existing=True) as store:
         delivery, = store.deliveries(tenant.slug, first.id)
         assert delivery.state == State.PUBLISHED and delivery.external_ids["message_ids"] == ["41", "42"]
+        assert sorted(part.external_id for part in store.parts(tenant.slug, delivery.id)) == ["41", "42"]
+        assert {row[0] for row in store.db.execute("SELECT external_id FROM part WHERE delivery_id=?", (delivery.id,))} == {
+            "0", "41", "42"}
 
 
 def test_closing_is_atomic_and_refuses_while_a_tick_runs(rehearsal, monkeypatch):

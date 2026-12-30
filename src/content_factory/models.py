@@ -1,4 +1,5 @@
 from enum import StrEnum
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -23,6 +24,25 @@ class State(StrEnum):
     FAILED = "failed"
     UNKNOWN = "unknown"
     DEFERRED = "deferred"
+
+
+def telegram_message_id(value: object) -> bool:
+    return (type(value) is int and value > 0
+            or isinstance(value, str) and bool(re.fullmatch(r"[1-9][0-9]*", value)))
+
+
+def telegram_receipt_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """Keep the known positive IDs of a partial receipt, preserving its other fields."""
+    cleaned = dict(fields)
+    for key in ("message_id", "message_ids"):
+        value = cleaned.pop(key, None)
+        if isinstance(value, list):
+            valid = [item for item in value if telegram_message_id(item)]
+            if valid:
+                cleaned[key] = valid
+        elif telegram_message_id(value):
+            cleaned[key] = value
+    return cleaned
 
 
 class TenantKind(StrEnum):

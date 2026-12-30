@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from ..config import Tenant
 from ..models import (ActivePublisher, Asset, AssetOrigin, ChannelContent, Delivery, Kind, Part, Slot, State, TenantKind,
-                      imported_delivery_key)
+                      imported_delivery_key, telegram_message_id, telegram_receipt_fields)
 from ..storage import LegacyOwnershipError, Store, require_legacy_publishers
 
 KINDS = {"photos": Kind.POST, "post": Kind.POST, "carousel": Kind.POST, "slides": Kind.POST,
@@ -170,17 +170,12 @@ def _public_receipt_url(value: Any, provider: str) -> bool:
     return False
 
 
-def _telegram_message_id(item: Any) -> bool:
-    return (type(item) is int and item > 0
-            or isinstance(item, str) and bool(re.fullmatch(r"[1-9][0-9]*", item)))
-
-
 def public_ids(fields: dict[str, Any], provider: str) -> Iterator[int | str]:
     keys = {"ig": ("media_id", "id", "story_id", "story_ids"),
             "fb_page": ("post_id", "id", "video_id", "photo_id", "story_id", "story_ids"),
             "tg_channel": ("message_id", "message_ids")}.get(provider, PART_KINDS)
     ids = (item for key in keys for item in _external_ids(fields.get(key)))
-    return (item for item in ids if _telegram_message_id(item)) if provider == "tg_channel" else ids
+    return (item for item in ids if telegram_message_id(item)) if provider == "tg_channel" else ids
 
 
 def has_public_receipt(fields: Any, provider: str) -> bool:
@@ -190,7 +185,7 @@ def has_public_receipt(fields: Any, provider: str) -> bool:
         for key in ("message_id", "message_ids"):
             if key in fields:
                 ids = fields[key] if isinstance(fields[key], list) else [fields[key]]
-                if not ids or not all(_telegram_message_id(item) for item in ids):
+                if not ids or not all(telegram_message_id(item) for item in ids):
                     return False
     return (any((item > 0 if isinstance(item, int) else re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", item))
                 for item in public_ids(fields, provider))
@@ -217,7 +212,7 @@ def read_receipts(result: Any, at: datetime, *, channel: str | None = None,
         if (not public or (name == "gbp" and fields.get("state") not in (None, "LIVE"))
                 or (name in {"tt", "tiktok"} and fields.get("note") and not fields.get("url"))):
             state = State.UNKNOWN
-        receipts[name] = Receipt(at, fields, state)
+        receipts[name] = Receipt(at, telegram_receipt_fields(fields) if provider == "tg_channel" else fields, state)
     return receipts
 
 
@@ -227,6 +222,12 @@ def merge_receipts(target: dict[str, Receipt], incoming: dict[str, Receipt], *, 
         if previous is not None:
             # Follow-up journal rows may add ids or a permalink to a receipt already present in state.
             fields = previous.fields | {key: value for key, value in receipt.fields.items() if value not in (None, "")}
+            if CHANNEL_TYPES.get(channel) == "tg_channel":
+                ids = dict.fromkeys(str(item) for source in (previous, receipt)
+                                    for item in public_ids(source.fields, "tg_channel"))
+                if ids and set(ids) != {str(item) for item in public_ids(fields, "tg_channel")}:
+                    fields = {key: value for key, value in fields.items() if key != "message_id"}
+                    fields["message_ids"] = list(ids)
             state = State.PUBLISHED if State.PUBLISHED in (previous.state, receipt.state) else receipt.state
             at = min(previous.at, receipt.at)
             if confirmation_time and previous.state != receipt.state:
@@ -250,7 +251,7 @@ def _parts(delivery: Delivery, fields: dict[str, Any]) -> list[Part]:
     url = fields.get("url") or fields.get("permalink")
     for key, kind in PART_KINDS.items():
         for external_id in _external_ids(fields.get(key)):
-            if kind == "message" and not _telegram_message_id(external_id):
+            if kind == "message" and not telegram_message_id(external_id):
                 continue
             parts.append(Part(tenant_slug=delivery.tenant_slug, delivery_id=delivery.id, kind=kind,
                               external_id=str(external_id), url=url if isinstance(url, str) else None))

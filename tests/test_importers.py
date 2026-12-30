@@ -48,6 +48,40 @@ def test_yourhelp_provisional_telegram_ids_are_not_publication_evidence(tmp_path
     report = read_yourhelp(plan, now=NOW, for_match=for_match)
     entry, = report.entries
     assert entry.receipts["tgcamp"].state == State.UNKNOWN
+    assert entry.receipts["tgcamp"].fields["message_ids"] == [71]
+
+
+@pytest.mark.parametrize("status", ["progress", "confirmed"])
+def test_yourhelp_mixed_telegram_progress_preserves_known_ids(tmp_path, status):
+    row = {"id": "p1", "at": "2026-12-10T12:00", "kind": "photos", "channels": ["tgcamp", "fb"],
+           "caption": "Synthetic", "urls": ["https://example.test/a.jpg"]}
+    plan = write_json(tmp_path / "slots.json", [row])
+    write_journal(tmp_path / "posted.jsonl", [
+        {"id": "p1", "ts": "2026-12-10T12:01+02:00", "ch": "tgcamp", "event": status,
+         "progress": {"message_ids": [71, 0]}},
+        {"id": "p1", "ts": "2026-12-10T12:02+02:00", "ch": "fb", "event": "confirmed",
+         "result": {"fb": {"post_id": "fb-71"}}},
+    ])
+    entry, = read_yourhelp(plan, now=NOW, for_match=True).entries
+    assert entry.receipts["tgcamp"].state == State.UNKNOWN
+    assert entry.receipts["tgcamp"].fields["message_ids"] == [71]
+    assert entry.receipts["fb"].state == State.PUBLISHED
+
+
+@pytest.mark.parametrize("for_match", [False, True])
+def test_yourhelp_invalid_state_ids_do_not_replace_valid_journal_ids(tmp_path, for_match):
+    row = {"id": "p1", "at": "2026-12-10T12:00", "kind": "photos", "channels": ["tgcamp"],
+           "caption": "Synthetic", "urls": ["https://example.test/a.jpg"]}
+    plan = write_json(tmp_path / "slots.json", [row])
+    write_json(tmp_path / "slots-state.json", {"p1": {"status": "posted", "ts": "2026-12-10T12:02+02:00",
+               "result": {"tgcamp": {"message_ids": [0]}}}})
+    write_journal(tmp_path / "posted.jsonl", [
+        {"id": "p1", "ts": "2026-12-10T12:01+02:00", "ch": "tgcamp", "event": "confirmed",
+         "result": {"tgcamp": {"message_ids": [41]}}},
+    ])
+    entry, = read_yourhelp(plan, now=NOW, for_match=for_match).entries
+    assert entry.receipts["tgcamp"].state == State.PUBLISHED
+    assert entry.receipts["tgcamp"].fields["message_ids"] == [41]
 
 
 def make_tenant(root, slug, fixture):
