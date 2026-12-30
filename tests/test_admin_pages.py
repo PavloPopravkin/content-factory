@@ -17,6 +17,7 @@ from adminkit import Clock, FOREIGN, NOW, XSS, login, seed, settings, snapshot
 from content_factory import shabbat
 from content_factory.admin import screens, views
 from content_factory.admin.app import PLATFORM_SCREENS, TENANT_SCREENS, create_app
+from content_factory.admin.auth import Session
 from content_factory.config import load_tenant
 from content_factory.importers.common import Report, entry_from_plan, process_report, read_receipts
 from content_factory.models import ActivePublisher, Asset, Result, Role, Slot
@@ -449,8 +450,8 @@ def import_legacy_plan(store, tenant, now, tmp_path):
     store.register(tenant)
     raw = {"id": "legacy-post", "at": now.isoformat(), "kind": "post", "caption": "Legacy post"}
 
-    def apply(result, *, with_plan=True):
-        row = {**raw, "channels": ["tg", "fb"]} if with_plan else raw
+    def apply(result, *, with_plan=True, targets=("tg", "fb")):
+        row = {**raw, "channels": list(targets)} if with_plan else raw
         entry = entry_from_plan(row, tmp_path, ZoneInfo(tenant.timezone), [], read_receipts(result, now))
         process_report(tenant, "autopost", Report(entries=[entry]), store=store)
         slot, = store.slots(tenant.slug)
@@ -467,12 +468,16 @@ def test_plan_preserves_known_legacy_targets_without_creating_a_sendable_remaind
     assert views.plan_view(store, tenant.slug, data, {}, now)["totals"]["published"] == 1
     deliveries = store.deliveries(tenant.slug, slot.id)
 
-    assert import_legacy_plan(telegram) == slot
+    assert import_legacy_plan(telegram, targets=("tg", "fb", "ig", "unmapped-provider")) == slot
     plan = views.plan_view(store, tenant.slug, data, {}, now)
     row, = [item for day in plan["days"] for item in day["slots"]]
     assert row["channel_ids"] == ["tg", "fb"]
     assert ("not_sent", "no confirmation: fb") in row["chips"]
     assert plan["totals"]["published"] == 0
+    session = Session(tenant.slug, "test-org", "test-user", None, False, "test-csrf", now + timedelta(hours=1))
+    detail = views.slot_detail(store, session, slot, data, now)
+    assert {channel["id"] for channel in detail["channels"]} == {"tg", "fb"}
+    assert detail["slot"]["chips"] == row["chips"]
     assert slot.channel_ids == ["tg"]
     assert store.deliveries(tenant.slug, slot.id) == deliveries
 

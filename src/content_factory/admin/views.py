@@ -389,7 +389,8 @@ def served_type(asset: Asset) -> str | None:
 def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any], now: datetime,
                 img_hosts: tuple[str, ...] = ()) -> dict[str, Any]:
     slug = session.tenant_slug
-    row = slot_row(store, slug, slot, data, verify=True)
+    publication = store.legacy_publications(slug, [slot.id]).get(slot.id)
+    row = slot_row(store, slug, slot, data, verify=True, legacy_publication=publication)
     row.update(card_state(row, now, data["lang"]))
     for asset in row["media"]:
         asset["image_url"] = thumbnails(slot.id, [asset], img_hosts, data["lang"])["tiles"][0]["image_url"]
@@ -405,7 +406,7 @@ def slot_detail(store: Store, session: Session, slot: Slot, data: dict[str, Any]
     # A shadow plan (the old pipeline publishes) shows the post, not the factory's approval and hash machinery: there
     # those rows are never real, and red "could not be computed" reads as an error to the owner.
     return {"slot": row, "source": plan_source(store, slug, data["lang"]),
-            "channels": [c for c in channels if c["id"] in slot.channel_ids],
+            "channels": [c for c in channels if c["id"] in row["channel_ids"]],
             "approvals": approval_rows(store, slug, records, data, {slot.id: row}), "deliveries": deliveries, "guards": guards,
             "approve": approve_panel(store, session, row, data["lang"])}
 
