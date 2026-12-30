@@ -105,17 +105,28 @@ def _showcase_marker(slot: Slot, channel: Channel) -> dict[str, str]:
     return {"tenant_slug": slot.tenant_slug, "slot_id": slot.id, "channel_id": channel.id}
 
 
-def _plain_text(content: Any) -> str:
-    """Text without the markup, entities and spacing Postiz adds when it normalizes content."""
-    return "".join(html.unescape(re.sub(r"</?[a-zA-Z][^>]*>", "", str(content or ""))).split())
-
-
 _CREATE_CAPTION = "created-caption:"
 
 
 def draft_caption_fingerprint(caption: str) -> str:
     """Provisional draft evidence written before Postiz can create the draft."""
-    return _CREATE_CAPTION + hashlib.sha256(_plain_text(caption).encode()).hexdigest()
+    return _CREATE_CAPTION + hashlib.sha256(caption.encode()).hexdigest()
+
+
+def _matches_sent_caption(content: Any, expected: str) -> bool:
+    if not isinstance(content, str):
+        return False
+    # Postiz returns sanitized HTML. The draft protocol also accepts the content in a single paragraph.
+    # Only decode entities in text nodes without markup, so formatting, attributes and word boundaries survive.
+    variants = [content]
+    if content.startswith("<p>") and content.endswith("</p>"):
+        variants.append(content[3:-4])
+    for candidate in tuple(variants):
+        if "<" not in candidate:
+            decoded = html.unescape(candidate)
+            if not re.search(r"</?[a-zA-Z]|<!", decoded):
+                variants.append(decoded)
+    return any(draft_caption_fingerprint(candidate) == expected for candidate in variants)
 
 
 def fingerprint(post: dict[str, Any]) -> str:
@@ -154,7 +165,7 @@ class PostizPublisher(HttpPublisher):
         # Durable lookup of a draft mirrored earlier (Slot.postiz_post_ids, PLAN 4). None means "create inline".
         self.lookup_draft: Callable[[Slot, Channel], DraftRef | None] = lambda slot, channel: None
         self.record_replacement: Callable[[str, str, str], None] = lambda old_id, post_id, date: None
-        self.after_draft_update: Callable[[str, str], None] = lambda post_id, date: None
+        self.after_draft_update: Callable[[str, str, str], None] = lambda post_id, date, caption: None
         self.record_draft_fingerprint: Callable[[str, str], None] = lambda post_id, digest: None
         # True only if the guard journal PROVES nothing of this post went out (every attempt `none` or `failed`,
         # guard_journal.no_effect_proven; wired by the scheduler). Default is fail-closed.
@@ -280,11 +291,13 @@ class PostizPublisher(HttpPublisher):
         return next(iter(matches.values()), None)
 
     @staticmethod
-    def _checked_showcase_fingerprint(post: dict[str, Any], caption: str, expected: str | None = None) -> str:
+    def _checked_showcase_fingerprint(post: dict[str, Any], expected: str | None) -> str:
         content = post.get("content")
         if not isinstance(content, str):
             raise UnknownResult("Postiz draft is missing its text")
-        if draft_caption_fingerprint(content) != (expected or draft_caption_fingerprint(caption)):
+        if expected is None:
+            raise PublishRejected("Postiz draft has no saved evidence of the text sent")
+        if not _matches_sent_caption(content, expected):
             raise PublishRejected("Postiz draft text changed before its first confirmed read")
         return fingerprint(post)
 
@@ -296,8 +309,7 @@ class PostizPublisher(HttpPublisher):
         post_id = post["id"]
         remember(post_id)
         self._validate_draft(post, post_id, channel, (date,))
-        self.record_draft_fingerprint(post_id, self._checked_showcase_fingerprint(
-            post, slot.for_channel(channel.id).caption, expected))
+        self.record_draft_fingerprint(post_id, self._checked_showcase_fingerprint(post, expected))
         return post_id
 
     def draft_exists(self, ref: DraftRef, slot: Slot, channel: Channel) -> bool:
@@ -305,8 +317,7 @@ class PostizPublisher(HttpPublisher):
                                 slot=slot, missing_ok=True)
         if post is not None and (ref.fingerprint is None or ref.fingerprint.startswith(_CREATE_CAPTION)):
             # The budget can postpone the write well beyond this first successful read.
-            self.record_draft_fingerprint(ref.post_id, self._checked_showcase_fingerprint(
-                post, slot.for_channel(channel.id).caption, ref.fingerprint))
+            self.record_draft_fingerprint(ref.post_id, self._checked_showcase_fingerprint(post, ref.fingerprint))
         return post is not None
 
     def _read_draft(self, post_id: str, date: str, channel: Channel, *, pending_date: str | None = None,
@@ -354,7 +365,7 @@ class PostizPublisher(HttpPublisher):
         wire = _wire_settings(current)
         # Postiz replaces __type with the integration's own identifier ("instagram-standalone"); _validate_draft
         # has already checked the integration.
-        return (_plain_text(current.get("content")) == _plain_text(slot.caption)
+        return (_matches_sent_caption(current.get("content"), draft_caption_fingerprint(slot.caption))
                 and isinstance(wire, dict) and all(wire.get(k) == v for k, v in settings.items() if k != "__type"))
 
     def upsert_draft(self, slot: Slot, channel: Channel, media: list[Asset], *, note: Callable[[dict], None],
@@ -364,7 +375,7 @@ class PostizPublisher(HttpPublisher):
                      uploaded_images: tuple[dict, ...] = (),
                      before_create: Callable[[], None] = lambda: None,
                      before_update: Callable[[str, str, str], None] = lambda post_id, current_date, date: None,
-                     after_update: Callable[[str, str], None] = lambda post_id, date: None) -> DraftRef:
+                     after_update: Callable[[str, str, str], None] = lambda post_id, date, caption: None) -> DraftRef:
         """Create or re-sync the DRAFT mirror from the slot. `note` journals ids durably and MUST raise if it
         cannot: it is called right after Postiz returns the post id and again with the fingerprint, both before
         any promote. A re-sync overwrites only what the factory itself wrote: the draft must still match the
@@ -395,8 +406,8 @@ class PostizPublisher(HttpPublisher):
                 digest = fingerprint(current)
                 if existing.fingerprint and existing.fingerprint.startswith(_CREATE_CAPTION):
                     if showcase:
-                        self.record_draft_fingerprint(existing.post_id, self._checked_showcase_fingerprint(
-                            current, slot.caption, existing.fingerprint))
+                        self.record_draft_fingerprint(existing.post_id,
+                            self._checked_showcase_fingerprint(current, existing.fingerprint))
                     # The due tick can still restore the approved plan in the verified DRAFT.
                 elif (existing.fingerprint is None or digest == existing.fingerprint
                         or self._own_lost_update(current, existing, slot, settings)):
@@ -418,16 +429,18 @@ class PostizPublisher(HttpPublisher):
                 # The first update can be refused too. Keep Postiz's normalized draft as the baseline.
                 created = self._read_draft(post_id, date, channel)
                 assert created is not None
-                self.record_draft_fingerprint(post_id, self._checked_showcase_fingerprint(created, slot.caption))
+                self.record_draft_fingerprint(post_id,
+                    self._checked_showcase_fingerprint(created, draft_caption_fingerprint(slot.caption)))
         else:
             post_id = existing.post_id
         # State-neutral update: the controller validates it as a real publication (provider rules, length).
         before_update(post_id, current_date, date)
         self._write(self._body("update", date, channel, slot.caption, images, settings, post_id), channel, post_id)
-        after_update(post_id, date)
+        after_update(post_id, date, slot.caption)
         post = self._read_draft(post_id, date, channel)
         assert post is not None
-        digest = self._checked_showcase_fingerprint(post, slot.caption) if showcase else fingerprint(post)
+        digest = (self._checked_showcase_fingerprint(post, draft_caption_fingerprint(slot.caption))
+                  if showcase else fingerprint(post))
         ref = DraftRef(post_id, date, digest, tuple(image["path"] for image in images))
         note(ref.ids(STAGE_VERIFIED))
         return ref

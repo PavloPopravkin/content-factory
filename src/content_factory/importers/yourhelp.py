@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from ..models import Kind, State
+from ..models import Kind, State, telegram_receipt_fields
 from .common import (CHANNEL_TYPES, VIDEO, Entry, Receipt, Report, entry_from_plan, has_public_receipt, identifier,
                      journal_rows, merge_receipts, public_ids, read_json, read_receipts, reference, strings, time_at)
 
@@ -33,12 +33,18 @@ class YourHelpReport(Report):
 
 def _progress_receipt(at: datetime, status: str, progress: dict, channel: str, *, for_match: bool) -> Receipt | None:
     # Telegram may have sent just one piece. An Instagram media_id follows media_publish.
+    if CHANNEL_TYPES[channel] == "tg_channel":
+        raw = {key: progress[key] for key in ("message_id", "message_ids") if key in progress}
+        if status == "confirmed" and has_public_receipt(raw, "tg_channel"):
+            return Receipt(at, raw)
+        if raw or status in ("unknown", "confirmed"):
+            return Receipt(at, telegram_receipt_fields(raw), State.UNKNOWN)
+        return None
     public = {key: progress[key] for key in ("message_ids", "media_id") if progress.get(key)}
-    if for_match or CHANNEL_TYPES[channel] == "tg_channel":
+    if for_match:
         public = {key: value for key, value in public.items() if has_public_receipt({key: value}, CHANNEL_TYPES[channel])}
     container = progress.get("container")
-    unproved_id = CHANNEL_TYPES[channel] == "tg_channel" and "message_ids" in progress and not public
-    if (status == "confirmed" and (public or (not for_match and not container and not unproved_id))) or public.get("media_id"):
+    if (status == "confirmed" and (public or (not for_match and not container))) or public.get("media_id"):
         return Receipt(at, public)
     if public or status in ("unknown", "confirmed") or (for_match and container):
         fields = {"container": container} if container else {}
@@ -195,13 +201,48 @@ def planned_entry(row: dict, parent: Path) -> Entry:
     return _entry(row, parent, {})
 
 
-def _duplicate_confirmations(records: dict[frozenset[str], tuple[datetime, bool]]) -> set[datetime]:
+TelegramEvidence = dict[frozenset[str], tuple[datetime | None, bool]]
+
+
+def _record_telegram_evidence(records: TelegramEvidence, fields: dict, at: datetime | None, *,
+                              confirmed: bool = False) -> None:
+    ids = frozenset(str(item) for item in public_ids(fields, "tg_channel"))
+    if not ids:
+        return
+    previous = records.get(ids)
+    if previous is None:
+        records[ids] = at, confirmed
+    else:
+        earlier, was_confirmed = previous
+        if at is not None and (earlier is None or (confirmed and not was_confirmed)
+                               or (confirmed == was_confirmed and at < earlier)):
+            records[ids] = at, confirmed or was_confirmed
+
+
+def _state_telegram_evidence(records: TelegramEvidence, state: dict) -> None:
+    if not records and not state:
+        return
+    state_at = time_at(state["ts"], KYIV) if state.get("ts") else None
+    delivery = (state.get("delivery") or {}).get("channels") or {}
+    channel = delivery.get("tgcamp") or {}
+    channel_at = time_at(channel["ts"], KYIV) if channel.get("ts") else state_at
+    result = state.get("result") or {}
+    result = result.get("tgcamp") if isinstance(result, dict) else None
+    if isinstance(result, dict) and not result.get("error"):
+        _record_telegram_evidence(records, result, state_at if state_at is not None else channel_at)
+    progress = channel.get("progress")
+    if isinstance(progress, dict):
+        _record_telegram_evidence(records, progress, channel_at, confirmed=(
+            channel.get("status") == "confirmed" and has_public_receipt(progress, "tg_channel")))
+
+
+def _duplicate_confirmations(records: TelegramEvidence) -> set[datetime]:
     # Old untyped results can include a subset of a later complete album. Only a typed terminal event
     # proves that a non-identical subset is itself a separate confirmation.
     final = {ids: (at, explicit) for ids, (at, explicit) in records.items()
              if explicit or not any(ids < other for other in records)}
     return {at for ids, (at, explicit) in final.items()
-            if any(ids != other and (ids.isdisjoint(other) or explicit and other_explicit)
+            if at is not None and any(ids != other and (ids.isdisjoint(other) or explicit and other_explicit)
                    for other, (_, other_explicit) in final.items())}
 
 
@@ -223,7 +264,7 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
     journal = defaultdict(dict)
     journal_times: dict[str, datetime] = {}
     journal_channels: dict[str, dict[str, datetime]] = defaultdict(dict)
-    tgcamp_confirmations: dict[str, dict[frozenset[str], tuple[datetime, bool]]] = defaultdict(dict)
+    tgcamp_confirmations: dict[str, TelegramEvidence] = defaultdict(dict)
     if journal_path is not None:
         for record in journal_rows(journal_path):
             try:
@@ -246,13 +287,9 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
             explicit = channel == "tgcamp" and record.get("event") == "confirmed"
             legacy_confirmation = "ch" not in record and "event" not in record
             telegram = receipts.get("tgcamp")
-            if (for_match and (explicit or legacy_confirmation)
-                    and telegram is not None and telegram.state == State.PUBLISHED):
-                ids = frozenset(str(item) for item in public_ids(telegram.fields, "tg_channel"))
-                if ids:
-                    old = tgcamp_confirmations[legacy_id].get(ids)
-                    if old is None or (explicit and not old[1]) or (explicit == old[1] and at < old[0]):
-                        tgcamp_confirmations[legacy_id][ids] = (at, explicit)
+            if for_match and (channel == "tgcamp" or legacy_confirmation) and telegram is not None:
+                _record_telegram_evidence(tgcamp_confirmations[legacy_id], telegram.fields, at,
+                                          confirmed=explicit and telegram.state == State.PUBLISHED)
             merge_receipts(journal[legacy_id], receipts, confirmation_time=for_match)
             progress = progress or {}
             if for_match:
@@ -266,9 +303,10 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
                 receipt = _progress_receipt(at, record.get("event", ""), progress, channel, for_match=for_match)
                 if receipt is not None:
                     merge_receipts(journal[legacy_id], {channel: receipt}, confirmation_time=for_match)
+                    if for_match and channel == "tgcamp":
+                        _record_telegram_evidence(tgcamp_confirmations[legacy_id], receipt.fields, at,
+                                                  confirmed=(receipt.state == State.PUBLISHED))
 
-    report.duplicate_tgcamp = {legacy_id: times for legacy_id, receipts in tgcamp_confirmations.items()
-                              if (times := _duplicate_confirmations(receipts))}
     seen = set()
     for row in rows:
         try:
@@ -284,6 +322,9 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
             receipts = dict(journal.get(legacy_id, {}))
             inline = row if row.get("status") or row.get("result") else {}
             combined = saved | inline
+            if for_match:
+                _state_telegram_evidence(tgcamp_confirmations[legacy_id], saved)
+                _state_telegram_evidence(tgcamp_confirmations[legacy_id], inline)
             state_receipts = _state_receipts(row, combined, for_match=for_match)
             merge_receipts(receipts, state_receipts, confirmation_time=for_match)
             attempted = legacy_id in journal_times or (
@@ -330,6 +371,7 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
                     raise ValueError("invalid legacy state")
                 fallback = journal_times.get(legacy_id)
                 if saved and _has_attempt(saved):
+                    _state_telegram_evidence(tgcamp_confirmations[legacy_id], saved)
                     state_receipts = _state_receipts(None, saved, for_match=True)
                     merge_receipts(receipts, state_receipts, confirmation_time=True)
                     fallback = fallback or _state_time(None, saved)
@@ -343,4 +385,6 @@ def read_yourhelp(source: Path, *, state_path: Path | None = None, journal_path:
                 report.warnings.append("ignored malformed YourHelp state for a missing plan row")
             if receipts:
                 report.orphan_receipts[legacy_id] = receipts
+    report.duplicate_tgcamp = {legacy_id: times for legacy_id, receipts in tgcamp_confirmations.items()
+                              if (times := _duplicate_confirmations(receipts))}
     return report

@@ -84,12 +84,12 @@ def _draft_ref(row: sqlite3.Row) -> DraftRef:
 
 
 def _wire_draft_update(store: Store, adapter: PostizPublisher, key: tuple[str, str, str]) -> None:
-    def after(post_id: str, date: str) -> None:
+    def after(post_id: str, date: str, caption: str) -> None:
         # A successful rewrite invalidates the old wire fingerprint. GET /posts determines the new one
         # after Postiz normalizes the content. A 429 on that read must leave the rewrite retryable.
         with store.db:
-            store.db.execute(f"""UPDATE postiz_draft SET publish_date=?,pending_date=NULL,fingerprint=NULL,slot_hash=NULL
-                WHERE {_DRAFT_KEY} AND post_id=?""", (date, *key, post_id))
+            store.db.execute(f"""UPDATE postiz_draft SET publish_date=?,pending_date=NULL,fingerprint=?,slot_hash=NULL
+                WHERE {_DRAFT_KEY} AND post_id=?""", (date, draft_caption_fingerprint(caption), *key, post_id))
 
     def verified(post_id: str, digest: str) -> None:
         with store.db:

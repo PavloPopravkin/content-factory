@@ -19,7 +19,8 @@ from pydantic import AwareDatetime
 
 from .config import Tenant
 from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, ChannelContent, Delivery, Member, Model, Part, Result,
-                     Role, Slot, State, is_imported_delivery_key, new_id)
+                     Role, Slot, State, is_imported_delivery_key, new_id, telegram_message_id,
+                     telegram_receipt_fields)
 
 HASH_VERSION = 2
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}")
@@ -636,7 +637,8 @@ class Store:
         return {r[0] for r in self.db.execute(self._CHANNEL_MEDIA + """
             SELECT asset_id FROM media JOIN delivery d USING (tenant_slug,slot_id,channel_id)
             WHERE d.state IN ('submitting','accepted','published','unknown')
-               OR EXISTS (SELECT 1 FROM part p WHERE p.tenant_slug=d.tenant_slug AND p.delivery_id=d.id)""",
+               OR EXISTS (SELECT 1 FROM part p WHERE p.tenant_slug=d.tenant_slug AND p.delivery_id=d.id
+                 AND (p.kind<>'message' OR (p.external_id GLOB '[1-9]*' AND p.external_id NOT GLOB '*[^0-9]*')))""",
                                                {"tenant": tenant})}
 
     def pending_slot_assets(self, tenant: str) -> list[tuple[str, str]]:
@@ -1202,7 +1204,7 @@ class Store:
         result = []
         for row in self.db.execute(query + " ORDER BY created_at,id", params):
             data = dict(row)
-            data["external_ids"] = json.loads(data["external_ids"])
+            data["external_ids"] = telegram_receipt_fields(json.loads(data["external_ids"]))
             result.append(Delivery.model_validate(data))
         return result
 
@@ -1298,8 +1300,6 @@ class Store:
                                  "legacy receipts, not to the factory")
             known = {str(i) for i in delivery.external_ids.get("message_ids", [])}
             known |= {part.external_id for part in self.parts(tenant, delivery.id)}
-            # Older versions could checkpoint Telegram's provisional ID 0, which cannot identify a sent message.
-            known = {message_id for message_id in known if re.fullmatch(r"[1-9][0-9]*", message_id)}
             if known - set(ids):
                 raise ValueError(f"Telegram already returned message IDs {', '.join(sorted(known))}: "
                                  "close the delivery as published and list them too")
@@ -1316,8 +1316,10 @@ class Store:
         return state
 
     def parts(self, tenant: str, delivery_id: str) -> list[Part]:
+        # Keep old raw rows for audit. Telegram's provisional ID 0 never identifies a public part.
         return [Part.model_validate(dict(r)) for r in self.db.execute(
-            "SELECT * FROM part WHERE tenant_slug=? AND delivery_id=? ORDER BY rowid", (tenant, delivery_id))]
+            "SELECT * FROM part WHERE tenant_slug=? AND delivery_id=? ORDER BY rowid", (tenant, delivery_id))
+                if r["kind"] != "message" or telegram_message_id(r["external_id"])]
 
     def channel_attempts(self, tenant: str) -> list[tuple[str, str, datetime]]:
         """(slot_id, channel_id, attempted_at) per delivery: a channel's day is its own attempt time, which
