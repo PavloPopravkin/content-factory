@@ -811,25 +811,35 @@ class Store:
 
     def check_approval(self, slot: Slot) -> Slot:
         if slot.approved_version is not None:
+            approval_row = self._last_live_approval_rowid(slot)
             try:
-                valid = slot.approved_hash == self.content_hash(slot) and self._journaled(slot)
+                valid = approval_row is not None and slot.approved_hash == self.content_hash(slot)
             except (ValueError, OSError):
                 valid = False
             if not valid:
                 with self.db:
-                    self.db.execute("UPDATE slot SET approved_version=NULL,approved_hash=NULL WHERE tenant_slug=? AND id=?",
-                                    (slot.tenant_slug, slot.id))
-                    self._event(slot.tenant_slug, "approval_reset", slot_id=slot.id,
-                                details={"version": slot.approved_version, "reason": "content or approval record changed"})
+                    # Hashing can overlap a new approval, including a reapproval with the same digest.
+                    self.db.execute("BEGIN IMMEDIATE")
+                    if self._last_live_approval_rowid(slot) == approval_row:
+                        changed = self.db.execute("""UPDATE slot SET approved_version=NULL,approved_hash=NULL
+                            WHERE tenant_slug=? AND id=? AND version=? AND approved_version=? AND approved_hash IS ?""",
+                            (slot.tenant_slug, slot.id, slot.version, slot.approved_version, slot.approved_hash)).rowcount
+                        if changed:
+                            self._event(slot.tenant_slug, "approval_reset", slot_id=slot.id,
+                                        details={"version": slot.approved_version,
+                                                 "reason": "content or approval record changed"})
                 slot.approved_version = None
                 slot.approved_hash = None
         return slot
 
+    def _last_live_approval_rowid(self, slot: Slot) -> int | None:
+        return self.db.execute("""SELECT MAX(rowid) FROM approval WHERE tenant_slug=? AND slot_id=? AND slot_version=?
+            AND content_hash=? AND via!='import'""",
+            (slot.tenant_slug, slot.id, slot.approved_version, slot.approved_hash)).fetchone()[0]
+
     def _journaled(self, slot: Slot) -> bool:
         """The slot columns are a cache: an approval counts only while a live approval row backs it."""
-        return self.db.execute("""SELECT 1 FROM approval WHERE tenant_slug=? AND slot_id=? AND slot_version=?
-            AND content_hash=? AND via!='import'""",
-            (slot.tenant_slug, slot.id, slot.approved_version, slot.approved_hash)).fetchone() is not None
+        return self._last_live_approval_rowid(slot) is not None
 
     # --- approvers --------------------------------------------------------------------------------------------
 
@@ -888,6 +898,8 @@ class Store:
         if expires_at.tzinfo is None or expires_at <= now:
             raise ApprovalError("card expiry must be a future timestamp with a UTC offset")
         slot = self.get_slot(tenant, slot_id)
+        if slot.missed:
+            raise ApprovalError("cannot approve a missed slot; create a new slot")
         _, media = self._pinned(slot)
         fingerprint = self.content_hash(slot, media=media)
         challenge = ApprovalChallenge(tenant_slug=tenant, slot_id=slot_id, nonce=secrets.token_urlsafe(12),
@@ -921,6 +933,8 @@ class Store:
         slot = self.get_slot(tenant, slot_id)
         try:
             self._authorize(tenant, actor, via)  # fail fast, before hashing large files; repeated under the lock
+            if slot.missed:
+                raise ApprovalError("cannot approve a missed slot; create a new slot")
             original_media, media = self._pinned(slot)
             fingerprint = self.content_hash(slot, media=media)
             with self.db:
@@ -994,11 +1008,14 @@ class Store:
         self.db.execute("""UPDATE postiz_mirror_work SET next_attempt_at=NULL,write_failures=0
             WHERE tenant_slug=? AND slot_id=?""", (tenant, slot_id))
 
-    def miss(self, slot: Slot) -> None:
+    def miss(self, slot: Slot) -> bool:
         with self.db:
-            self.db.execute("UPDATE slot SET missed=1 WHERE tenant_slug=? AND id=?", (slot.tenant_slug, slot.id))
-            self._reset_postiz_mirror_backoff(slot.tenant_slug, slot.id)
-            self._event(slot.tenant_slug, "slot_missed", slot_id=slot.id)
+            changed = self.db.execute("""UPDATE slot SET missed=1 WHERE tenant_slug=? AND id=? AND version=? AND at=?
+                AND NOT (missed OR cancelled)""", (slot.tenant_slug, slot.id, slot.version, utc_text(slot.at))).rowcount
+            if changed:
+                self._reset_postiz_mirror_backoff(slot.tenant_slug, slot.id)
+                self._event(slot.tenant_slug, "slot_missed", slot_id=slot.id)
+        return bool(changed)
 
     def beat_start(self, tenant: str, service: str, at: datetime) -> None:
         """A tick took the lock (migration 011). The row reads "running" until `beat_end` clears that."""
@@ -1093,6 +1110,8 @@ class Store:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             slot = self.get_slot(tenant, slot_id)
+            if slot.missed:
+                raise ValueError("cannot revise a missed slot; create a new slot")
             if self.deliveries(tenant, slot_id):
                 raise ValueError("cannot revise a slot after delivery started; create a new slot")
             candidate = Slot.model_validate({**slot.model_dump(), "caption": slot.caption if caption is None else caption,
@@ -1101,7 +1120,7 @@ class Store:
                                             **({} if channel_content is None else {"channel_content": channel_content})})
             # The legacy loader may not move the promised boundary slot, so the factory may not either.
             if (tenant == YOURHELP_TGCAMP[0] and utc_text(candidate.at) != utc_text(slot.at)
-                    and not slot.cancelled and not slot.missed and self.db.execute(
+                    and not slot.cancelled and self.db.execute(
                         """SELECT 1 FROM publisher_handoff WHERE tenant_slug=? AND channel_id=? AND next_slot_id=?""",
                         (*YOURHELP_TGCAMP, slot_id)).fetchone()):
                 raise ValueError("cannot move the selected handoff slot before the next publisher handoff")

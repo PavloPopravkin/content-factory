@@ -542,9 +542,9 @@ def _tick(store: Store, tenant: Tenant, clock: Callable[[], datetime], factory: 
         deliveries = {d.channel_id: d for d in store.deliveries(tenant.slug, slot.id)}
         pending = [c for c in owned if c not in deliveries or deliveries[c].state == State.DEFERRED]
         if pending and _late(slot, tenant, at):
-            store.miss(slot)
-            report.missed += 1
-            emit(f"missed {slot.id}: maximum lateness exceeded")
+            if store.miss(slot):
+                report.missed += 1
+                emit(f"missed {slot.id}: maximum lateness exceeded")
             continue
         for channel_id in owned:
             previous = deliveries.get(channel_id)

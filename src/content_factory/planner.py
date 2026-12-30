@@ -61,7 +61,7 @@ def admit(slot: Slot, tenant: Tenant, existing: list[Slot], *,
     """Return [] on admission, otherwise stable human-readable policy violations.
 
     channel_attempts, when given, is (slot_id, channel_id, attempted_at) per real delivery (Store.channel_attempts).
-    Sending passes it so a channel's daily cap counts that channel's own attempt time; planning leaves it None and
+    Sending passes it so channel caps and gaps use actual delivery times. Planning leaves it None and
     counts every other slot against each channel it targets."""
     if slot.tenant_slug != tenant.slug:
         return ["tenant mismatch"]
@@ -76,10 +76,15 @@ def admit(slot: Slot, tenant: Tenant, existing: list[Slot], *,
                 for s in others)
     if daily >= tenant.schedule.daily_caps[slot.kind]:
         violations.append(f"daily cap: {slot.kind}")
+    used = ([(channel, s.at) for s in others for channel in s.channel_ids] if channel_attempts is None else
+            [(channel, at) for slot_id, channel, at in channel_attempts if slot_id != slot.id])
+    gap_times = [s.at for s in others]
+    if channel_attempts is not None:
+        gap_times.extend(at for _, at in used)
     # Gaps are elapsed time, not wall-clock subtraction across DST folds.
     if any(
-        abs((s.at.astimezone(timezone.utc) - slot.at.astimezone(timezone.utc)).total_seconds())
-        < tenant.schedule.min_gap_minutes * 60 for s in others
+        abs((at.astimezone(timezone.utc) - slot.at.astimezone(timezone.utc)).total_seconds())
+        < tenant.schedule.min_gap_minutes * 60 for at in gap_times
     ):
         violations.append("minimum gap between posts")
     minute = local.hour * 60 + local.minute
@@ -87,10 +92,6 @@ def admit(slot: Slot, tenant: Tenant, existing: list[Slot], *,
     if not (start <= minute < end if start < end else minute >= start or minute < end):
         violations.append("outside working hours")
     violations.extend(blackout_violations(slot.at, tenant))
-    if channel_attempts is None:
-        used = [(channel, s.at) for s in others for channel in s.channel_ids]
-    else:
-        used = [(channel, at) for slot_id, channel, at in channel_attempts if slot_id != slot.id]
     for channel_id in slot.channel_ids:
         cap = tenant.schedule.per_channel_caps.get(channel_id)
         if cap is not None and sum(channel == channel_id and at.astimezone(ZoneInfo(tenant.timezone)).date()
