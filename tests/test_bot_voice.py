@@ -311,7 +311,8 @@ def test_done_with_no_batch_and_during_shabbat(world):
     assert world.gw.sessions.current(BOT, SINGLE) is None
     window = world.window()
     world.clock.now = window.start
-    world.post(message(2, SINGLE, text="Матеріали до поста"))
+    world.io.files[(BOT, "p1")] = b"photo bytes"
+    world.post(message(2, SINGLE, photo="p1", caption="Матеріали до поста"))
     batch = world.gw.sessions.current(BOT, SINGLE)
     world.post(message(3, SINGLE, text="ГОТОВО"))
     world.clock.advance(seconds=1)

@@ -29,6 +29,7 @@ from typing import Any
 import uuid
 
 from ..config import ShabbatLocation
+from ..curator import BOT_BATCH_MEDIA_LIMIT
 from ..media.qa import Lease, Transcriber, WindowClosed as LeaseWindowClosed
 from ..models import Asset, AssetOrigin, IngressKind, Member
 from ..shabbat import Verdict
@@ -41,6 +42,8 @@ from .voice import InvalidAudio, VOICE_RUNTIME
 log = logging.getLogger(__name__)
 
 RETRY_AFTER_S = 60  # a media download that failed for an unknown reason is tried again no sooner than this
+MEDIA_NOT_FOUND_LIMIT = 3
+MEDIA_DOWNLOAD_UNAVAILABLE = "media_download_unavailable"
 VOICE_MAX_ATTEMPTS = 3
 VOICE_RETRY_STEP = timedelta(seconds=60)
 EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/heic": ".heic", "image/webp": ".webp",
@@ -202,6 +205,20 @@ def batch_notes(db: sqlite3.Connection, tenant_slug: str, batch_id: str) -> str 
     return "\n\n".join(notes)
 
 
+def batch_media_issue(db: sqlite3.Connection, batch_id: str) -> str | None:
+    """The bot and curator agree which attachments may form one draft."""
+    available, unavailable = db.execute("""SELECT count(*) FILTER (WHERE media_error IS NULL),
+        count(*) FILTER (WHERE media_error=?) FROM ingress_update WHERE batch_id=? AND kind='media'""",
+                                        (MEDIA_DOWNLOAD_UNAVAILABLE, batch_id)).fetchone()
+    if unavailable:
+        return MEDIA_DOWNLOAD_UNAVAILABLE
+    if available > BOT_BATCH_MEDIA_LIMIT:
+        return "batch_media_limit"
+    if not available:
+        return "batch_needs_media"
+    return None
+
+
 class Ingress:
     def __init__(self, store: Store, sessions: Sessions,
                  on_reject: Callable[[IngressRow, str], None] | None = None) -> None:
@@ -257,6 +274,10 @@ class Ingress:
             if current is not None and (at >= current.expires_at  # the silence ended before this item arrived
                                         or (current.tenant_slug is not None and current.tenant_slug not in allowed)):
                 s.close(current, at)
+                current = None
+            # Pending updates are processed in Telegram order. A newer photo still starts a new batch
+            # when its webhook reached us before the finish command.
+            if current is not None and current.finish_requested and parsed.kind == IngressKind.MEDIA:
                 current = None
             batch = None
             if parsed.media_group_id:
@@ -347,6 +368,9 @@ class Ingress:
             self._reject(row, "too_large", report)
             return
         except Rejected as exc:
+            if not voice and isinstance(exc, DownloadRejected) and exc.code == 404:
+                self._retry_missing_media(row, report, clock())
+                return
             # Keep refreshing refused photo/video URLs as before. A rate limit is temporary for any file.
             if exc.retry_after is not None or exc.code == 429 or (isinstance(exc, DownloadRejected) and not voice):
                 retry_at = clock() + timedelta(seconds=(exc.retry_after or RETRY_AFTER_S) + 1)
@@ -382,6 +406,22 @@ class Ingress:
             return
         self._link(row, asset.id)
         self._retry_at.pop((row.bot_id, row.update_id), None)
+
+    def _retry_missing_media(self, row: IngressRow, report: MaterializeReport, now: datetime) -> None:
+        # A fresh getFile link still returned 404. Count those replies in the tenant journal so
+        # restarting the pump cannot reset this budget. Only definite file refusals spend it.
+        assert row.tenant_slug is not None
+        with immediate(self.db):
+            self.store._event(row.tenant_slug, "bot_media_not_found",
+                              details={"bot_id": row.bot_id, "update_id": row.update_id})
+            attempts = self.db.execute("""SELECT count(*) FROM event_log WHERE tenant_slug=?
+                AND event='bot_media_not_found' AND json_extract(details, '$.bot_id')=?
+                AND json_extract(details, '$.update_id')=?""",
+                                       (row.tenant_slug, row.bot_id, row.update_id)).fetchone()[0]
+            if attempts >= MEDIA_NOT_FOUND_LIMIT:
+                self._reject(row, MEDIA_DOWNLOAD_UNAVAILABLE, report)
+                return
+        self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=RETRY_AFTER_S + 1)
 
     def _transcribe(self, row: IngressRow, dest: Path, transcriber: Transcriber, previous_attempts: int,
                     allow: Callable[[], bool], clock: Callable[[], datetime],

@@ -45,6 +45,7 @@ def test_get_file_rate_limit_without_error_code(io, respx_mock, tmp_path, header
 
 
 @pytest.mark.parametrize("response", [httpx.Response(502, text="bad gateway"), httpx.Response(200, json={"nope": 1}),
+                                      httpx.Response(429, text="proxy", headers={"Retry-After": "6"}),
                                       httpx.Response(200, json={"ok": True, "result": {"no_id": 1}}),
                                       httpx.Response(500, json={"ok": False, "error_code": 500})])
 def test_unreadable_or_server_error_answers_are_uncertain(io, respx_mock, response):

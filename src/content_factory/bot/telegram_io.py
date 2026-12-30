@@ -110,6 +110,8 @@ class HttpTelegramIO:
         if response.status_code >= 500:
             raise Uncertain(f"{method}: HTTP {response.status_code}")
         retry = data.get("parameters", {}).get("retry_after") if isinstance(data.get("parameters"), dict) else None
+        if response.status_code == 429 and data["ok"] is False:
+            retry = _retry_after(response)
         raise Rejected(f"{method}: {data.get('error_code', response.status_code)} {data.get('description', '')}"[:200],
                        code=data.get("error_code"), retry_after=retry if isinstance(retry, (int, float)) else None)
 

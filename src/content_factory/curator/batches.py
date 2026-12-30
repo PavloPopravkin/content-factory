@@ -2,7 +2,7 @@
 from collections.abc import Callable
 
 from ..bot.dbutil import immediate, stamp
-from ..bot.ingress import batch_notes
+from ..bot.ingress import batch_media_issue, batch_notes
 from .runner import BOT_ATTEMPT_SUFFIX, BOT_BATCH_PREFIX, CuratorRunner, slot_id_for
 
 MAX_BOT_ATTEMPTS = 3
@@ -59,6 +59,10 @@ def _process_batches(runner: CuratorRunner, *, enqueue: bool, on_error: Callable
                     error = f"no slot after {attempt} curator attempts"
                     close(batch_id, "failed", error)
             if error is None and enqueue:
+                issue = batch_media_issue(db, batch_id)
+                if issue is not None and issue != "batch_needs_media":
+                    close(batch_id, "skipped", issue)
+                    continue
                 items = db.execute("""SELECT kind,asset_id,media_error FROM ingress_update
                     WHERE tenant_slug=? AND batch_id=? AND kind IN ('media','voice')
                     ORDER BY ts,update_id""", (slug, batch_id)).fetchall()
