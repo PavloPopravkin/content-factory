@@ -247,6 +247,8 @@ class Gateway:
             batch = self.sessions.current(row.bot_id, row.tg_user_id)
             if batch and (batch.tenant_slug is None or batch.tenant_slug in {m.tenant_slug for m in eligible}):
                 if batch_media_issue(self.store.db, batch.batch_id) == "batch_needs_media":
+                    if row.ts < batch.expires_at:
+                        self.sessions.slide(batch, row.ts, current=True)
                     self._reply(row.bot_id, parsed.chat_id, language, "batch_needs_media", f"needs-media:{row.update_id}")
                 else:
                     self.sessions.request_close(batch, self._finish_at(row.bot_id, row.ts))
@@ -334,8 +336,6 @@ class Gateway:
         session = self.sessions.session(batch.bot_id, batch.tg_user_id)
         if member is not None and session is not None:
             issue = batch_media_issue(self.store.db, batch.batch_id)
-            if issue == MEDIA_DOWNLOAD_UNAVAILABLE:  # the file refusal already queued the author's warning
-                return
             if issue == "batch_needs_media":
                 issue = "batch_closed_without_media"
             dedupe = "media-limit" if issue == "batch_media_limit" else "finish"
@@ -395,13 +395,18 @@ class Gateway:
                "transcription_failed": "voice_unreadable", "voice_download_failed": "voice_download_failed",
                MEDIA_DOWNLOAD_UNAVAILABLE: MEDIA_DOWNLOAD_UNAVAILABLE,
                "asset_id_conflict": "file_not_saved"}.get(reason)
-        if key is None or row.tenant_slug is None:
+        if row.tenant_slug is None or (key is None and row.kind != IngressKind.MEDIA):
             return
         member = self.store.member_by_tg(row.tenant_slug, row.tg_user_id)
         parsed = parse_update(self.ingress.raw(row))
         if member and parsed:
-            self._reply(row.bot_id, parsed.chat_id, member.language, key, f"media_error:{row.update_id}",
-                        mb=MAX_DOWNLOAD_BYTES // (1024 * 1024))
+            mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
+            if row.kind == IngressKind.MEDIA:
+                reason_text = text(member.language, key or MEDIA_DOWNLOAD_UNAVAILABLE, mb=mb)
+                self._reply(row.bot_id, parsed.chat_id, member.language, "media_refused", f"media_error:{row.update_id}",
+                            reason=reason_text)
+            elif key is not None:
+                self._reply(row.bot_id, parsed.chat_id, member.language, key, f"media_error:{row.update_id}", mb=mb)
 
 
 def build_router(get_gateway: Callable[[], Gateway]) -> Any:

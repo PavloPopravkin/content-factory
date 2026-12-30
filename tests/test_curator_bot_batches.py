@@ -243,19 +243,79 @@ def test_persistent_missing_media_is_bounded_across_restarts_without_a_partial_d
     world.post(message(1, SINGLE, photo="good", caption="Важлива примітка"))
     world.post(message(2, SINGLE, photo="missing"))
     batch = world.gw.sessions.current(BOT, SINGLE)
-    world.post(message(3, SINGLE, text="Готово"))
-    for _ in range(MEDIA_NOT_FOUND_LIMIT + 2):
+    world.gw.pump()
+    for completed in range(1, MEDIA_NOT_FOUND_LIMIT):
+        world.clock.advance(seconds=3)
         world.gw = build_gateway(world.store, world.tenants, world.io, world.clock, world.media_dir)
         world.gw.start()
         world.gw.pump()
-        world.clock.advance(minutes=2)
+        assert len(missing_attempts) == completed
+        world.clock.advance(seconds=58)
+        world.gw.pump()
+        assert len(missing_attempts) == completed + 1
+
+    world.post(message(3, SINGLE, text="Готово"))
+    world.clock.advance(minutes=2)
+    world.gw.pump()
 
     assert len(missing_attempts) == MEDIA_NOT_FOUND_LIMIT
     assert world.rows("SELECT asset_id,media_error FROM ingress_update WHERE batch_id=? ORDER BY update_id",
                       batch.batch_id) == [(asset_id(BOT, 1), None), (None, MEDIA_DOWNLOAD_UNAVAILABLE)]
     assert world.gw.ingress.batch_notes("demo", batch.batch_id) == "Важлива примітка"
-    assert sum(m["text"] == text("uk", MEDIA_DOWNLOAD_UNAVAILABLE) for m in world.io.sent) == 1
+    replies = "\n".join(m["text"] for m in world.io.sent)
+    refused = text("uk", "media_refused", reason=text("uk", MEDIA_DOWNLOAD_UNAVAILABLE))
+    assert replies.count(refused) == 1 and text("uk", "batch_media_failed") in replies
+    assert text("uk", "batch_finished") not in replies
     runner = SimpleNamespace(tenant=world.tenants["demo"], store=world.store, clock=world.clock,
                              enqueue=lambda *args, **kwargs: pytest.fail("partial draft queued"))
     assert enqueue_ready_batches(runner, on_error=pytest.fail) == []
     assert world.rows("SELECT curator_outcome FROM bot_batch WHERE batch_id=?", batch.batch_id) == [("skipped",)]
+
+
+@pytest.mark.parametrize("too_large", [False, True])
+def test_terminal_media_refusal_notifies_the_author_and_prevents_partial_drafts(world, too_large):
+    world.io.files[(BOT, "good")] = b"photo"
+    world.post(message(1, SINGLE, photo="good"))
+    bad = message(2, SINGLE, photo="bad")
+    if too_large:
+        bad["message"]["photo"][-1]["file_size"] = 25 * 1024 * 1024
+    world.post(bad)
+    batch = world.gw.sessions.current(BOT, SINGLE)
+    world.gw.pump()
+    world.post(message(3, SINGLE, text="Готово"))
+    world.gw.pump()
+
+    replies = "\n".join(m["text"] for m in world.io.sent)
+    reason = text("uk", "file_too_large", mb=20) if too_large else text("uk", MEDIA_DOWNLOAD_UNAVAILABLE)
+    assert text("uk", "media_refused", reason=reason) in replies
+    assert text("uk", "batch_media_failed") in replies and text("uk", "batch_finished") not in replies
+    assert world.rows("SELECT count(asset_id) FROM ingress_update WHERE batch_id=?", batch.batch_id) == [(1,)]
+    runner = SimpleNamespace(tenant=world.tenants["demo"], store=world.store, clock=world.clock,
+                             enqueue=lambda *args, **kwargs: pytest.fail("partial draft queued"))
+    assert enqueue_ready_batches(runner, on_error=pytest.fail) == []
+    assert world.rows("SELECT curator_outcome FROM bot_batch WHERE batch_id=?", batch.batch_id) == [("skipped",)]
+
+    world.post(message(4, SINGLE, photo="good"))
+    assert world.gw.sessions.current(BOT, SINGLE).batch_id != batch.batch_id
+
+
+@pytest.mark.parametrize("curator_first", [False, True])
+def test_oversized_collection_stays_blocked_if_one_file_is_rejected(world, curator_first):
+    for i in range(1, BOT_BATCH_MEDIA_LIMIT + 1):
+        world.io.files[(BOT, str(i))] = b"photo"
+        world.post(message(i, SINGLE, photo=str(i)))
+    big = message(BOT_BATCH_MEDIA_LIMIT + 1, SINGLE, video="big", size=25 * 1024 * 1024)
+    world.post(big)
+    batch = world.gw.sessions.current(BOT, SINGLE)
+    world.post(message(BOT_BATCH_MEDIA_LIMIT + 2, SINGLE, text="Готово"))
+    runner = SimpleNamespace(tenant=world.tenants["demo"], store=world.store, clock=world.clock,
+                             enqueue=lambda *args, **kwargs: pytest.fail("partial draft queued"))
+    if curator_first:
+        world.gw.sessions.close(batch, world.clock())
+        assert enqueue_ready_batches(runner, on_error=pytest.fail) == []
+    world.gw.pump()
+    assert enqueue_ready_batches(runner, on_error=pytest.fail) == []
+    assert world.rows("SELECT count(asset_id),count(media_error) FROM ingress_update WHERE batch_id=?",
+                      batch.batch_id) == [(BOT_BATCH_MEDIA_LIMIT, 1)]
+    assert world.rows("""SELECT json_extract(details,'$.reason') FROM event_log
+                         WHERE tenant_slug='demo' AND event='bot_batch_skipped'""") == [("batch_media_limit",)]
