@@ -858,6 +858,9 @@ def short_gate(tmp_path):
     executable(mirror / ".venv/bin/pip", "")
     executable(mirror / ".venv/bin/python", '[ -d .cf ] || exit 1; echo "3 passed in 1.00s"')
     executable(tree / ".claude/skills/verify-content-factory/run.sh", "")
+    suite = tree / ".claude/skills/content-factory-merge-platform/release-gate-short.sh"
+    suite.parent.mkdir(parents=True)
+    suite.write_bytes(SHORT_GATE.read_bytes())
 
     def run(*args, **env):
         return subprocess.run(["bash", str(SHORT_GATE), *args], cwd=tree, capture_output=True, text=True, timeout=60, env={
