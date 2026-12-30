@@ -90,6 +90,7 @@ def read_autopost(source: Path, *, now: datetime | None = None) -> Report:
                 report.skipped[str(exc)] += 1
                 continue
             report.warnings.append("ignored malformed plan metadata for a journal receipt")
+            entry.planned_channels = None  # fallback row is from the journal, not the plan
         report.entries.append(entry)
 
     seen = set()

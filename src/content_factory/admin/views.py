@@ -234,7 +234,8 @@ def slots_between(store: Store, slug: str, start: datetime | None, end: datetime
     return [store.get_slot(slug, r[0]) for r in store.db.execute(query + " ORDER BY at,id", params)]
 
 
-def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verify: bool = False) -> dict[str, Any]:
+def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verify: bool = False,
+             legacy_publication: tuple[set[str], set[str]] | None = None) -> dict[str, Any]:
     """`verify` hashes the bytes on disk, in memory only, the way `Store.approve` does. Lists keep the stored digests
     (cheap); the slot sheet and the approve POST verify, so the hash an approver is shown is the hash the card gets."""
     current_hash, hash_error, media = None, None, []
@@ -254,8 +255,12 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
     approved = bool(current_hash and slot.approved_version == slot.version and slot.approved_hash == current_hash
                     and store._journaled(slot))
     approval = "not_required" if not required else "approved" if approved else "stale" if history else "awaiting"
-    deliveries = {d.channel_id: d.state for d in store.deliveries(slug, slot.id) if d.channel_id in slot.channel_ids}
-    unrecorded_channels = [channel_id for channel_id in slot.channel_ids if channel_id not in deliveries]
+    planned, confirmed = legacy_publication or (set(), set())
+    channel_ids = list(slot.channel_ids) + sorted(planned.difference(slot.channel_ids))
+    deliveries = {d.channel_id: d.state for d in store.deliveries(slug, slot.id) if d.channel_id in channel_ids}
+    for channel_id in confirmed.intersection(channel_ids):
+        deliveries.setdefault(channel_id, State.PUBLISHED)
+    unrecorded_channels = [channel_id for channel_id in channel_ids if channel_id not in deliveries]
     rank = {"published": 0, "accepted": 1, "submitting": 2, "deferred": 3, "failed": 4, "unknown": 5}
     delivery_state = max(deliveries.values(), key=lambda s: rank[s], default=None)
     if delivery_state == "published" and unrecorded_channels:
@@ -274,7 +279,7 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
     own = [{"channel_id": channel_id, "caption": content.caption, "media": None if content.media_ids is None
             else [number[a] for a in slot.for_channel(channel_id).media_ids]}
            for channel_id, content in sorted(slot.channel_content.items())]
-    return {"id": slot.id, "at": slot.at, "kind": slot.kind, "channel_ids": slot.channel_ids,
+    return {"id": slot.id, "at": slot.at, "kind": slot.kind, "channel_ids": channel_ids,
             "caption": slot.caption, "own": own, "media_count": len(slot.all_media_ids), "version": slot.version,
             "approved_hash": slot.approved_hash, "approval": approval, "approved": approved, "required": required,
             "cancelled": slot.cancelled, "missed": slot.missed, "delivery": delivery_state,
@@ -303,7 +308,8 @@ def card_state(row: dict[str, Any], now: datetime, lang: str) -> dict[str, Any]:
     for state in states:
         label = i18n.word(lang, "chip", state)
         if state == "not_sent" and row["unrecorded_channels"]:
-            label += f": {', '.join(row['unrecorded_channels'])}"
+            confirmation = i18n.word(lang, "chip", "unconfirmed")
+            label = f"{confirmation}: {', '.join(row['unrecorded_channels'])}"
         chips.append((state, label))
     return {"chips": chips, "planned": phase == "planned"}
 
@@ -465,8 +471,10 @@ def plan_view(store: Store, slug: str, data: dict[str, Any], query: Mapping[str,
     start -= timedelta(days=start.weekday())
     # One day of slack on both sides covers any timezone offset; the exact local-day filter follows.
     begin = datetime.combine(start - timedelta(days=1), datetime.min.time(), timezone.utc)
-    rows = [slot_row(store, slug, slot, data) for slot in slots_between(store, slug, begin, begin + timedelta(days=9))
-            if start <= slot.at.astimezone(tz).date() < start + timedelta(days=7)]
+    slots = [slot for slot in slots_between(store, slug, begin, begin + timedelta(days=9))
+             if start <= slot.at.astimezone(tz).date() < start + timedelta(days=7)]
+    legacy = store.legacy_publications(slug, [slot.id for slot in slots])
+    rows = [slot_row(store, slug, slot, data, legacy_publication=legacy.get(slot.id)) for slot in slots]
     for row in rows:
         row.update(card_state(row, now, data["lang"]), thumbs=thumbnails(row["id"], row["media"], img_hosts, data["lang"]))
     approval = data["config"]["approval"]

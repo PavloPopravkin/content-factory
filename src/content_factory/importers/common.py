@@ -49,6 +49,7 @@ class Entry:
     variants: dict[str, Any] = field(default_factory=dict)
     # Channel token -> (own caption, own media sources, each a subset of `media`); None inherits.
     contents: dict[str, tuple[str | None, list[str] | None]] = field(default_factory=dict)
+    planned_channels: list[str] | None = None  # original plan targets, for the history view only
 
 
 @dataclass
@@ -138,8 +139,14 @@ def entry_from_plan(row: dict, parent: Path, timezone: ZoneInfo, media: list[str
     if not isinstance(caption, str):
         raise ValueError("invalid caption")
     at = min(receipt.at for receipt in receipts.values()) if receipts else time_at(row.get("at"), timezone)
+    planned_channels = None
+    raw_channels = row.get("channels")
+    if isinstance(raw_channels, list) and all(isinstance(item, str) and item in CHANNEL_TYPES for item in raw_channels):
+        if raw_channels and len(set(raw_channels)) == len(raw_channels):
+            planned_channels = raw_channels
     return Entry(identifier(row), at, kind, channels, caption,
-                 list(dict.fromkeys(reference(value, parent) for value in media)), receipts)
+                 list(dict.fromkeys(reference(value, parent) for value in media)), receipts,
+                 planned_channels=planned_channels)
 
 
 def _external_ids(value: Any):
@@ -356,9 +363,22 @@ def process_report(tenant: Tenant, importer: str, report: Report, *, store: Stor
                                 external_ids=receipt.fields, created_at=receipt.at)
             deliveries.append((delivery, _parts(delivery, receipt.fields)))
         details = {"source": "import_legacy", "legacy_id": entry.legacy_id, "variants": entry.variants}
+        planned_channels: set[str] = set()
+        if deliveries and entry.planned_channels:
+            try:
+                targets = [legacy_channel_id(tenant, token) for token in entry.planned_channels]
+                if len(set(targets)) == len(targets):
+                    planned_channels = set(targets)
+            except ValueError:
+                # The receipt stays useful even if this tenant cannot identify one of the original targets.
+                pass
+        confirmed_channels = {channel_ids[token] for token, receipt in entry.receipts.items()
+                              if receipt.state == State.PUBLISHED
+                              and has_public_receipt(receipt.fields, CHANNEL_TYPES[token])}
         try:
             added = store.import_legacy_slot(slot, assets, deliveries, importer=importer, details=details,
-                                             audit_approval=audit_approval)
+                                             audit_approval=audit_approval, planned_channels=planned_channels,
+                                             confirmed_channels=confirmed_channels)
         except LegacyOwnershipError as exc:
             report.skipped[str(exc)] += 1
             continue

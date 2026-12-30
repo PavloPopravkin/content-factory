@@ -505,6 +505,7 @@ code:
     missed: "час минув"
     planned: "заплановано"
     not_sent: "не надіслано"
+    unconfirmed: "немає підтвердження"
   approval:
     not_required: "не потрібне"
     awaiting: "чекає"
