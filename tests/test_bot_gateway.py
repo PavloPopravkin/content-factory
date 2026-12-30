@@ -3,13 +3,16 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 import sqlite3
 
+import httpx
 import pytest
 
 from botkit import BOT, MULTI, SECRET, SINGLE, VIEWER, World, make_world, message, nonce_of, tap, world  # noqa: F401
 from content_factory import shabbat
 from content_factory.bot.gateway import SECRET_HEADER, Gateway, build_router
 from content_factory.bot.sessions import SILENCE
-from content_factory.bot.telegram_io import FakeTelegramIO, Rejected
+from content_factory.bot.telegram_io import FakeTelegramIO, HttpTelegramIO, Rejected
+from content_factory.bot.texts import text
+from content_factory.curator import BOT_BATCH_MEDIA_LIMIT
 from content_factory.models import BotBinding, BotMode
 
 
@@ -140,6 +143,100 @@ def test_finish_replaces_a_delayed_ack_and_a_late_album_part_starts_a_new_batch(
     world.gw.pump()
     assert len(sent_to(world, SINGLE)) == 2  # the second batch has its own receipt
     assert world.gw.outbox.rows()[0].state == "expired"
+
+
+def test_finish_without_media_keeps_the_notes_for_a_later_photo(world):
+    world.post(message(1, SINGLE, text="Збережена нотатка"))
+    batch = world.gw.sessions.current(BOT, SINGLE)
+    world.post(message(2, SINGLE, text="готово"))
+    world.gw.pump()
+    assert sent_to(world, SINGLE) == [text("uk", "batch_needs_media")]
+    assert world.gw.sessions.current(BOT, SINGLE).batch_id == batch.batch_id
+    assert world.gw.ingress.batch_notes("demo", batch.batch_id) == "Збережена нотатка"
+
+    world.io.files[(BOT, "new")] = b"photo"
+    world.post(message(3, SINGLE, photo="new"))
+    world.post(message(4, SINGLE, text="готово"))
+    world.gw.pump()
+    assert world.gw.sessions.batch(batch.batch_id).state == "ready"
+    assert world.gw.ingress.batch_notes("demo", batch.batch_id) == "Збережена нотатка"
+    assert sent_to(world, SINGLE)[-1] == text("uk", "batch_finished")
+
+
+@pytest.mark.parametrize("group", [None, "same-album"])
+def test_finish_fences_a_photo_with_earlier_webhook_arrival(world, group):
+    world.gw.defer_processing = True
+    for key in ("first", "second"):
+        world.io.files[(BOT, key)] = b"photo"
+    world.post(message(1, SINGLE, photo="first", **({"group": group} if group else {})))
+    world.clock.advance(milliseconds=100)
+    world.post(message(3, SINGLE, photo="second", **({"group": group} if group else {})))
+    world.clock.advance(milliseconds=100)
+    world.post(message(2, SINGLE, text="готово"))
+    world.gw.pump()
+    first, second = world.rows("SELECT batch_id FROM ingress_update WHERE kind='media' ORDER BY update_id")
+    assert first[0] != second[0]
+    assert world.gw.sessions.batch(first[0]).state == "ready"
+    assert world.gw.sessions.current(BOT, SINGLE).batch_id == second[0]
+
+
+def test_finish_fences_late_media_even_before_a_tenant_is_selected(world):
+    world.io.files[(BOT, "first")] = b"photo"
+    world.post(message(1, MULTI, photo="first", group="same"))
+    first = world.gw.sessions.current(BOT, MULTI)
+    world.post(message(2, MULTI, text="готово"))
+    world.post(message(3, MULTI, photo="second", group="same"))
+    second = world.gw.sessions.current(BOT, MULTI)
+    world.post(tap(4, MULTI, "tc:" + nonce_of(world, "demo", first.batch_id)))
+    world.gw.pump()
+    assert first.batch_id != second.batch_id
+    assert world.gw.sessions.batch(first.batch_id).state == "ready"
+    assert world.gw.sessions.current(BOT, MULTI).batch_id == second.batch_id
+    assert world.gw.sessions.batch(second.batch_id).tenant_slug is None
+
+
+def test_oversized_collection_warns_once_and_can_start_over(world):
+    for i in range(1, BOT_BATCH_MEDIA_LIMIT + 2):
+        world.io.files[(BOT, str(i))] = b"photo"
+        world.post(message(i, SINGLE, photo=str(i)))
+    overfull = world.gw.sessions.current(BOT, SINGLE)
+    world.clock.advance(seconds=11)
+    world.gw.pump()
+    world.post(message(BOT_BATCH_MEDIA_LIMIT + 2, SINGLE, text="готово"))
+    world.gw.pump()
+    assert world.gw.sessions.current(BOT, SINGLE) is None
+    assert world.rows("SELECT count(asset_id) FROM ingress_update WHERE batch_id=?", overfull.batch_id) == [
+        (BOT_BATCH_MEDIA_LIMIT + 1,)]
+    replies = sent_to(world, SINGLE)
+    assert sum(text("uk", "batch_media_limit", count=BOT_BATCH_MEDIA_LIMIT) in reply for reply in replies) == 1
+    assert all(text("uk", "batch_finished") not in reply and "зберу пост" not in reply for reply in replies)
+
+    world.post(message(BOT_BATCH_MEDIA_LIMIT + 3, SINGLE, photo="1"))
+    assert world.gw.sessions.current(BOT, SINGLE).batch_id != overfull.batch_id
+
+
+def test_tenant_choice_retries_after_header_only_rate_limit(world):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429, json={"ok": False, "error_code": 429}, headers={"Retry-After": "6"})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 88}})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        io = HttpTelegramIO(client, lambda _: "fake-token")
+        world.gw.io = world.gw.outbox.io = io
+        world.post(message(1, MULTI, photo="first"))
+        world.gw.pump()
+        assert [row.state for row in world.gw.outbox.rows()] == ["queued"]
+        world.clock.advance(seconds=6)
+        world.gw.pump()
+        assert len(requests) == 1
+        world.clock.advance(seconds=1)
+        world.gw.pump()
+        assert len(requests) == 2 and requests[0].content == requests[1].content
+        assert [row.state for row in world.gw.outbox.rows()] == ["sent"]
 
 
 def test_batch_reader_uses_known_fields_only(world):

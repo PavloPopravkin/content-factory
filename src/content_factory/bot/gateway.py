@@ -22,12 +22,13 @@ from typing import Any
 
 from .. import shabbat
 from ..config import ShabbatLocation, Tenant
+from ..curator import BOT_BATCH_MEDIA_LIMIT
 from ..media.qa import Transcriber
 from ..models import BotBinding, IngressKind, Member, Role
 from ..shabbat import Code, Verdict
 from ..storage import Store
 from .dbutil import immediate
-from .ingress import Ingress, IngressRow, Parsed, parse_update
+from .ingress import MEDIA_DOWNLOAD_UNAVAILABLE, Ingress, IngressRow, Parsed, batch_media_issue, parse_update
 from .outbox import FlushReport, Outbox
 from .sessions import SILENCE, Batch, BatchState, Choice, Sessions
 from .telegram_io import MAX_DOWNLOAD_BYTES, Button, TelegramIO
@@ -245,11 +246,18 @@ class Gateway:
         elif parsed.kind == IngressKind.TEXT and parsed.text.strip().casefold() == "готово":
             batch = self.sessions.current(row.bot_id, row.tg_user_id)
             if batch and (batch.tenant_slug is None or batch.tenant_slug in {m.tenant_slug for m in eligible}):
-                self.sessions.request_close(batch, self._finish_at(row.bot_id, row.ts))
+                if batch_media_issue(self.store.db, batch.batch_id) == "batch_needs_media":
+                    self._reply(row.bot_id, parsed.chat_id, language, "batch_needs_media", f"needs-media:{row.update_id}")
+                else:
+                    self.sessions.request_close(batch, self._finish_at(row.bot_id, row.ts))
         else:
             assigned = self.ingress.assign(row, parsed, eligible)
             if assigned.choices:
                 self._ask_tenant(row.bot_id, parsed.chat_id, assigned.batch, assigned.choices, language)
+            if (parsed.kind == IngressKind.MEDIA
+                    and batch_media_issue(self.store.db, assigned.batch.batch_id) == "batch_media_limit"):
+                self._reply(row.bot_id, parsed.chat_id, language, "batch_media_limit",
+                            f"media-limit:{assigned.batch.batch_id}", count=BOT_BATCH_MEDIA_LIMIT)
         self.ingress.finish(row, at=now)
 
     def _ask_tenant(self, bot_id: str, chat_id: int, batch: Batch, choices: list[Choice], language: str) -> None:
@@ -285,7 +293,8 @@ class Gateway:
         if result.outcome == "chosen" and result.batch and result.member:
             batch, member = result.batch, result.member
             counts = self.sessions.counts(batch.batch_id, saved_voice_only=self.transcriber is not None)
-            said = "" if batch.finish_requested else self._ack(member.language, counts, batch)
+            said = "" if batch.finish_requested else self._ack(
+                member.language, counts, batch, waiting=batch_media_issue(self.store.db, batch.batch_id) is None)
             reply_key = "chosen_finished" if batch.finish_requested else "chosen"
             self.outbox.enqueue(
                 bot_id=row.bot_id, chat_id=parsed.chat_id, kind="reply", dedupe_key=f"{reply_key}:{batch.batch_id}",
@@ -324,8 +333,14 @@ class Gateway:
         member = self.store.member_by_tg(batch.tenant_slug, batch.tg_user_id)
         session = self.sessions.session(batch.bot_id, batch.tg_user_id)
         if member is not None and session is not None:
-            self._reply(batch.bot_id, session.tg_chat_id, member.language, "batch_finished",
-                        f"finish:{batch.batch_id}")
+            issue = batch_media_issue(self.store.db, batch.batch_id)
+            if issue == MEDIA_DOWNLOAD_UNAVAILABLE:  # the file refusal already queued the author's warning
+                return
+            if issue == "batch_needs_media":
+                issue = "batch_closed_without_media"
+            dedupe = "media-limit" if issue == "batch_media_limit" else "finish"
+            self._reply(batch.bot_id, session.tg_chat_id, member.language, issue or "batch_finished",
+                        f"{dedupe}:{batch.batch_id}", count=BOT_BATCH_MEDIA_LIMIT)
 
     # --- phase three: the pump -------------------------------------------------------------------------------
 
@@ -369,7 +384,8 @@ class Gateway:
             with immediate(self.store.db):
                 self.outbox.enqueue(bot_id=bot_id, chat_id=session.tg_chat_id, kind="reply",
                                     text=self._ack(member.language, counts, batch,
-                                                   waiting=batch.state == BatchState.COLLECTING and now < batch.expires_at),
+                                                   waiting=(batch.state == BatchState.COLLECTING and now < batch.expires_at
+                                                            and batch_media_issue(self.store.db, batch.batch_id) is None)),
                                     dedupe_key=f"ack:{batch.batch_id}:{counts['media']}:{counts['text']}:{counts['voice']}")
                 self.sessions.mark_acked(batch.batch_id, counts)
 
@@ -377,6 +393,7 @@ class Gateway:
         log.warning("media %s/%s not accepted: %s", row.bot_id, row.update_id, reason)
         key = {"too_large": "file_too_large", "invalid_audio": "voice_unreadable",
                "transcription_failed": "voice_unreadable", "voice_download_failed": "voice_download_failed",
+               MEDIA_DOWNLOAD_UNAVAILABLE: MEDIA_DOWNLOAD_UNAVAILABLE,
                "asset_id_conflict": "file_not_saved"}.get(reason)
         if key is None or row.tenant_slug is None:
             return

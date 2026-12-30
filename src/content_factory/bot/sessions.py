@@ -119,7 +119,7 @@ class Sessions:
         """The batch that took the first part of this album. Later parts follow it, wherever the person is now."""
         row = self.db.execute("""SELECT u.batch_id FROM ingress_update u JOIN bot_batch b ON b.batch_id=u.batch_id
             WHERE u.bot_id=? AND u.tg_user_id=? AND u.media_group_id=?
-            AND NOT (b.state='ready' AND b.finish_requested=1) ORDER BY u.update_id LIMIT 1""",
+            AND b.finish_requested=0 ORDER BY u.update_id LIMIT 1""",
                               (bot_id, tg_user_id, group_id)).fetchone()
         return self.batch(row[0]) if row else None
 

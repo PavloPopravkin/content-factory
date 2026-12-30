@@ -70,11 +70,10 @@ from ..library.catalog import AssetUse, asset_use
 from ..models import SECRET_REF, Asset, AssetOrigin, Kind, Model, Slot, new_id
 from ..planner import admit, blackout_violations
 from ..storage import Store
+from . import CONTRACT, CONTRACT_PATH
 from .compose import claim_catalog, compose
 from .sandbox import Bwrap, SandboxError
 
-CONTRACT_PATH = Path(__file__).with_name("contract.json")
-CONTRACT: dict[str, Any] = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 Draft202012Validator.check_schema(CONTRACT)  # a broken contract must stop the import, not the first run
 _VALIDATOR = Draft202012Validator(CONTRACT)
 

@@ -1,16 +1,20 @@
 import json
 from functools import partial
 import shutil
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 import yaml
 
-from botkit import BOT, SINGLE, message, world
+from botkit import BOT, SINGLE, build_gateway, message, world
 from content_factory import cli
-from content_factory.bot.ingress import asset_id
+from content_factory.bot.ingress import MEDIA_DOWNLOAD_UNAVAILABLE, MEDIA_NOT_FOUND_LIMIT, asset_id
 from content_factory.bot.sessions import BatchState
-from content_factory.curator.batches import MAX_BOT_ATTEMPTS
+from content_factory.bot.telegram_io import DownloadRejected
+from content_factory.bot.texts import text
+from content_factory.curator import BOT_BATCH_MEDIA_LIMIT
+from content_factory.curator.batches import MAX_BOT_ATTEMPTS, enqueue_ready_batches
 from content_factory.curator.runner import CuratorRunner, slot_id_for
 from content_factory.media.qa import Transcript
 from content_factory.scheduler import mirror_drafts
@@ -186,6 +190,7 @@ def test_closed_bot_batch_without_visual_media_is_closed_with_a_reason(tmp_path,
         world.post(message(1, SINGLE, text="Сьогодні роздали 40 наборів"))
     batch = world.gw.sessions.current(BOT, SINGLE)
     world.post(message(2, SINGLE, text="Готово"))
+    world.clock.advance(minutes=46)
     world.gw.pump()
     for _ in range(2):
         result = drain()
@@ -196,3 +201,61 @@ def test_closed_bot_batch_without_visual_media_is_closed_with_a_reason(tmp_path,
     assert world.rows("""SELECT json_extract(details,'$.reason') FROM event_log
                          WHERE tenant_slug='demo' AND event='bot_batch_skipped'""") == [("no usable photo or video",)]
     assert world.rows("SELECT count(*) FROM curator_job") == [(0,)]
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_curator_does_not_truncate_a_collection_above_its_media_limit(world, extra):
+    enqueued = []
+
+    def enqueue(_key, media, *, notes):
+        enqueued.append((media, notes))
+        return "queued"
+
+    runner = SimpleNamespace(tenant=world.tenants["demo"], store=world.store, clock=world.clock, enqueue=enqueue)
+    for i in range(1, BOT_BATCH_MEDIA_LIMIT + extra + 1):
+        world.io.files[(BOT, str(i))] = b"photo"
+        world.post(message(i, SINGLE, photo=str(i)))
+    batch = world.gw.sessions.current(BOT, SINGLE)
+    world.post(message(BOT_BATCH_MEDIA_LIMIT + extra + 1, SINGLE, text="Готово"))
+    world.gw.pump()
+    queued = enqueue_ready_batches(runner, on_error=pytest.fail)
+    assert world.rows("SELECT count(asset_id) FROM ingress_update WHERE batch_id=?", batch.batch_id) == [
+        (BOT_BATCH_MEDIA_LIMIT + extra,)]
+    if extra:
+        assert queued == enqueued == []
+        assert world.rows("SELECT curator_outcome FROM bot_batch WHERE batch_id=?", batch.batch_id) == [("skipped",)]
+    else:
+        assert queued == ["queued"] and enqueued == [([asset_id(BOT, i) for i in range(1, BOT_BATCH_MEDIA_LIMIT + 1)], "")]
+
+
+def test_persistent_missing_media_is_bounded_across_restarts_without_a_partial_draft(world, monkeypatch):
+    world.io.files[(BOT, "good")] = b"photo"
+    original_download = world.io.download
+    missing_attempts = []
+
+    def download(bot_id, file_id, dest, **kwargs):
+        if file_id == "missing":
+            missing_attempts.append(file_id)
+            raise DownloadRejected("download: HTTP 404", code=404)
+        return original_download(bot_id, file_id, dest, **kwargs)
+
+    monkeypatch.setattr(world.io, "download", download)
+    world.post(message(1, SINGLE, photo="good", caption="Важлива примітка"))
+    world.post(message(2, SINGLE, photo="missing"))
+    batch = world.gw.sessions.current(BOT, SINGLE)
+    world.post(message(3, SINGLE, text="Готово"))
+    for _ in range(MEDIA_NOT_FOUND_LIMIT + 2):
+        world.gw = build_gateway(world.store, world.tenants, world.io, world.clock, world.media_dir)
+        world.gw.start()
+        world.gw.pump()
+        world.clock.advance(minutes=2)
+
+    assert len(missing_attempts) == MEDIA_NOT_FOUND_LIMIT
+    assert world.rows("SELECT asset_id,media_error FROM ingress_update WHERE batch_id=? ORDER BY update_id",
+                      batch.batch_id) == [(asset_id(BOT, 1), None), (None, MEDIA_DOWNLOAD_UNAVAILABLE)]
+    assert world.gw.ingress.batch_notes("demo", batch.batch_id) == "Важлива примітка"
+    assert sum(m["text"] == text("uk", MEDIA_DOWNLOAD_UNAVAILABLE) for m in world.io.sent) == 1
+    runner = SimpleNamespace(tenant=world.tenants["demo"], store=world.store, clock=world.clock,
+                             enqueue=lambda *args, **kwargs: pytest.fail("partial draft queued"))
+    assert enqueue_ready_batches(runner, on_error=pytest.fail) == []
+    assert world.rows("SELECT curator_outcome FROM bot_batch WHERE batch_id=?", batch.batch_id) == [("skipped",)]
