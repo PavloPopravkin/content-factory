@@ -1,0 +1,6 @@
+# Insert in the existing postiz.croscor.com site block before its catch-all handle.
+@wowman_youtube path /wowman/youtube/*
+log_skip @wowman_youtube
+handle @wowman_youtube {
+	reverse_proxy 127.0.0.1:8914
+}

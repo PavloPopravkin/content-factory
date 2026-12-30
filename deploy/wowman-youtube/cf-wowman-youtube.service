@@ -1,0 +1,15 @@
+[Unit]
+Description=Content Factory: WowMan YouTube OAuth
+
+[Service]
+EnvironmentFile=/secure/automation/content-factory/wowman-youtube/oauth.env
+WorkingDirectory=/
+ExecStart=/usr/bin/env ${CF_RELEASE}/venv/bin/uvicorn content_factory.publishers.wowman_youtube:app_from_env --factory --host 127.0.0.1 --port 8914 --no-access-log --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
