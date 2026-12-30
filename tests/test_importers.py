@@ -37,6 +37,19 @@ def write_journal(path, rows):
     return path
 
 
+@pytest.mark.parametrize("for_match", [False, True])
+@pytest.mark.parametrize("invalid", [0, "0", -1, "bad", True])
+def test_yourhelp_provisional_telegram_ids_are_not_publication_evidence(tmp_path, for_match, invalid):
+    row = {"id": "p1", "at": "2026-12-10T12:00", "kind": "photos", "channels": ["tgcamp"],
+           "caption": "Synthetic", "urls": ["https://example.test/a.jpg"]}
+    plan = write_json(tmp_path / "slots.json", [row])
+    write_json(tmp_path / "slots-state.json", {"p1": {"status": "posted", "ts": "2026-12-10T12:01+02:00",
+               "successful_channels": ["tgcamp"], "result": {"tgcamp": {"message_ids": [71, invalid]}}}})
+    report = read_yourhelp(plan, now=NOW, for_match=for_match)
+    entry, = report.entries
+    assert entry.receipts["tgcamp"].state == State.UNKNOWN
+
+
 def make_tenant(root, slug, fixture):
     config = yaml.safe_load((ROOT / "tenants/wwg/tenant.yaml").read_text())
     config.update(slug=slug, name=slug, kind="charity")

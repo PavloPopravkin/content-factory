@@ -317,9 +317,9 @@ def test_policy_checks_caps_in_legacy_publication_order(shadow, cap):
 
 def test_matches_only_the_kyiv_day_on_a_dst_transition(shadow):
     day = date(2026, 3, 29)
-    snapshot(shadow, [planned("start", when="2026-03-28T22:00Z"),
-                      planned("last", when="2026-03-29T20:59Z"),
-                      planned("next", when="2026-03-29T21:00Z")])
+    snapshot(shadow, [planned("start", when="2026-03-29T00:00Z"),
+                      planned("last", when="2026-03-29T23:59Z"),
+                      planned("next", when="2026-03-30T00:00Z")])
     slots = build_factory(shadow, now="2026-03-28T00:00Z", captured_at="2026-03-30T04:00:00Z")
     with Store(shadow[1]) as store:
         for slot in slots[1:]:
@@ -595,6 +595,38 @@ def test_confirmation_after_midnight_uses_confirmed_time(shadow, orphan):
         assert ordinary.entries[0].receipts["ig"].at == at("2026-12-10T23:59+02:00")
         with Store(shadow[1]) as store:
             assert store.deliveries("yourhelp")[0].created_at == at("2026-12-11T00:01+02:00")
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_duplicate_telegram_confirmations_are_reported_on_both_days(shadow, typed):
+    row = planned("p1", channels=("tgcamp",))
+    meta = {"ch": "tgcamp", "event": "confirmed"} if typed else {}
+    snapshot(shadow, [row], journal=[
+        {"id": "p1", "ts": "2026-12-10T12:00+02:00", "result": {"tgcamp": {"message_ids": [41]}}, **meta},
+        {"id": "p1", "ts": "2026-12-11T12:00+02:00", "result": {"tgcamp": {"message_ids": [42]}}, **meta},
+    ])
+    build_factory(shadow, captured_at="2026-12-12T04:00:00Z")
+    for day in (DAY, DAY + timedelta(days=1)):
+        match = run(shadow, day)
+        assert not match["matched"]
+        assert {"channel_id": "yourhelp-tgcamp", "legacy_id": "p1",
+                "reason": "duplicate_legacy_receipt"} in match["mismatches"]
+
+
+def test_telegram_album_progress_and_cumulative_confirmations_are_one_send(shadow):
+    row = planned("p1", channels=("tgcamp",))
+    receipt = {"tgcamp": {"message_ids": [41, 42]}}
+    confirmed = {"id": "p1", "ts": "2026-12-10T12:01+02:00", "ch": "tgcamp",
+                 "event": "confirmed", "result": receipt}
+    snapshot(shadow, [row], journal=[
+        {"id": "p1", "ts": "2026-12-10T12:00+02:00", "ch": "tgcamp", "event": "progress",
+         "progress": {"message_ids": [41]}},
+        confirmed, confirmed | {"recovered": True},
+        {"id": "p1", "ts": "2026-12-11T12:00+02:00", "ch": "fb", "event": "confirmed", "result": receipt},
+    ])
+    build_factory(shadow, captured_at="2026-12-12T04:00:00Z")
+    assert run(shadow)["matched"]
+    assert run(shadow, DAY + timedelta(days=1))["matched"]
 
 
 def test_sending_orphan_without_receipts_is_unresolved(shadow):

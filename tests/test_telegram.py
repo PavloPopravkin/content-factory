@@ -451,11 +451,14 @@ def test_partial_album_response_not_hidden_by_long_caption(respx_mock, client, d
     assert [p.external_id for c in checkpoints for p in c.parts] == ["1", "2"]
 
 
-def test_malformed_album_still_records_known_message_ids(respx_mock, client, delivery, slot, tenant, photo):
+@pytest.mark.parametrize("invalid", [{}, {"message_id": 0}, {"message_id": -1},
+                                     {"message_id": True}, {"message_id": 1.5}, {"message_id": "10"}])
+def test_malformed_album_still_records_known_message_ids(respx_mock, client, delivery, slot, tenant, photo, invalid):
     second = photo.model_copy(update={"id": "second"})
-    respx_mock.post(BASE + "/sendMediaGroup").respond(200, json={"ok": True, "result": [{"message_id": 9}, {}]})
+    route = respx_mock.post(BASE + "/sendMediaGroup").respond(200, json={"ok": True, "result": [{"message_id": 9}, invalid]})
     checkpoints = []
     with pytest.raises(UnknownResult, match="missing message_id"):
         TelegramPublisher(client, "test-token", "chat", checkpoint=checkpoints.append).publish(
             delivery, slot, setup(slot, tenant, photo, second), [photo, second])
     assert checkpoints[0].parts[0].external_id == "9"
+    assert delivery.external_ids["message_ids"] == ["9"] and route.call_count == 1

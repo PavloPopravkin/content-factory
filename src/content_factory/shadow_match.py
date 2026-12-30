@@ -30,8 +30,8 @@ from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 from . import shabbat, shadow_evidence
 from .config import Schedule, Tenant
 from .importers.common import (Report, has_public_receipt, legacy_channel_id, legacy_channels, legacy_slot, public_ids,
-                               read_json, time_at)
-from .importers.yourhelp import KYIV, PROTECTED_DONOR, YourHelpReport, read_yourhelp
+                               read_json)
+from .importers.yourhelp import KYIV, PROTECTED_DONOR, YourHelpReport, legacy_plan_time, read_yourhelp
 from .models import (IMPORTED_DELIVERY_PREFIX, ActivePublisher, Asset, Delivery, Kind, Model, Slot, State,
                      is_imported_delivery_key)
 from .planner import admit, shabbat_violations
@@ -179,7 +179,7 @@ def _planned(tenant: Tenant, plan: dict[str, dict[str, Any]], report: Report, wo
     planned = {}
     for legacy_id, row in plan.items():
         try:
-            at = time_at(row.get("at"), KYIV).astimezone(timezone.utc)
+            at = legacy_plan_time(row.get("at")).astimezone(timezone.utc)
             channels = {token: legacy_channel_id(tenant, token) for token in row.get("channels") or []}
         except (ValueError, TypeError, LookupError):
             continue  # only a row held for approval can be this incomplete; a delivery for it has no plan row
@@ -258,6 +258,14 @@ def _legacy_posts(tenant: Tenant, source: Path, start: datetime, end: datetime, 
     mismatches = [Mismatch(channel_id=channel_id, legacy_id=item.legacy_id, reason="unexpected_legacy_receipt")
                   for (_, channel_id), item in planned.items()
                   if item.factory and start <= item.at < end and item.token in sent.get(item.legacy_id, {})]
+    for legacy_id, times in report.duplicate_tgcamp.items():
+        if any(start <= at < end for at in times):
+            try:
+                channel_id = legacy_channel_id(tenant, "tgcamp")
+            except ValueError:
+                channel_id = "tgcamp"
+            mismatches.append(Mismatch(channel_id=channel_id, legacy_id=legacy_id,
+                                       reason="duplicate_legacy_receipt"))
     history: dict[str, Slot] = {}
     attempts: list[tuple[str, str, datetime]] = []
     for post, slot, assets, factory_id in timeline:

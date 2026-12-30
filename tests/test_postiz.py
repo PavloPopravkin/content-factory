@@ -899,6 +899,43 @@ def test_first_mirror_read_protects_the_draft_while_waiting_for_budget(
     assert fake.post_types() == ["draft"] and fake.posts[post_id]["content"] == "External edit"
 
 
+@pytest.mark.parametrize("lost_create", [False, True])
+def test_editor_change_before_the_first_mirror_read_is_preserved_until_due(
+    fake, store, tenant, slot, now, client, monkeypatch, lost_create,
+):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(hours=2)
+    store.add_slot(slot)
+    if lost_create:
+        fake.fail("POST", "/posts", exc=httpx.ReadTimeout("lost"), after_effect=True)
+    else:
+        fake.fail("GET", "/posts", response=httpx.Response(503))
+    assert mirror_drafts(store, tenant, clock=lambda: now, client=client).failed == 1
+    post_id, = fake.posts
+    fake.edit(post_id, content="External edit")
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=3), client=client).failed == 1
+    assert fake.post_types() == ["draft"] and fake.posts[post_id]["content"] == "External edit"
+    assert draft_row(store, slot)["post_id"] == post_id and not fake.workflows
+
+    due = slot.at
+    report = tick(store, tenant, clock=lambda: due, decision_clock=lambda: due, client=client)
+    assert report.accepted == 1 and len(fake.workflows) == 1
+    assert fake.post_types() == ["draft", "update"] and fake.posts[post_id]["content"] == f"<p>{slot.caption}</p>"
+
+
+def test_lost_create_compares_the_sent_caption_after_the_plan_changes(fake, store, tenant, slot, now,
+                                                                 client, monkeypatch):
+    enable_postiz(tenant, monkeypatch)
+    slot.at = now + timedelta(hours=2)
+    store.add_slot(slot)
+    fake.fail("POST", "/posts", exc=httpx.ReadTimeout("lost"), after_effect=True)
+    assert mirror_drafts(store, tenant, clock=lambda: now, client=client).failed == 1
+    post_id, = fake.posts
+    store.revise(tenant.slug, slot.id, caption="Revised plan", at=slot.at)
+    assert mirror_drafts(store, tenant, clock=lambda: now + timedelta(minutes=3), client=client).synced == 1
+    assert fake.post_types() == ["draft", "update"] and fake.posts[post_id]["content"] == "<p>Revised plan</p>"
+
+
 @pytest.mark.parametrize("move", [False, True])
 def test_lost_reply_to_our_own_update_does_not_stop_the_mirror(fake, store, tenant, slot, now, client, monkeypatch,
                                                                move):
