@@ -95,11 +95,12 @@ if want matrix; then  # the release gate on the live stand: slow, changes stand 
     inc "matrix: stand postiz-cf-test is not up"
   else
     (cd "$fork" && CF_BM01_STAND=1 timeout 1800 bash scripts/behavior-matrix.sh) >"$out/matrix.log" 2>&1
+    rc=$?
     line=$(grep -E '^matrix: ' "$out/matrix.log" | tail -1)
-    case "$line" in
-      *", 0 FAIL, 0 TODO"*) ok "matrix: $line ($(git -C "$fork" rev-parse --short HEAD))";;
-      *", 0 FAIL,"*) inc "matrix: $line ($(git -C "$fork" rev-parse --short HEAD)), see $out/matrix.log";;
-      *) bad "matrix: ${line:-no summary line} ($(git -C "$fork" rev-parse --short HEAD)), see $out/matrix.log"; grep -E '^FAIL|^[A-Z0-9]+: ' "$out/matrix.log" | head -8;;
+    case "$rc:$line" in
+      0:"matrix: "[1-9]*" PASS, 0 FAIL, 0 TODO"*) ok "matrix: $line ($(git -C "$fork" rev-parse --short HEAD))";;
+      2:"matrix: "*" PASS, 0 FAIL, "[1-9]*" TODO"*) inc "matrix: $line ($(git -C "$fork" rev-parse --short HEAD)), see $out/matrix.log";;
+      *) bad "matrix: exit $rc, ${line:-no summary line}, see $out/matrix.log"; grep -E '^FAIL|^[A-Z0-9]+: ' "$out/matrix.log" | head -8;;
     esac
   fi
 fi
