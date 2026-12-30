@@ -139,16 +139,18 @@ if [[ -z "$runtime" ]]; then
     echo "no tmpfs runtime dir for the snapshot; nothing touched" >&2
     exit 1
 fi
-avail=$(df --output=avail -B1 -- "$runtime" 2>/dev/null | tail -n 1 | tr -d ' ')
-if [[ ! "$avail" =~ ^[0-9]+$ ]] || (( avail < 3 * MAX_BYTES + 16777216 )); then
-    echo "not enough tmpfs space for the snapshot; nothing touched" >&2
-    exit 1
-fi
 # The lock is held: a leftover dir of ours belongs to a run that was killed.
 # The dir name comes from this state dir and the lock above is per state dir: only our own leftover is replaced.
 work="$runtime/cfs-yh-daily.$(printf %s "$state" | sha256sum | cut -c1-16)"
 if [[ -e "$work" || -L "$work" ]]; then
     [[ -d "$work" && ! -L "$work" && -O "$work" ]] && rm -rf -- "$work"
+fi
+avail=$(df --output=avail -B1 -- "$runtime" 2>/dev/null | tail -n 1 | tr -d ' ')
+if [[ ! "$avail" =~ ^[0-9]+$ ]] || (( avail < 3 * MAX_BYTES + 16777216 )); then
+    summary="Shadow YourHelp: not enough tmpfs space for the snapshot. Service: not touched."
+    echo "$summary" >&2
+    timeout -k 5 20 python3 "$notify_py" content-factory "$summary" >/dev/null 2>&1 </dev/null || true
+    exit 1
 fi
 mkdir -m 700 -- "$work" || { echo "cannot create the runtime dir" >&2; exit 1; }
 snap="$work/snap"

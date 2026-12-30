@@ -354,6 +354,32 @@ ok "another state dir's runtime dir is not swept" test "$(cat "$RT/cfs-yh-daily.
 ok "own runtime dir gone" bash -c "[[ \$(ls -A '$RT') == cfs-yh-daily.other-state ]]"
 teardown
 
+echo "== stale private snapshot and low tmpfs space"
+setup
+leftover="$RT/cfs-yh-daily.$(printf %s "$T/state" | sha256sum | cut -c1-16)"
+mkdir -m 700 "$leftover"
+cat >"$T/bin/df" <<SH
+#!/bin/bash
+echo Avail
+if [[ -e '$leftover' ]]; then echo 100663296; else echo 134217728; fi
+SH
+chmod +x "$T/bin/df"
+daily; rc=$?
+ok "own snapshot is removed before the space check" test "$rc" = 0
+teardown
+
+setup
+cat >"$T/bin/df" <<'SH'
+#!/bin/sh
+printf 'Avail\n100663296\n'
+SH
+chmod +x "$T/bin/df"
+daily; rc=$?
+ok "low space after cleanup fails" test "$rc" = 1
+ok "low space sends an alert before touching the service" has "$CTL/notify.out" "not enough tmpfs space"
+ok "low space does not stop the factory" lacks "$CTL/docker.log" " stop "
+teardown
+
 echo "== 9 verify fails after the swap"
 setup; echo 1 >"$CTL/verify_rc"
 daily; rc=$?
