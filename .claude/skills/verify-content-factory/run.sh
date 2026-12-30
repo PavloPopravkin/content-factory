@@ -34,16 +34,14 @@ s3run() {  # s3run <log> <script>; returns the remote exit code, 74/75 = S3 not 
 }
 
 if want tests; then
-  s3run "$out/pytest.log" '
-    mkdir -p .cf
-    test -x .venv/bin/python || python3 -m venv .venv || exit 97
-    .venv/bin/pip install -q -e ".[dev]" >/dev/null 2>&1 || exit 97
-    .venv/bin/python -m pytest -q -p no:cacheprovider -n 2 --dist loadfile' hq run --project content-factory --kind test --short --label verify --
+  bash .claude/skills/content-factory-merge-platform/release-gate-short.sh pytest-cached >"$out/pytest.log" 2>&1
   rc=$?
   # The final pytest line can include two-word counters such as "36 subtests passed".
   summary=$(grep -E '^(=+ )?[0-9]+ (subtests? )?[a-z]+(, [0-9]+ (subtests? )?[a-z]+)* in [0-9.]+s' "$out/pytest.log" | tail -1)
+  cached=$(grep -E '^hq-once: content-factory/full is already green on tree [0-9a-f]{12}, ' "$out/pytest.log" | tail -1)
   case $rc in
-    0) if [[ $summary =~ (^|[=,]\ |^=+\ )[1-9][0-9]*\ passed(,|\ in\ ) ]] && ! [[ $summary =~ [0-9]+\ (subtests?\ )?(failed|errors?)([ ,]|$) ]]; then ok "tests: pytest on S3 green ($summary)"
+    0) if [[ -n "$cached" ]]; then ok "tests: reused the passing full suite ($cached)"
+       elif [[ $summary =~ (^|[=,]\ |^=+\ )[1-9][0-9]*\ passed(,|\ in\ ) ]] && ! [[ $summary =~ [0-9]+\ (subtests?\ )?(failed|errors?)([ ,]|$) ]] && grep -q '^PYTEST-ONLY rc=0 ' "$out/pytest.log"; then ok "tests: pytest on S3 green ($summary)"
        else inc "tests: exit 0 but no passing pytest summary, see $out/pytest.log"; fi;;
     74|75) inc "tests: S3 not available (exit $rc), see $out/pytest.log";;
     97) inc "tests: venv or pip install failed on S3, see $out/pytest.log";;

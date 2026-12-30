@@ -2,6 +2,7 @@
 # release-gate.sh in two legs under 15 minutes each, for the S3 short line. Run from the release worktree.
 #   release-gate-short.sh          both legs, then the screens and verify fork/neighbors
 #   release-gate-short.sh pytest   the full suite only (called through hq-once below)
+#   release-gate-short.sh pytest-cached   the shared suite entry point used by verify
 #   release-gate-short.sh stand    everything after the suite
 # Only the first one can end with "GATE rc=0". It says where the suite result is from: pytest=run (now) or pytest=cache
 # (hq-once named the tree green). The other two end with "PYTEST-ONLY rc=" and "STAND-ONLY rc=".
@@ -10,12 +11,16 @@ mode=${1:-all}
 case $mode in
   all) total=GATE ;;
   pytest) total=PYTEST-ONLY ;;
+  pytest-cached) total=PYTEST-ONLY ;;
   stand) total=STAND-ONLY ;;
-  *) echo "GATE rc=2 (unknown mode '$mode': all|pytest|stand)"; exit 2 ;;
+  *) echo "GATE rc=2 (unknown mode '$mode': all|pytest|pytest-cached|stand)"; exit 2 ;;
 esac
 # A dry ~/bin/s3 exits 0 without running anything.
 [ -z "${S3_DRY:-}" ] || { echo "$total rc=2 (S3_DRY is set: nothing would run)"; exit 2; }
-self=$(readlink -f "$0")
+suite=.claude/skills/content-factory-merge-platform/release-gate-short.sh
+if [ "$mode" = pytest-cached ]; then
+  exec hq-once --project content-factory --suite full --key short-py312-xdist2-loadfile -- bash "$suite" pytest
+fi
 export CF_FORK="$HOME/www/.worktrees/postiz-cf-stand-v2.26.0"
 out=.cf/p11-release
 mkdir -p "$out"
@@ -57,7 +62,7 @@ fi
 echo "tree $(git rev-parse HEAD) dirty=$(git status --porcelain | wc -l) $(date -u +%FT%TZ)"
 if [ "$mode" = all ]; then
   rm -f "$out/pytest.ran"  # only a suite that ran now brings it back, a cached answer of hq-once does not
-  hq-once --project content-factory --suite full --key short-py312-xdist2-loadfile -- bash "$self" pytest >"$out/pytest.out" 2>&1; rc=$?
+  bash "$suite" pytest-cached >"$out/pytest.out" 2>&1; rc=$?
   grep -E '^(FAILED|ERROR)|passed' "$out/pytest.out"
   suite=run note=
   if [ "$rc" -eq 0 ] && [ ! -e "$out/pytest.ran" ]; then
