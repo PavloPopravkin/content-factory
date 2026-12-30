@@ -148,12 +148,14 @@ def test_finish_replaces_a_delayed_ack_and_a_late_album_part_starts_a_new_batch(
 def test_finish_without_media_keeps_the_notes_for_a_later_photo(world):
     world.post(message(1, SINGLE, text="Збережена нотатка"))
     batch = world.gw.sessions.current(BOT, SINGLE)
+    world.clock.advance(minutes=44)
     world.post(message(2, SINGLE, text="готово"))
     world.gw.pump()
-    assert sent_to(world, SINGLE) == [text("uk", "batch_needs_media")]
+    assert text("uk", "batch_needs_media") in "\n".join(sent_to(world, SINGLE))
     assert world.gw.sessions.current(BOT, SINGLE).batch_id == batch.batch_id
     assert world.gw.ingress.batch_notes("demo", batch.batch_id) == "Збережена нотатка"
 
+    world.clock.advance(minutes=2)
     world.io.files[(BOT, "new")] = b"photo"
     world.post(message(3, SINGLE, photo="new"))
     world.post(message(4, SINGLE, text="готово"))

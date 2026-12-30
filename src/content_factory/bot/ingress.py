@@ -207,14 +207,14 @@ def batch_notes(db: sqlite3.Connection, tenant_slug: str, batch_id: str) -> str 
 
 def batch_media_issue(db: sqlite3.Connection, batch_id: str) -> str | None:
     """The bot and curator agree which attachments may form one draft."""
-    available, unavailable = db.execute("""SELECT count(*) FILTER (WHERE media_error IS NULL),
-        count(*) FILTER (WHERE media_error=?) FROM ingress_update WHERE batch_id=? AND kind='media'""",
-                                        (MEDIA_DOWNLOAD_UNAVAILABLE, batch_id)).fetchone()
-    if unavailable:
-        return MEDIA_DOWNLOAD_UNAVAILABLE
-    if available > BOT_BATCH_MEDIA_LIMIT:
+    submitted, refused = db.execute("""SELECT count(*), count(media_error) FROM ingress_update
+        WHERE batch_id=? AND kind='media'""", (batch_id,)).fetchone()
+    # Count the author's whole collection. A later refusal cannot undo the split notice.
+    if submitted > BOT_BATCH_MEDIA_LIMIT:
         return "batch_media_limit"
-    if not available:
+    if refused:
+        return "batch_media_failed"
+    if not submitted:
         return "batch_needs_media"
     return None
 
@@ -323,6 +323,7 @@ class Ingress:
             now = clock()
             if self._retry_at.get((bot_id, row.update_id), now) > now:
                 continue
+            # The historical column name predates persistent retries of photo/video downloads.
             if r["voice_retry_at"] and parse_stamp(r["voice_retry_at"]) > now:
                 continue
             if not self._allowed(gate, bot_id, now):
@@ -421,7 +422,11 @@ class Ingress:
             if attempts >= MEDIA_NOT_FOUND_LIMIT:
                 self._reject(row, MEDIA_DOWNLOAD_UNAVAILABLE, report)
                 return
-        self._retry_at[(row.bot_id, row.update_id)] = now + timedelta(seconds=RETRY_AFTER_S + 1)
+            retry_at = stamp(now + timedelta(seconds=RETRY_AFTER_S + 1))
+            self.db.execute("""UPDATE ingress_update SET voice_retry_at=MAX(COALESCE(voice_retry_at, ?), ?)
+                WHERE bot_id=? AND update_id=? AND tenant_slug=? AND kind='media'
+                AND media_error IS NULL AND asset_id IS NULL""",
+                            (retry_at, retry_at, row.bot_id, row.update_id, row.tenant_slug))
 
     def _transcribe(self, row: IngressRow, dest: Path, transcriber: Transcriber, previous_attempts: int,
                     allow: Callable[[], bool], clock: Callable[[], datetime],

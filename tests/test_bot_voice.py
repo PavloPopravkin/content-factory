@@ -105,6 +105,7 @@ def test_voice_refusal_keeps_tenant_selection_in_delayed_reply(world):
 def test_real_ogg_download_and_multipart_transcription(world, attachment):
     voice = (Path(__file__).parent / "fixtures" / "voice.ogg").read_bytes()
     assert voice.startswith(b"OggS")
+    photo = b"photo fixture"
     stub_transcript = "Тестова відповідь сервера."
     calls = []
 
@@ -112,11 +113,17 @@ def test_real_ogg_download_and_multipart_transcription(world, attachment):
         calls.append(request.url.path)
         match request.url.host, request.method, request.url.path:
             case "telegram.invalid", "POST", "/botfixture-token/getFile":
-                assert json.loads(request.content) == {"file_id": "v1"}
+                payload = json.loads(request.content)
+                if payload == {"file_id": "p1"}:
+                    return httpx.Response(200, json={"ok": True, "result": {
+                        "file_path": "photo/demo.jpg", "file_size": len(photo)}})
+                assert payload == {"file_id": "v1"}
                 return httpx.Response(200, json={"ok": True, "result": {
                     "file_path": "voice/demo.ogg", "file_size": len(voice)}})
             case "telegram.invalid", "GET", "/file/botfixture-token/voice/demo.ogg":
                 return httpx.Response(200, content=voice)
+            case "telegram.invalid", "GET", "/file/botfixture-token/photo/demo.jpg":
+                return httpx.Response(200, content=photo)
             case "whisper.invalid", "POST", "/inference":
                 assert "/botfixture-token/sendMessage" in calls
                 message_bytes = f'Content-Type: {request.headers["content-type"]}\r\n\r\n'.encode() + request.content
@@ -141,15 +148,16 @@ def test_real_ogg_download_and_multipart_transcription(world, attachment):
         update["message"][attachment] = update["message"].pop("voice")
         world.post(update)
         batch = world.gw.sessions.current(BOT, SINGLE)
-        world.post(message(2, SINGLE, text=" Готово "))
+        world.post(message(2, SINGLE, photo="p1"))
+        world.post(message(3, SINGLE, text=" Готово "))
         report = world.gw.pump()
         if attachment == "audio":
-            assert report.assets == 0
+            assert report.assets == 1
             assert world.gw.ingress.batch_notes("demo", batch.batch_id) is None
             assert world.gw.pump().assets == 0
             world.clock.advance(seconds=61)
             report = world.gw.pump()
-        assert report.assets == 1
+        assert report.assets == (1 if attachment == "audio" else 2)
         assert world.gw.sessions.batch(batch.batch_id).state == BatchState.READY
         assert world.gw.ingress.batch_notes("demo", batch.batch_id) == f"Підпис\n\n{stub_transcript}"
         assert world.gw.ingress.batch_notes("other", batch.batch_id) == ""
@@ -158,10 +166,11 @@ def test_real_ogg_download_and_multipart_transcription(world, attachment):
         assert asset.transcript == stub_transcript
         assert asset.sha256 == hashlib.sha256(voice).hexdigest()
         assert Path(asset.source).read_bytes() == voice
-        assert available_assets(world.store, "demo") == []
+        assert [a.id for a in available_assets(world.store, "demo")] == [asset_id(BOT, 2)]
         assert world.gw.pump().assets == 0
-        assert calls.count("/botfixture-token/getFile") == 1
+        assert calls.count("/botfixture-token/getFile") == 2
         assert calls.count("/file/botfixture-token/voice/demo.ogg") == 1
+        assert calls.count("/file/botfixture-token/photo/demo.jpg") == 1
         assert calls.count("/botfixture-token/sendMessage") == 1
         assert calls.count("/inference") == (2 if attachment == "audio" else 1)
 
