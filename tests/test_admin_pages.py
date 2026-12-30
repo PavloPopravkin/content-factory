@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 from jinja2 import StrictUndefined
@@ -17,7 +18,8 @@ from content_factory import shabbat
 from content_factory.admin import screens, views
 from content_factory.admin.app import PLATFORM_SCREENS, TENANT_SCREENS, create_app
 from content_factory.config import load_tenant
-from content_factory.models import Asset, Result, Role, Slot
+from content_factory.importers.common import Report, entry_from_plan, process_report, read_receipts
+from content_factory.models import ActivePublisher, Asset, Result, Role, Slot
 from content_factory.storage import migration_files
 from content_factory.storage import ApprovalDenied, ApprovalError, Store, utc_text
 
@@ -428,13 +430,71 @@ def test_plan_marks_the_unrecorded_channel_of_a_partly_delivered_post(store, ten
     plan = views.plan_view(store, tenant.slug, data, {}, now)
     row, = [item for day in plan["days"] for item in day["slots"]]
     assert plan["totals"]["published"] == 0
-    assert row["chips"] == [("not_sent", "not sent: second")]
+    assert row["chips"] == [("not_sent", "no confirmation: second")]
 
     store.checkpoint(store.begin_delivery(slot, second.id, at=now), Result(state="published"))
     plan = views.plan_view(store, tenant.slug, data, {}, now)
     row, = [item for day in plan["days"] for item in day["slots"]]
     assert plan["totals"]["published"] == 1
     assert row["chips"] == [("published", "published")]
+
+
+@pytest.fixture
+def import_legacy_plan(store, tenant, now, tmp_path):
+    template = tenant.channels[0]
+    tenant.channels = [template.model_copy(update={"id": channel, "type": channel_type,
+                      "active_publisher": ActivePublisher.LEGACY_AUTOPOST})
+                       for channel, channel_type in (("tg", "tg_channel"), ("fb", "fb_page"))]
+    tenant.approval.mode = "manual"
+    store.register(tenant)
+    raw = {"id": "legacy-post", "at": now.isoformat(), "kind": "post", "caption": "Legacy post"}
+
+    def apply(result, *, with_plan=True):
+        row = {**raw, "channels": ["tg", "fb"]} if with_plan else raw
+        entry = entry_from_plan(row, tmp_path, ZoneInfo(tenant.timezone), [], read_receipts(result, now))
+        process_report(tenant, "autopost", Report(entries=[entry]), store=store)
+        slot, = store.slots(tenant.slug)
+        return slot
+
+    return apply
+
+
+def test_plan_preserves_known_legacy_targets_without_creating_a_sendable_remainder(store, tenant, now,
+                                                                                 import_legacy_plan):
+    telegram = {"tg": {"message_id": 9}}
+    slot = import_legacy_plan(telegram, with_plan=False)
+    data = views.tenant_data(store, tenant.slug)
+    assert views.plan_view(store, tenant.slug, data, {}, now)["totals"]["published"] == 1
+    deliveries = store.deliveries(tenant.slug, slot.id)
+
+    assert import_legacy_plan(telegram) == slot
+    plan = views.plan_view(store, tenant.slug, data, {}, now)
+    row, = [item for day in plan["days"] for item in day["slots"]]
+    assert row["channel_ids"] == ["tg", "fb"]
+    assert ("not_sent", "no confirmation: fb") in row["chips"]
+    assert plan["totals"]["published"] == 0
+    assert slot.channel_ids == ["tg"]
+    assert store.deliveries(tenant.slug, slot.id) == deliveries
+
+
+def test_plan_merges_legacy_confirmation_with_a_real_factory_delivery(store, tenant, now, import_legacy_plan):
+    slot = import_legacy_plan({})
+    with store.db:  # model a completed handoff, outside the scope of this read-model test
+        store.db.execute("UPDATE channel SET active_publisher='factory' WHERE tenant_slug=? AND id='tg'", (tenant.slug,))
+    assert import_legacy_plan({"tg": {"message_id": 8}}) == slot
+    assert store.legacy_publications(tenant.slug, [slot.id])[slot.id][1] == set()
+    store.checkpoint(store.begin_delivery(slot, "tg", at=now), Result(state="published"))
+    data = views.tenant_data(store, tenant.slug)
+    assert views.plan_view(store, tenant.slug, data, {}, now)["totals"]["published"] == 0
+    deliveries = store.deliveries(tenant.slug, slot.id)
+
+    facebook = {"fb": {"post_id": "page_post"}}
+    assert import_legacy_plan(facebook) == slot
+    assert views.plan_view(store, tenant.slug, data, {}, now)["totals"]["published"] == 1
+    assert store.deliveries(tenant.slug, slot.id) == deliveries
+    before = list(store.db.iterdump())
+    import_legacy_plan(facebook)
+    assert list(store.db.iterdump()) == before
 
 
 def test_inbox_shows_curator_state_for_current_attempt_and_final_outcome(kit):

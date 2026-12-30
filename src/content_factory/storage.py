@@ -24,6 +24,7 @@ from .models import (ActivePublisher, Asset, AssetOrigin, BotBinding, ChannelCon
 HASH_VERSION = 2
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,127}")
 YOURHELP_TGCAMP = ("yourhelp", "yourhelp-tgcamp")
+LEGACY_PUBLICATION_EVENT = "legacy_delivery_projection"
 
 
 def utc_text(at: datetime) -> str:
@@ -703,8 +704,55 @@ class Store:
                     ORDER BY position""", (tenant, slot_id, channel_id))] if own_media else None}
         return content
 
+    def legacy_publications(self, tenant: str, slot_ids: list[str]) -> dict[str, tuple[set[str], set[str]]]:
+        """View-only evidence, returned as (planned, confirmed) channel IDs per slot."""
+        if not slot_ids:
+            return {}
+        channels = {row[0] for row in self.db.execute("SELECT id FROM channel WHERE tenant_slug=?", (tenant,))}
+        evidence = {}
+        for row in self.db.execute("""SELECT slot_id,details FROM event_log WHERE tenant_slug=? AND event=?
+                AND slot_id IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC""",
+                (tenant, LEGACY_PUBLICATION_EVENT, json.dumps(slot_ids))):
+            if row["slot_id"] in evidence:
+                continue
+            data = json.loads(row["details"])
+            if not isinstance(data, dict):
+                continue
+            planned, confirmed = data.get("planned"), data.get("confirmed")
+            if not isinstance(planned, list) or not isinstance(confirmed, list):
+                continue
+            evidence[row["slot_id"]] = (
+                {channel for channel in planned if isinstance(channel, str) and channel in channels},
+                {channel for channel in confirmed if isinstance(channel, str) and channel in channels},
+            )
+        return evidence
+
+    def _record_legacy_publication(self, slot: Slot, importer: str, legacy_id: str | None,
+                                   planned: set[str], confirmed: set[str], *, existing: bool) -> None:
+        tenant = slot.tenant_slug
+        assigned = {row[0] for row in self.db.execute(
+            "SELECT channel_id FROM slot_channel WHERE tenant_slug=? AND slot_id=?", (tenant, slot.id))}
+        documented = {row[0] for row in self.db.execute(
+            "SELECT channel_id FROM delivery WHERE tenant_slug=? AND slot_id=?", (tenant, slot.id))}
+        missing = confirmed - documented
+        if not (planned - assigned or missing):
+            return  # the normal import already carries all of this evidence
+        if existing and not self.db.execute("""SELECT 1 FROM event_log WHERE tenant_slug=? AND slot_id=?
+                AND event='legacy_slot_imported' AND json_extract(details,'$.legacy_id')=? LIMIT 1""",
+                (tenant, slot.id, legacy_id)).fetchone():
+            return
+        old_planned, old_confirmed = self.legacy_publications(tenant, [slot.id]).get(slot.id, (set(), set()))
+        owners = dict(self.db.execute("SELECT id,active_publisher FROM channel WHERE tenant_slug=?", (tenant,)))
+        planned = old_planned or (planned & owners.keys())
+        confirmed = old_confirmed | {channel for channel in missing & (assigned | planned)
+                                    if owners.get(channel) == f"legacy_{importer}"}
+        if (planned, confirmed) != (old_planned, old_confirmed):
+            self._event(tenant, LEGACY_PUBLICATION_EVENT, slot_id=slot.id,
+                        details={"planned": sorted(planned), "confirmed": sorted(confirmed)})
+
     def import_legacy_slot(self, slot: Slot, assets: list[Asset], deliveries: list[tuple[Delivery, list[Part]]],
-                           *, importer: str, details: dict[str, Any], audit_approval: bool) -> bool:
+                           *, importer: str, details: dict[str, Any], audit_approval: bool,
+                           planned_channels: set[str] | None = None, confirmed_channels: set[str] | None = None) -> bool:
         """Insert one legacy slot and its evidence atomically, with approval audit when requested."""
         tenant = slot.tenant_slug
         with self.db:
@@ -713,6 +761,9 @@ class Store:
                 require_legacy_publishers(
                     (self.active_publisher(tenant, channel) for channel in slot.channel_ids), importer)
             if self.db.execute("SELECT 1 FROM slot WHERE tenant_slug=? AND id=?", (tenant, slot.id)).fetchone():
+                if deliveries and (planned_channels or confirmed_channels):
+                    self._record_legacy_publication(slot, importer, details.get("legacy_id"),
+                                                    planned_channels or set(), confirmed_channels or set(), existing=True)
                 return False
             if slot.approved_version is not None or any(asset.tenant_slug != tenant for asset in assets):
                 raise ValueError("legacy slot must be unpromoted and reference assets from its tenant")
@@ -727,6 +778,9 @@ class Store:
                 self._insert_delivery(delivery)
                 self._insert_parts(delivery, parts)
             self._event(tenant, "legacy_slot_imported", slot_id=slot.id, details=details)
+            if deliveries and planned_channels:
+                self._record_legacy_publication(slot, importer, details.get("legacy_id"),
+                                                planned_channels, confirmed_channels or set(), existing=False)
             if audit_approval:
                 actor = f"import:{importer}"
                 now = datetime.now(timezone.utc)

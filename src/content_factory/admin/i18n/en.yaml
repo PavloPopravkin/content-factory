@@ -504,6 +504,7 @@ code:
     missed: "missed"
     planned: "planned"
     not_sent: "not sent"
+    unconfirmed: "no confirmation"
   approval:
     not_required: "not required"
     awaiting: "awaiting"
