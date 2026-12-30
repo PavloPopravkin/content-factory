@@ -115,6 +115,12 @@ def calls(env: dict) -> list[str]:
     return env["log"].read_text().splitlines() if env["log"].exists() else []
 
 
+def fake_sleep(env: dict, body: str = "") -> None:
+    sleeper = env["bin"] / "sleep"
+    sleeper.write_text(f'#!/bin/sh\necho "sleep $*" >>"{env["log"]}"\n' + body)
+    sleeper.chmod(0o755)
+
+
 def test_a_clean_run_stops_refreshes_starts_and_verifies_in_order_and_leaves_no_snapshot(tmp_path):
     env = setup(tmp_path)
     done = run(env)
@@ -370,30 +376,37 @@ def test_refresh_refuses_inputs_changed_after_capture(tmp_path):
     assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
 
 
-def test_refresh_will_not_swap_over_a_db_changed_after_retention(tmp_path):
+@pytest.mark.parametrize("change", ["database", "sidecar"])
+def test_refresh_will_not_swap_after_a_change_during_refresh(tmp_path, change):
     env = setup(tmp_path)
     assert run(env).returncode == 0
     before = env["db"].read_bytes(), env["match"].read_bytes()
     verify = env["repo"] / "scripts/shadow_yh_verify.py"
     original = verify.with_name("shadow_yh_verify_original.py")
     verify.rename(original)
+    mutation = ("    stat = old.stat()\n    os.utime(old, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))\n"
+                if change == "database" else '    old.with_suffix(".sqlite3-shm").touch()\n')
     verify.write_text(
         "import os, runpy, sys\nfrom pathlib import Path\n"
         "target = Path(sys.argv[sys.argv.index('--db') + 1])\n"
         "if '--sends-only' in sys.argv and target.parent.name.startswith('.shadow-yh-refresh.'):\n"
         f"    old = Path({str(env['db'])!r})\n"
-        "    stat = old.stat()\n    os.utime(old, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))\n"
-        f"runpy.run_path({str(original)!r}, run_name='__main__')\n"
+        + mutation + f"runpy.run_path({str(original)!r}, run_name='__main__')\n"
     )
     done = run(env)
-    assert done.returncode == 1 and "refresh: current database changed (exit 1)" in done.stderr
-    assert "match day=" not in done.stdout
+    reason = "current database changed" if change == "database" else "current SQLite sidecar"
+    assert done.returncode == 1 and f"refresh: {reason} (exit 1)" in done.stderr
+    assert "match day=" not in done.stdout and "refresh recovery" not in done.stdout
+    assert "phase refresh-retry" not in done.stdout
+    if change == "sidecar":
+        assert env["db"].with_suffix(".sqlite3-shm").is_file()
     assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
 
 
 def test_persistent_wal_keeps_the_stale_database_and_report_until_a_later_clean_run(tmp_path):
     env = setup(tmp_path)
     assert run(env).returncode == 0
+    fake_sleep(env)
     with closing(sqlite3.connect(env["db"])) as db:
         db.execute("UPDATE event_log SET at='2026-12-10T12:00:00+00:00' WHERE event='legacy_import_run'")
         db.commit()
@@ -407,10 +420,11 @@ def test_persistent_wal_keeps_the_stale_database_and_report_until_a_later_clean_
         blocked = run(env)
         assert blocked.returncode == 1
         assert "phase snapshot rc=0" in blocked.stdout and "phase stop rc=0" in blocked.stdout
-        assert blocked.stdout.count("phase refresh rc=75") == blocked.stdout.count("phase refresh-retry rc=75") == 1
+        assert blocked.stdout.count("phase refresh rc=75") == 1 and "phase refresh-retry" not in blocked.stdout
+        assert calls(env).count("sleep 5") == 18
         assert all(f"verify check {i} PASS" in blocked.stdout for i in range(1, 5))
         assert "verify check 5 FAIL" in blocked.stdout and "match day=" not in blocked.stdout
-        assert "refresh: current SQLite sidecar (exit 75)" in blocked.stderr
+        assert "refresh: current SQLite sidecar (exit 75), still present after waiting up to 90 s" in blocked.stderr
         assert "DB unchanged" in blocked.stderr and "Service: running" in blocked.stderr
         assert all(path.exists() for path in sidecars)
         assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
@@ -419,7 +433,7 @@ def test_persistent_wal_keeps_the_stale_database_and_report_until_a_later_clean_
     assert recovered.stdout.count(" PASS\n") == 5 and "matched=true" in recovered.stdout
 
 
-@pytest.mark.parametrize("during_grace", ["clear", "database_changed", "snapshot_changed", "running", "guard"])
+@pytest.mark.parametrize("during_grace", ["clear", "dangling", "database_changed", "snapshot_changed", "running", "guard"])
 def test_one_sidecar_recovery_rechecks_the_stopped_owner_database_and_snapshot(tmp_path, during_grace):
     env = setup(tmp_path)
     assert run(env).returncode == 0
@@ -427,9 +441,16 @@ def test_one_sidecar_recovery_rechecks_the_stopped_owner_database_and_snapshot(t
     env["clock"].write_text("2026-12-12T04:00:00Z\n")
     docker = env["bin"] / "docker"
     sidecar = env["db"].with_name("shadow.sqlite3-shm")
-    # Model a sidecar still present when Compose returns from stop.
-    docker.write_text(docker.read_text().replace('case "$*" in "ps "', f'case "$*" in *" stop "*) touch "{sidecar}";; esac\n'
-                                               'case "$*" in "ps "', 1))
+    target_db = env["db"].with_name("target.sqlite3")
+    env["db"].rename(target_db)
+    env["db"].symlink_to(target_db.name)
+    target_sidecar = target_db.with_suffix(".sqlite3-journal")
+    # Model files present at stop under both names of the database.
+    target_setup = (f'ln -s missing-journal "{target_sidecar}"' if during_grace == "dangling"
+                    else f'touch "{target_sidecar}"')
+    docker.write_text(docker.read_text().replace(
+        'case "$*" in "ps "', f'case "$*" in *" stop "*) touch "{sidecar}"; {target_setup};; esac\n'
+        'case "$*" in "ps "', 1))
     refresh = env["repo"] / "scripts/shadow_yh_refresh.sh"
     original = refresh.with_suffix(".original")
     refresh.rename(original)
@@ -437,30 +458,44 @@ def test_one_sidecar_recovery_rechecks_the_stopped_owner_database_and_snapshot(t
     refresh.write_text(f'#!/bin/sh\nprintf "%s\\n" "$1" >"{snap_path}"\nexec bash "{original}" "$@"\n')
     after_clear = {
         "clear": "",
+        "dangling": "",
         "database_changed": f'touch -m -d "2000-01-01 UTC" "{env["db"]}"\n',
         "snapshot_changed": f'printf "\\n" >>"$(cat "{snap_path}")/slots.json"\n',
         "running": f'sed -i \'s/"Running": false/"Running": true/\' "{env["bin"] / ("a" * 64 + ".json")}"\n',
         "guard": f'echo "raise SystemExit(0)" >"{env["guard"]}"\n',
     }[during_grace]
-    sleeper = env["bin"] / "sleep"
-    # The fixture stands in for SQLite's final close during the grace period.
-    sleeper.write_text(f'#!/bin/sh\nunlink "{sidecar}"\n' + after_clear)
-    sleeper.chmod(0o755)
+    # The fixture stands in for SQLite closing the two files at different times.
+    clear_target = "" if during_grace == "dangling" else f'unlink "{target_sidecar}"\n' + after_clear
+    fake_sleep(env, f'case $(grep -c "^sleep " "{env["log"]}") in\n'
+                    f'  1) unlink "{sidecar}";;\n  3) {clear_target or ":"};;\nesac\n')
     done = run(env)
     assert done.stdout.count("phase refresh rc=75") == 1 and "refresh recovery: current SQLite sidecar" in done.stdout
     assert not sidecar.exists()
+    assert str(tmp_path) not in done.stdout + done.stderr
+    if during_grace == "dangling":
+        assert calls(env).count("sleep 5") == 18
+        assert target_sidecar.is_symlink() and not target_sidecar.exists()
+        assert target_sidecar.readlink() == Path("missing-journal")
+        assert "still present after waiting up to 90 s" in done.stderr
+        assert "phase refresh-retry" not in done.stdout
+    else:
+        assert calls(env).count("sleep 5") == 3 and not target_sidecar.exists()
     if during_grace == "clear":
         assert done.returncode == 0, done.stdout + done.stderr
         assert done.stdout.count("phase refresh-retry rc=0") == 1
+        assert not env["db"].is_symlink() and target_db.read_bytes() == before[0]
         assert done.stdout.count(" PASS\n") == 5 and "match day=2026-12-11 matched=true" in done.stdout
         return
     assert done.returncode == 1
     assert "match day=" not in done.stdout
+    assert env["db"].readlink() == Path(target_db.name)
     assert (env["db"].read_bytes(), env["match"].read_bytes()) == before
     if during_grace in ("running", "guard"):
         assert "refresh recovery blocked" in done.stderr and "phase refresh-retry" not in done.stdout
-    else:
+    elif during_grace != "dangling":
         assert done.stdout.count("phase refresh-retry rc=1") == 1
+        reason = "current database changed" if during_grace == "database_changed" else "retained history check failed"
+        assert f"refresh: {reason} (exit 1)" in done.stderr
 
 
 @pytest.mark.parametrize("use_real_refresh", [False, True])
