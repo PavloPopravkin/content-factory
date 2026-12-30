@@ -416,6 +416,27 @@ def test_plan_models_match_hash_approval_journal_and_read_only_state(kit):
         assert views.journal_view(store, 'demo', {'tab': 'unknown'})['rows'][0]['row_type'] in {'attempt', 'delivery'}
 
 
+def test_plan_marks_the_unrecorded_channel_of_a_partly_delivered_post(store, tenant, slot, now):
+    second = tenant.channels[0].model_copy(update={"id": "second"})
+    tenant.channels.append(second)
+    store.register(tenant)
+    slot.channel_ids.append(second.id)
+    store.add_slot(slot)
+    store.checkpoint(store.begin_delivery(slot, slot.channel_ids[0], at=now), Result(state="published"))
+
+    data = views.tenant_data(store, tenant.slug)
+    plan = views.plan_view(store, tenant.slug, data, {}, now)
+    row, = [item for day in plan["days"] for item in day["slots"]]
+    assert plan["totals"]["published"] == 0
+    assert row["chips"] == [("not_sent", "not sent: second")]
+
+    store.checkpoint(store.begin_delivery(slot, second.id, at=now), Result(state="published"))
+    plan = views.plan_view(store, tenant.slug, data, {}, now)
+    row, = [item for day in plan["days"] for item in day["slots"]]
+    assert plan["totals"]["published"] == 1
+    assert row["chips"] == [("published", "published")]
+
+
 def test_inbox_shows_curator_state_for_current_attempt_and_final_outcome(kit):
     http, path, clock, _ = kit
     login(http, clock)

@@ -254,9 +254,12 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
     approved = bool(current_hash and slot.approved_version == slot.version and slot.approved_hash == current_hash
                     and store._journaled(slot))
     approval = "not_required" if not required else "approved" if approved else "stale" if history else "awaiting"
-    deliveries = store.deliveries(slug, slot.id)
+    deliveries = {d.channel_id: d.state for d in store.deliveries(slug, slot.id) if d.channel_id in slot.channel_ids}
+    unrecorded_channels = [channel_id for channel_id in slot.channel_ids if channel_id not in deliveries]
     rank = {"published": 0, "accepted": 1, "submitting": 2, "deferred": 3, "failed": 4, "unknown": 5}
-    delivery_state = max((d.state for d in deliveries), key=lambda s: rank[s], default=None)
+    delivery_state = max(deliveries.values(), key=lambda s: rank[s], default=None)
+    if delivery_state == "published" and unrecorded_channels:
+        delivery_state = "not_sent"
     refusal = store.db.execute("""SELECT ts,reasons FROM guard_event WHERE tenant_slug=? AND slot_id=?
         AND verdict='deny' ORDER BY ts DESC,rowid DESC LIMIT 1""", (slug, slot.id)).fetchone()
     preview_ids = [r[0] for r in store.db.execute(
@@ -275,6 +278,7 @@ def slot_row(store: Store, slug: str, slot: Slot, data: dict[str, Any], *, verif
             "caption": slot.caption, "own": own, "media_count": len(slot.all_media_ids), "version": slot.version,
             "approved_hash": slot.approved_hash, "approval": approval, "approved": approved, "required": required,
             "cancelled": slot.cancelled, "missed": slot.missed, "delivery": delivery_state,
+            "unrecorded_channels": unrecorded_channels if deliveries else [],
             "hash": current_hash, "hash_error": hash_error, "preview_ids": preview_ids,
             "refusal": {"ts": moment(refusal["ts"]), "reasons": json.loads(refusal["reasons"])} if refusal else None,
             "shabbat": verdict(slot.at, data, media_kind), "media": shown,
@@ -288,12 +292,20 @@ def card_state(row: dict[str, Any], now: datetime, lang: str) -> dict[str, Any]:
     states = [row["approval"]] if row["required"] else []
     if row["delivery"]:
         states.append(row["delivery"])
+        if row["unrecorded_channels"] and row["delivery"] != "not_sent":
+            states.append("not_sent")
     states += [state for state in ("cancelled", "missed") if row[state]]
     phase = None
     if not (row["delivery"] or row["cancelled"] or row["missed"]):
         phase = "planned" if row["at"] > now else "not_sent"
         states.append(phase)
-    return {"chips": [(state, i18n.word(lang, "chip", state)) for state in states], "planned": phase == "planned"}
+    chips = []
+    for state in states:
+        label = i18n.word(lang, "chip", state)
+        if state == "not_sent" and row["unrecorded_channels"]:
+            label += f": {', '.join(row['unrecorded_channels'])}"
+        chips.append((state, label))
+    return {"chips": chips, "planned": phase == "planned"}
 
 
 def plan_source(store: Store, slug: str, lang: str) -> dict[str, Any] | None:

@@ -77,6 +77,25 @@ def test_backlog_respects_real_time_gap(store, tenant, slot, now, client):
     assert tick(store, tenant, clock=lambda: now + timedelta(minutes=30), client=client).published == 1
 
 
+def test_real_time_gap_counts_a_later_attempt_in_another_slot(store, tenant, slot, now, client):
+    second = tenant.channels[0].model_copy(update={"id": "second"})
+    tenant.channels.append(second)
+    tenant.schedule.min_gap_minutes = 30
+    store.register(tenant)
+    slot.channel_ids.append(second.id)
+    store.add_slot(slot)
+    store.checkpoint(store.begin_delivery(slot, slot.channel_ids[0], at=now), Result(state=State.PUBLISHED))
+    retry_at = now + timedelta(minutes=30)
+    store.defer(store.begin_delivery(slot, second.id, at=now), at=retry_at, error="rate limit")
+    later = slot.model_copy(update={"id": "later", "at": retry_at, "channel_ids": [second.id]})
+    store.add_slot(later)
+
+    report = tick(store, tenant, clock=lambda: retry_at, client=client)
+    assert (report.published, report.blocked) == (1, 1)
+    assert store.deliveries(tenant.slug, later.id) == []
+    assert tick(store, tenant, clock=lambda: retry_at + timedelta(minutes=30), client=client).published == 1
+
+
 def test_blackout_at_actual_time_not_old_schedule(store, tenant, slot, client):
     tenant.schedule.blackout = [WeeklyBlackout.model_validate({"type": "weekly", "from": "fri 15:00", "to": "sat 21:00"})]
     slot.at = datetime.fromisoformat("2026-10-23T14:00:00+03:00")
@@ -298,6 +317,26 @@ def test_characterisation_a_slot_already_late_at_the_start_of_the_tick_is_missed
     late = now + timedelta(minutes=tenant.schedule.max_lateness_minutes, seconds=1)
     assert tick(store, tenant, clock=lambda: late, client=client).missed == 1
     assert store.deliveries(tenant.slug) == []
+
+
+def test_tick_does_not_mark_a_concurrently_rescheduled_slot_missed(store, tenant, slot, now, client,
+                                                                  approver, monkeypatch):
+    store.add_slot(slot)
+    late = now + timedelta(minutes=tenant.schedule.max_lateness_minutes, seconds=1)
+    rescheduled = late + timedelta(days=1)
+    miss = store.miss
+
+    def move_before_miss(candidate):
+        with Store(store.path) as other:
+            other.revise(tenant.slug, slot.id, caption=None, at=rescheduled)
+            other.approve(tenant.slug, slot.id, actor=approver, via="cli", at=late)
+        return miss(candidate)
+
+    monkeypatch.setattr(store, "miss", move_before_miss)
+    assert tick(store, tenant, clock=lambda: late, client=client).missed == 0
+    current = store.get_slot(tenant.slug, slot.id)
+    assert (current.at, current.version, current.approved_version, current.missed) == (rescheduled, 2, 2, False)
+    assert store.db.execute("SELECT 1 FROM event_log WHERE event='slot_missed'").fetchone() is None
 
 
 def test_other_tenant_history_not_counted(store, tenant, slot, now, client):

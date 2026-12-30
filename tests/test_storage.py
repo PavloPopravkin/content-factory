@@ -178,6 +178,25 @@ def test_revise_without_a_caption_keeps_the_stored_one(store, slot):
     assert store.get_slot(slot.tenant_slug, slot.id) == moved
 
 
+def test_missed_slot_cannot_be_revised_or_approved(store, slot, approver, now):
+    store.add_slot(slot)
+    challenge = store.issue_approval_nonce(slot.tenant_slug, slot.id, expires_at=now + timedelta(hours=1), at=now)
+    store.miss(slot)
+    missed = store.get_slot(slot.tenant_slug, slot.id)
+
+    with pytest.raises(ValueError, match="missed slot; create a new slot"):
+        store.revise(slot.tenant_slug, slot.id, caption=None, at=now + timedelta(days=1))
+    with pytest.raises(ApprovalError, match="missed slot; create a new slot"):
+        store.approve(slot.tenant_slug, slot.id, actor=approver, via="cli", at=now)
+    with pytest.raises(ApprovalError, match="missed slot; create a new slot"):
+        store.approve(slot.tenant_slug, slot.id, actor=approver, via="bot", nonce=challenge.nonce, at=now)
+    with pytest.raises(ApprovalError, match="missed slot; create a new slot"):
+        store.issue_approval_nonce(slot.tenant_slug, slot.id, expires_at=now + timedelta(hours=1), at=now)
+
+    assert store.get_slot(slot.tenant_slug, slot.id) == missed
+    assert not store.approvals(slot.tenant_slug, slot.id)
+
+
 @pytest.mark.parametrize("action", ["cancel", "revise", "miss"])
 def test_slot_changes_reset_mirror_backoff_for_all_its_channels(store, tenant, slot, now, action):
     second_channel = tenant.channels[0].model_copy(update={"id": "second"})
@@ -467,6 +486,35 @@ def test_approval_edit_makes_old_card_stale_and_resets_approval(store, tenant, s
     assert store.check_approval(store.get_slot(tenant.slug, slot.id)).approved_version is None
     reset = [r[0] for r in store.db.execute("SELECT event FROM event_log WHERE event='approval_reset'")]
     assert reset == ["approval_reset"]
+
+
+@pytest.mark.parametrize("restore_target", [False, True])
+def test_stale_approval_check_preserves_concurrent_reapproval(store, tenant, slot, approver, now,
+                                                               restore_target, monkeypatch):
+    store.add_slot(slot)
+    old = store.approve(tenant.slug, slot.id, actor=approver, via="cli", at=now)
+    stale = store.get_slot(tenant.slug, slot.id)
+    retargeted = tenant.model_copy(deep=True)
+    retargeted.channels[0].external_id = "new-channel-address"
+    store.register(retargeted)
+    content_hash = store.content_hash
+
+    def hash_then_reapprove(checking_slot):
+        fingerprint = content_hash(checking_slot)
+        assert fingerprint != old.content_hash
+        with Store(store.path) as other:
+            if restore_target:
+                other.register(tenant)
+            other.approve(tenant.slug, slot.id, actor=approver, via="cli", at=now + timedelta(seconds=1))
+        return fingerprint
+
+    monkeypatch.setattr(store, "content_hash", hash_then_reapprove)
+    assert store.check_approval(stale).approved_version is None
+    current = store.get_slot(tenant.slug, slot.id)
+    assert current.approved_version == slot.version
+    assert current.approved_hash == content_hash(current)
+    assert (current.approved_hash == old.content_hash) is restore_target
+    assert store.db.execute("SELECT 1 FROM event_log WHERE event='approval_reset'").fetchone() is None
 
 
 def test_approval_card_is_stale_when_media_bytes_change(store, tenant, slot, approver, now, tmp_path):
