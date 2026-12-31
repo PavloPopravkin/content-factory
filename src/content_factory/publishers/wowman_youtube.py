@@ -31,7 +31,11 @@ CALLBACK = ORIGIN + PREFIX + "/callback"
 GOOGLE_AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 YOUTUBE_CHANNELS = "https://www.googleapis.com/youtube/v3/channels"
-SCOPES = ("https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly")
+SCOPES = (
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/yt-analytics.readonly",
+)
 LOCALES = ("EN", "ES", "UA", "RU")
 INVITE_SECONDS, FLOW_SECONDS, RECEIPT_SECONDS = 5400, 600, 300
 FLOW_COOKIE = "__Secure-wowman-youtube-flow-"

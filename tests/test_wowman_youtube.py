@@ -12,6 +12,13 @@ import pytest
 from content_factory.publishers import wowman_youtube as youtube
 
 
+AUTHORIZED_SCOPES = (
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/yt-analytics.readonly",
+)
+
+
 @pytest.fixture
 def flow(tmp_path: Path):
     state_dir = tmp_path / "private"
@@ -19,7 +26,7 @@ def flow(tmp_path: Path):
     ids = {lang: "UC" + str(index) * 22 for index, lang in enumerate(youtube.LOCALES)}
     settings = youtube.Settings("synthetic.apps.googleusercontent.com", "test-secret", ids, state_dir)
     now = [1_000]
-    provider = {"called": 0, "channel": ids["EN"], "title": "WowMan EN <Team>", "scope": " ".join(youtube.SCOPES)}
+    provider = {"called": 0, "channel": ids["EN"], "title": "WowMan EN <Team>", "scope": " ".join(AUTHORIZED_SCOPES)}
 
     def google(request: httpx.Request) -> httpx.Response:
         provider["called"] += 1
@@ -60,7 +67,7 @@ def begin(flow, locale="EN"):
     assert query["redirect_uri"] == [youtube.CALLBACK]
     assert query["code_challenge_method"] == ["S256"]
     assert query["prompt"] == ["consent"]
-    assert set(query["scope"][0].split()) == set(youtube.SCOPES)
+    assert set(query["scope"][0].split()) == set(AUTHORIZED_SCOPES)
     provider["challenge"] = query["code_challenge"][0]
     assert client.post(link.path, json=body, headers=origin).status_code == 400
     return {"state": query["state"][0], "code": "test-code"}
@@ -111,7 +118,7 @@ def test_expired_flow_and_invite_do_not_reach_google(flow):
     assert provider["called"] == 0
 
 
-@pytest.mark.parametrize("unexpected", ["ambiguous", "more-pages", "additional-scope"])
+@pytest.mark.parametrize("unexpected", ["ambiguous", "more-pages", "missing-analytics", "additional-scope"])
 def test_unexpected_google_grant_is_not_stored(flow, unexpected):
     client, provider, directory, _, _ = flow
     params = begin(flow)
@@ -120,6 +127,8 @@ def test_unexpected_google_grant_is_not_stored(flow, unexpected):
         provider["channels"] = {"items": [selected, {"id": "UC" + "X" * 22}]}
     elif unexpected == "more-pages":
         provider["channels"] = {"items": [selected], "nextPageToken": "more"}
+    elif unexpected == "missing-analytics":
+        provider["scope"] = " ".join(scope for scope in AUTHORIZED_SCOPES if not scope.endswith("/yt-analytics.readonly"))
     else:
         provider["scope"] += " https://www.googleapis.com/auth/youtube.force-ssl"
     reply = client.get(youtube.PREFIX + "/callback", params=params)
