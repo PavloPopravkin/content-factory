@@ -651,7 +651,11 @@ def test_telegram_album_progress_and_cumulative_confirmations_are_one_send(shado
     ])
     build_factory(shadow, captured_at="2026-12-12T04:00:00Z")
     assert run(shadow)["matched"]
-    assert run(shadow, DAY + timedelta(days=1))["matched"]
+    next_day = run(shadow, DAY + timedelta(days=1))
+    # The cumulative Telegram result is unchanged. The Facebook event has no receipt of its own.
+    assert [(item["channel_id"], item["reason"]) for item in next_day["mismatches"]] == [
+        ("yourhelp-fb", "unconfirmed_legacy_receipt"),
+    ]
 
 
 def test_sending_orphan_without_receipts_is_unresolved(shadow):
