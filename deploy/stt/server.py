@@ -13,6 +13,7 @@ import email.policy
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ MODELS = os.environ.get("TINYASR_MODELS", "/opt/tinyasr/models")
 LANGS = os.environ.get("TINYASR_LANGS", "uk,ru,en")
 THREADS = int(os.environ.get("TINYASR_THREADS", "4"))
 PARALLEL = int(os.environ.get("TINYASR_PARALLEL", "2"))      # recordings at once, the others wait
-WAIT_S = int(os.environ.get("TINYASR_WAIT_S", "120"))
+WAIT_S = int(os.environ.get("TINYASR_WAIT_S", "60"))         # shorter than any caller waits: no work for one who has left
 MAX_BYTES = int(os.environ.get("TINYASR_MAX_MB", "200")) * 1024 * 1024
 MAX_S = int(os.environ.get("TINYASR_MAX_S", "3600"))         # an hour is 230 MB of samples: longer sound comes in pieces
 FORMATS = "ogg,mp3,mov,wav,flac,matroska,webm,aac,amr,caf,aiff"
@@ -103,6 +104,8 @@ def decode(path):
     """16 kHz mono floats of any file ffmpeg reads. The file comes from strangers: sound containers only, never a playlist or an address."""
     done = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-format_whitelist", FORMATS,
                            "-i", path, "-vn", "-t", str(MAX_S + 1), "-ac", "1", "-ar", str(RATE), "-f", "f32le", "pipe:1"], capture_output=True, timeout=600)
+    if done.returncode < 0:                                  # killed halfway: half a recording must not pass for the whole one
+        raise RuntimeError(f"ffmpeg was stopped by signal {-done.returncode}")
     raw = bytearray(done.stdout[:len(done.stdout) // 4 * 4])
     if not raw:
         raise BadSound(done.stderr.decode(errors="replace").strip()[-200:] or "no sound in the file")
@@ -188,8 +191,11 @@ class Handler(BaseHTTPRequestHandler):
                 sound.write(fields["file"])
                 sound.flush()
                 got = transcribe(self.engine, sound.name, said.get("language", "").lower())
-        except (BadSound, subprocess.TimeoutExpired) as error:
+        except BadSound as error:                            # asking again will not help
             return self.fail(400, str(error))
+        except Exception as error:  # noqa: BLE001 - our own trouble: the caller may ask again
+            print(json.dumps({"failed": f"{type(error).__name__}: {error}"[:300]}), flush=True)
+            return self.fail(500, type(error).__name__)
         finally:
             self.gate.release()
         print(json.dumps({k: got[k] for k in ("duration", "language", "language_probability", "took")}), flush=True)  # never the text
@@ -206,5 +212,6 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--file"]:
         print(json.dumps(transcribe(Engine(), sys.argv[2], (sys.argv[3:] or [""])[0]), ensure_ascii=False))
     else:
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))  # process 1 has no default handler: `docker stop` waited 10 s
         Handler.engine = Engine()
         ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8000"))), Handler).serve_forever()
