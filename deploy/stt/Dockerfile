@@ -1,34 +1,26 @@
-FROM debian:bookworm-slim AS build
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl \
-    && rm -rf /var/lib/apt/lists/*
-
+# This file, server.py and models.sha256 are copies: the source is named in DECISIONS.md, 2027-01-02. Only this line and those after USER differ.
+# TinyASR (github.com/dkaraush/tinyasr, Apache-2.0) from a pinned commit, models from a pinned revision with their sums.
+FROM rust:1-slim-bookworm AS lib
+ARG TINYASR_COMMIT=1aeee83863b9fd795a8b994965d379735dfdab67
+ARG MODELS_REVISION=92e3cd22052e233b2eec70f91f5fafb6ceda338b
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-RUN curl --fail --silent --show-error --location --retry 3 \
-      https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.2 -o /tmp/whisper.tar.gz \
-    && tar -xzf /tmp/whisper.tar.gz --strip-components=1
-# v1.8.2 cleans up successful conversions. Also discard files on a decoder error.
-RUN sed -i '/if (!is_converted) {/a\                std::remove(temp_filename.c_str());\n                std::remove((temp_filename + "_temp.wav").c_str());' examples/server/server.cpp
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
-      -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON -DWHISPER_BUILD_SERVER=ON \
-    && cmake --build build --target whisper-server --parallel 4
+# the repository carries 1.4 GB of models: take the code only
+RUN git init -q . && git remote add origin https://github.com/dkaraush/tinyasr.git \
+ && git config core.sparseCheckout true && printf '/src/\n/include/\n/Cargo.toml\n/README.md\n/LICENSE\n' > .git/info/sparse-checkout \
+ && git fetch -q --depth 1 --filter=blob:none origin "$TINYASR_COMMIT" && git checkout -q FETCH_HEAD \
+ && cargo rustc --release --features c-api --crate-type cdylib
+COPY models.sha256 /models/
+RUN cd /models && for f in en-ru-uk.tzf tinylid.bin silero_vad.onnx; do \
+      curl -sfL --retry 3 -o "$f.gz" "https://huggingface.co/TelegramMessenger/TinyASR/resolve/$MODELS_REVISION/models/$f.gz" || exit 1; done \
+ && sha256sum -c models.sha256 && gunzip *.gz
 
-# The upstream models README links to the model's SHA-256 on Hugging Face.
-RUN curl --fail --silent --show-error --location --retry 3 \
-      https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin \
-      -o /tmp/ggml-large-v3-turbo-q5_0.bin \
-    && echo '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2  /tmp/ggml-large-v3-turbo-q5_0.bin' \
-      | sha256sum --check
-
-FROM debian:bookworm-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/build/bin/whisper-server /usr/local/bin/whisper-server
-COPY --from=build /tmp/ggml-large-v3-turbo-q5_0.bin /opt/whisper/ggml-large-v3-turbo-q5_0.bin
-COPY --chmod=755 ffmpeg-local /usr/local/bin/ffmpeg
-WORKDIR /tmp
-USER 65534:65534
+FROM python:3.12-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+COPY --from=lib /src/target/release/libtinyasr.so /src/LICENSE /opt/tinyasr/
+COPY --from=lib /models /opt/tinyasr/models
+COPY server.py /app/server.py
+USER 31070:31070
+ENV PORT=8178
 EXPOSE 8178
-ENTRYPOINT ["whisper-server", "--host", "0.0.0.0", "--port", "8178", "--convert", "--language", "auto", "--no-context", "--no-gpu", "--model", "/opt/whisper/ggml-large-v3-turbo-q5_0.bin"]
-CMD ["--threads", "8"]
+ENTRYPOINT ["python", "-u", "/app/server.py"]

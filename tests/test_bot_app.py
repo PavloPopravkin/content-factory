@@ -30,6 +30,7 @@ def test_service_authentication_and_lifespan_pump(world, tmp_path, monkeypatch):
     monkeypatch.setenv("CF_TELEGRAM_API_URL", "http://telegram.invalid:8080")
     monkeypatch.setenv("CF_BOT_PUMP_INTERVAL", "0.01")
     monkeypatch.delenv("CF_TELEGRAM_CA_FILE", raising=False)
+    monkeypatch.delenv("CF_SPEECH_URL", raising=False)
     monkeypatch.delenv("CF_WHISPER_URL", raising=False)
 
     def fake_io(client, tokens, *, base_url):
@@ -56,6 +57,16 @@ def test_service_authentication_and_lifespan_pump(world, tmp_path, monkeypatch):
         assert world.rows("SELECT update_id FROM ingress_update") == [(3,)]
         assert processed.wait(timeout=5)
         assert world.rows("SELECT batch_id IS NOT NULL FROM ingress_update") == [(1,)]
+
+
+def test_speech_address_falls_back_to_the_old_variable(monkeypatch):
+    monkeypatch.delenv("CF_SPEECH_URL", raising=False)
+    monkeypatch.delenv("CF_WHISPER_URL", raising=False)
+    assert service.BotSettings.from_env().speech_url is None
+    monkeypatch.setenv("CF_WHISPER_URL", "http://old.invalid:8178")
+    assert service.BotSettings.from_env().speech_url == "http://old.invalid:8178"
+    monkeypatch.setenv("CF_SPEECH_URL", "http://new.invalid:8178")
+    assert service.BotSettings.from_env().speech_url == "http://new.invalid:8178"
 
 
 def test_second_service_cannot_recover_or_pump_the_same_database(tmp_path, monkeypatch):

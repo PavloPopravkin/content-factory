@@ -1,3 +1,4 @@
+from datetime import timedelta
 from email import policy
 from email.parser import BytesParser
 import hashlib
@@ -13,9 +14,9 @@ from content_factory.bot.gateway import Gateway
 from content_factory.bot.ingress import asset_id
 from content_factory.bot.sessions import BatchState
 from content_factory.bot.telegram_io import HttpTelegramIO, Rejected
-from content_factory.bot.voice import InvalidAudio, LocalWhisper
+from content_factory.bot.voice import InvalidAudio, LocalSpeech
 from content_factory.library.catalog import available_assets
-from content_factory.media.qa import DeadlineExceeded, ProviderError, Transcript
+from content_factory.media.qa import DeadlineExceeded, Lease, ProviderError, Transcript, _MAX_ANSWER
 from content_factory.models import Asset
 from content_factory.storage import Store
 
@@ -117,14 +118,14 @@ def test_real_ogg_download_and_multipart_transcription(world, attachment):
                     "file_path": "voice/demo.ogg", "file_size": len(voice)}})
             case "telegram.invalid", "GET", "/file/botfixture-token/voice/demo.ogg":
                 return httpx.Response(200, content=voice)
-            case "whisper.invalid", "POST", "/inference":
+            case "speech.invalid", "POST", "/v1/audio/transcriptions":
                 assert "/botfixture-token/sendMessage" in calls
                 message_bytes = f'Content-Type: {request.headers["content-type"]}\r\n\r\n'.encode() + request.content
                 multipart = BytesParser(policy=policy.default).parsebytes(message_bytes)
                 parts = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
                          for p in multipart.iter_parts()}
-                assert parts == {"language": b"auto", "response_format": b"json", "temperature": b"0", "file": voice}
-                if attachment == "audio" and calls.count("/inference") == 1:
+                assert parts == {"response_format": b"json", "file": voice}
+                if attachment == "audio" and calls.count("/v1/audio/transcriptions") == 1:
                     return httpx.Response(503)
                 return httpx.Response(200, json={"text": f" {stub_transcript} "})
             case "telegram.invalid", "POST", "/botfixture-token/sendMessage":
@@ -134,9 +135,9 @@ def test_real_ogg_download_and_multipart_transcription(world, attachment):
 
     with httpx.Client(transport=httpx.MockTransport(fake_http)) as client:
         io = HttpTelegramIO(client, lambda _: "fixture-token", base_url="http://telegram.invalid")
-        whisper = LocalWhisper(client, "http://whisper.invalid:8178")
+        speech = LocalSpeech(client, "http://speech.invalid:8178")
         world.gw = Gateway(world.store, world.tenants, io, secrets=lambda _: SECRET,
-                           media_dir=world.media_dir, clock=world.clock, transcriber=whisper)
+                           media_dir=world.media_dir, clock=world.clock, transcriber=speech)
         update = message(1, SINGLE, voice="v1", caption="Підпис")
         update["message"][attachment] = update["message"].pop("voice")
         world.post(update)
@@ -163,7 +164,7 @@ def test_real_ogg_download_and_multipart_transcription(world, attachment):
         assert calls.count("/botfixture-token/getFile") == 1
         assert calls.count("/file/botfixture-token/voice/demo.ogg") == 1
         assert calls.count("/botfixture-token/sendMessage") == 1
-        assert calls.count("/inference") == (2 if attachment == "audio" else 1)
+        assert calls.count("/v1/audio/transcriptions") == (2 if attachment == "audio" else 1)
 
 
 def test_undecodable_voice_is_rejected_without_retry(world):
@@ -171,10 +172,10 @@ def test_undecodable_voice_is_rejected_without_retry(world):
 
     def reject_audio(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
-        return httpx.Response(200, json={"error": "FFmpeg conversion failed."})
+        return httpx.Response(400, json={"error": {"message": "no sound in the file"}})
 
     with httpx.Client(transport=httpx.MockTransport(reject_audio)) as client:
-        world.gw.transcriber = LocalWhisper(client, "http://whisper.invalid")
+        world.gw.transcriber = LocalSpeech(client, "http://speech.invalid")
         world.io.files[(BOT, "broken")] = b"invalid audio"
         world.post(message(1, SINGLE, voice="broken", caption="Інструкція"))
         batch = world.gw.sessions.current(BOT, SINGLE)
@@ -186,8 +187,40 @@ def test_undecodable_voice_is_rejected_without_retry(world):
         assert [m["text"] for m in world.io.sent] == [UNREADABLE]
         world.clock.advance(seconds=61)
         assert world.gw.pump().assets == 0
-        assert calls == ["/inference"]
+        assert calls == ["/v1/audio/transcriptions"]
         assert sum(UNREADABLE in m["text"] for m in world.io.sent) == 1
+
+
+def speech_answer(world, answer):
+    """What the client makes of one HTTP answer of the speech service."""
+    lease = Lease(clock=world.clock, locations=(), deadline=world.clock() + timedelta(seconds=90))
+    with httpx.Client(transport=httpx.MockTransport(lambda _: answer)) as client:
+        return LocalSpeech(client, "http://speech.invalid").transcribe(Path(__file__).parent / "fixtures" / "voice.ogg", lease)
+
+
+def test_a_transcript_names_the_engine_and_silence_is_empty(world):
+    assert speech_answer(world, httpx.Response(200, json={"text": " Привіт "})) == Transcript("Привіт", "tinyasr")
+    assert speech_answer(world, httpx.Response(200, json={"text": ""})) == Transcript("", "tinyasr")
+
+
+@pytest.mark.parametrize("answer", [
+    *(httpx.Response(code, json={"error": {"message": "no"}}) for code in (404, 411, 413, 500, 503)),
+    httpx.Response(200, content=b"<html>"), httpx.Response(200, json={"error": {"message": "no"}}),
+    httpx.Response(200, json={"text": None}), httpx.Response(400, content=b"x" * (_MAX_ANSWER + 1))])
+def test_only_a_proper_400_blames_the_audio(world, answer):
+    with pytest.raises(ProviderError) as caught:
+        speech_answer(world, answer)
+    assert not isinstance(caught.value, InvalidAudio)
+
+
+def test_a_400_after_the_deadline_does_not_reject_the_audio(world):
+    class Late(httpx.SyncByteStream):
+        def __iter__(self):
+            world.clock.advance(seconds=91)
+            yield b"{}"
+
+    with pytest.raises(DeadlineExceeded):
+        speech_answer(world, httpx.Response(400, stream=Late()))
 
 
 @pytest.mark.parametrize("error", [ProviderError, DeadlineExceeded])

@@ -173,9 +173,9 @@ test "$(docker image inspect "$postiz_image" --format '{{index .Config.Labels "c
 ```
 <!-- /clean-install:3 -->
 
-**4. Build the speech service.** `cft-stt` is whisper.cpp v1.8.2 with its model (about 600 MB, checked by SHA-256),
+**4. Build the speech service.** `cft-stt` is TinyASR 0.2.0 with its models (about 45 MB, checked by SHA-256),
 built from the factory's [deploy/stt](deploy/stt). The bot sends the voice note of block 8 to it. The image gets a tag
-of this install alone (`postiz-cf-clean-stt:whisper-v1.8.2-<random>`), so the build never moves or reuses an image of
+of this install alone (`postiz-cf-clean-stt:tinyasr-0.2.0-<random>`), so the build never moves or reuses an image of
 another project; block 13 removes that tag. A second run of the block builds the recorded tag again (fast while Docker
 keeps the build cache), and only while the tag is free or still names the image this install built.
 
@@ -183,7 +183,7 @@ keeps the build cache), and only while the tag is free or still names the image 
 ```bash
 . ./cf-clean.rc
 recorded=${stt_image:-}  # set when this block runs a second time
-[ -n "$recorded" ] || stt_image=postiz-cf-clean-stt:whisper-v1.8.2-$(openssl rand -hex 4)
+[ -n "$recorded" ] || stt_image=postiz-cf-clean-stt:tinyasr-0.2.0-$(openssl rand -hex 4)
 # `docker image ls` prints nothing for a free tag and fails when the daemon does not answer; `inspect` fails for both.
 present=$(docker image ls -q "$stt_image")
 if [ -n "$present" ]; then

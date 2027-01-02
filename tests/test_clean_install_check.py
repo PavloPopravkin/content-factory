@@ -309,15 +309,15 @@ def test_block_seven_still_runs_to_the_end_when_up_succeeds(blocks, tmp_path):
 
 def test_block_seven_refuses_a_fork_that_runs_another_speech_image(blocks, tmp_path):
     calls, env = stand(tmp_path)
-    result = run_block(blocks / "7.sh", tmp_path, {**env, "CLEAN_STT_IMAGE": "cft-stt:whisper-v1.8.2"})
+    result = run_block(blocks / "7.sh", tmp_path, {**env, "CLEAN_STT_IMAGE": "cft-stt:tinyasr-0.2.0"})
     assert result.returncode != 0 and "does not run postiz-cf-clean-stt:own" in result.stderr
     assert "clean up" not in calls.read_text()
 
 
 # --- blocks 4 and 13: the speech image belongs to this install ------------------------------------------------------
 
-STAND_TAG = "cft-stt:whisper-v1.8.2"
-OWN_TAG = "postiz-cf-clean-stt:whisper-v1.8.2-0a1b2c3d"
+STAND_TAG = "cft-stt:tinyasr-0.2.0"
+OWN_TAG = "postiz-cf-clean-stt:tinyasr-0.2.0-0a1b2c3d"
 
 
 def images(tmp_path, present=()):

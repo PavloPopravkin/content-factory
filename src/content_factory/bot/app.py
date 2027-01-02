@@ -18,7 +18,7 @@ from ..storage import Store
 from .dbutil import pump_lock
 from .gateway import Gateway, build_router
 from .telegram_io import HttpTelegramIO
-from .voice import LocalWhisper
+from .voice import LocalSpeech
 
 log = logging.getLogger(__name__)
 
@@ -30,13 +30,13 @@ class BotSettings:
     media_dir: Path = Path(".cf/bot-media")
     telegram_api_url: str = "https://api.telegram.org"
     telegram_ca_file: Path | None = None
-    whisper_url: str | None = None
+    speech_url: str | None = None
     pump_interval: float = 2.0
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.pump_interval) or self.pump_interval <= 0:
             raise ValueError("CF_BOT_PUMP_INTERVAL must be a positive number of seconds")
-        for name, value in (("CF_TELEGRAM_API_URL", self.telegram_api_url), ("CF_WHISPER_URL", self.whisper_url)):
+        for name, value in (("CF_TELEGRAM_API_URL", self.telegram_api_url), ("CF_SPEECH_URL", self.speech_url)):
             if value is None:
                 continue
             url = httpx.URL(value)
@@ -52,7 +52,7 @@ class BotSettings:
             media_dir=Path(os.getenv("CF_BOT_MEDIA_DIR", str(cls.media_dir))),
             telegram_api_url=os.getenv("CF_TELEGRAM_API_URL", cls.telegram_api_url),
             telegram_ca_file=Path(ca_file) if ca_file else None,
-            whisper_url=os.getenv("CF_WHISPER_URL"),
+            speech_url=os.getenv("CF_SPEECH_URL", os.getenv("CF_WHISPER_URL")),  # the old name: stands not yet updated
             pump_interval=float(os.getenv("CF_BOT_PUMP_INTERVAL", str(cls.pump_interval))),
         )
 
@@ -82,7 +82,7 @@ def create_app(settings: BotSettings | None = None) -> FastAPI:
                             raise ValueError(f"tenant slug differs from directory name: {slug}")
                         tenants[slug] = tenant
             io = HttpTelegramIO(client, tokens.__getitem__, base_url=config.telegram_api_url)
-            whisper = LocalWhisper(client, config.whisper_url) if config.whisper_url else None
+            speech = LocalSpeech(client, config.speech_url) if config.speech_url else None
             app.state.gateway = Gateway(store, tenants, io, secrets=os.environ.__getitem__,
                                         media_dir=config.media_dir, defer_processing=True)
 
@@ -93,7 +93,7 @@ def create_app(settings: BotSettings | None = None) -> FastAPI:
             def start_pump() -> Gateway:
                 pump_store = worker.enter_context(Store(config.db))
                 gateway = Gateway(pump_store, tenants, io, secrets=os.environ.__getitem__,
-                                  media_dir=config.media_dir, transcriber=whisper)
+                                  media_dir=config.media_dir, transcriber=speech)
                 gateway.start()
                 return gateway
 

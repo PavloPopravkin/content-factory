@@ -80,7 +80,7 @@
 Python 3.12, FastAPI + Jinja/htmx админка (без SPA), SQLite WAL с миграциями (одна БД, один хост),
 два контура: быстрый publish/сверка (дедлайны) и ограниченный пул media/AI-задач с lease, heartbeat,
 timeout и квотами на tenant. Docker compose. Возможности провайдеров по каждому каналу tenant подтверждаются
-smoke-тестом и хранятся в матрице; без подтверждения тип поста для канала выключен. Медиа: ffmpeg, Pillow, faster-whisper/Groq.
+smoke-тестом и хранятся в матрице; без подтверждения тип поста для канала выключен. Медиа: ffmpeg, Pillow, TinyASR/Groq.
 Лицензия репо MIT (Postiz отдельно, AGPL, мы его не модифицируем, ходим по API).
 
 ## Поставка open source

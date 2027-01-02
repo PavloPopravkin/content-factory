@@ -396,7 +396,7 @@ class Ingress:
             return None
         attempt = previous_attempts + 1
         backoff = VOICE_RETRY_STEP * attempt
-        # Reserve before calling Whisper so restarting a crashed pump cannot reset its attempt budget.
+        # Reserve before calling the speech service so restarting a crashed pump cannot reset its attempt budget.
         self._save_voice_attempt(row, attempt, clock() + backoff)
         try:
             transcript = transcriber.transcribe(dest, lease).text
